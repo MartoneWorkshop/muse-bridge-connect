@@ -1,0 +1,551 @@
+/**
+ * src/gateway/server.mjs — Gateway Local bajo demanda (Pasos 065, 066, 073, 074).
+ *
+ * Patrones adaptados de DeepSeek Harness (MIT License — Copyright (c) 2026 DeepSeek):
+ *   - @deepseek-ai/dsh-host-webserver: bind loopback estricto, port: 0, tracking explícito de sockets
+ *     para apagado determinístico sin fugas, Cache-Control: no-store.
+ *   - @deepseek-ai/dsh-host-authentication-token: token de control local + revocación síncrona al cerrar.
+ * Implementado bajo gobernanza INAGATE.
+ */
+
+import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { GatewayError, ERROR_CODES, safeErrorMessage } from '../errors.mjs';
+import { assertSafeLoopbackBind, bindUrlHost } from './net-guard.mjs';
+
+const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_LOGS = 200;
+
+function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', (chunk) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        req.destroy();
+        reject(new GatewayError(ERROR_CODES.PROVIDER_RESPONSE_TOO_LARGE, `Body excede ${maxBytes} bytes.`, { status: 413 }));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) {
+        resolve({});
+        return;
+      }
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && ('__proto__' in parsed && Object.prototype.hasOwnProperty.call(parsed, '__proto__'))) {
+          reject(new GatewayError(ERROR_CODES.PROVIDER_INVALID_REQUEST, 'Clave prohibida __proto__ en JSON.', { status: 400 }));
+          return;
+        }
+        resolve(parsed);
+      } catch (err) {
+        reject(new GatewayError(ERROR_CODES.PROVIDER_INVALID_REQUEST, 'JSON inválido en solicitud local.', { status: 400, cause: err }));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function sendJson(res, status, payload) {
+  if (res.headersSent) return;
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Length': Buffer.byteLength(body, 'utf8'),
+  });
+  res.end(body);
+}
+
+function timingSafeMatch(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
+  const ba = Buffer.from(a, 'utf8');
+  const bb = Buffer.from(b, 'utf8');
+  if (ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+
+export class LocalGatewayServer {
+  constructor({
+    host = '127.0.0.1',
+    port = 0,
+    ipcPath = null,
+    bridgeUrl = 'https://bridge.martoneworkshop.com',
+    companyName = 'INAGATE',
+    projectName = 'default',
+    credentialStore = null,
+    credentialProxy = null,
+    accountPool = null,
+    adapterRegistry = null,
+    controlToken = null,
+  } = {}) {
+    // Validación estricta al construir: rechaza 0.0.0.0, ::, ::ffff:0.0.0.0 o IPs no loopback
+    this.host = assertSafeLoopbackBind(host);
+    this.requestedPort = Number.isInteger(port) && port >= 0 && port <= 65535 ? port : 0;
+    this.ipcPath = ipcPath ? path.resolve(ipcPath) : null;
+    this.bridgeUrl = String(bridgeUrl || '').replace(/\/+$/, '');
+    this.companyName = companyName;
+    this.projectName = projectName;
+    this.credentialStore = credentialStore;
+    this.credentialProxy = credentialProxy;
+    this.accountPool = accountPool;
+    this.adapterRegistry = adapterRegistry;
+    this.controlToken = controlToken || `igctl_${crypto.randomBytes(24).toString('hex')}`;
+
+    this.events = new EventEmitter();
+    this._httpServer = null;
+    this._ipcServer = null;
+    this._sockets = new Set();
+    this._startedAt = null;
+    this._port = null;
+    this._connectionStatus = 'disconnected';
+    this._activeTasks = new Map();
+    this._pendingApprovals = new Map();
+    this._logs = [];
+    this._stopped = false;
+  }
+
+  get port() {
+    return this._port;
+  }
+
+  get origin() {
+    if (this._port === null) return null;
+    return `http://${bindUrlHost(this.host)}:${this._port}`;
+  }
+
+  get isRunning() {
+    return Boolean(this._httpServer && this._httpServer.listening && !this._stopped);
+  }
+
+  get openSocketCount() {
+    return this._sockets.size;
+  }
+
+  setConnectionState({ status, bridgeUrl, companyName, projectName } = {}) {
+    if (status) this._connectionStatus = status;
+    if (bridgeUrl) this.bridgeUrl = String(bridgeUrl).replace(/\/+$/, '');
+    if (companyName) this.companyName = companyName;
+    if (projectName) this.projectName = projectName;
+    this.emitEvent('gateway', {
+      status: this._connectionStatus,
+      bridge_url: this.bridgeUrl,
+      company: this.companyName,
+      project: this.projectName,
+    });
+  }
+
+  addLog(level, message, meta = {}) {
+    const entry = {
+      id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      ts: new Date().toISOString(),
+      level,
+      message: String(message || '').slice(0, 500),
+      meta,
+    };
+    this._logs.push(entry);
+    if (this._logs.length > MAX_LOGS) {
+      this._logs.splice(0, this._logs.length - MAX_LOGS);
+    }
+    this.events.emit('log', entry);
+    return entry;
+  }
+
+  emitEvent(type, payload = {}) {
+    const evt = { type, ts: new Date().toISOString(), ...payload };
+    this.events.emit(type, evt);
+    this.events.emit('event', evt);
+    return evt;
+  }
+
+  enqueueApproval({ id = null, taskId = null, employee = 'agent', action = 'high_risk_tool', summary = '', risk = 'high' } = {}) {
+    const approvalId = id || `apr_${crypto.randomBytes(4).toString('hex')}`;
+    const item = {
+      id: approvalId,
+      task_id: taskId,
+      employee,
+      action,
+      summary: String(summary || action).slice(0, 240),
+      risk,
+      status: 'pending',
+      created_at: new Date().toISOString(),
+    };
+    this._pendingApprovals.set(approvalId, item);
+    this.addLog('warn', `Aprobación requerida [${approvalId}]: ${item.summary}`);
+    this.emitEvent('approval_request', { approval: item });
+    return item;
+  }
+
+  decideApproval(approvalId, decision, { actor = 'tui_user' } = {}) {
+    const item = this._pendingApprovals.get(approvalId);
+    if (!item) return null;
+    const normalized = decision === 'approve' || decision === 'approved' ? 'approved' : 'denied';
+    item.status = normalized;
+    item.decided_at = new Date().toISOString();
+    item.decided_by = actor;
+    this._pendingApprovals.delete(approvalId);
+    this.addLog('info', `Aprobación ${approvalId} → ${normalized} (${actor})`);
+    this.emitEvent('approval_decision', { approval: item });
+    return item;
+  }
+
+  trackTask(task) {
+    const entry = {
+      id: task.id || `tsk_${crypto.randomBytes(4).toString('hex')}`,
+      title: String(task.title || task.text || 'Tarea').slice(0, 120),
+      provider: task.provider || 'antigravity',
+      account_id: task.account_id || null,
+      status: task.status || 'running',
+      started_at: task.started_at || new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+    this._activeTasks.set(entry.id, entry);
+    this.emitEvent('task', { task: entry });
+    return entry;
+  }
+
+  finishTask(taskId, { status = 'completed', summary = '' } = {}) {
+    const existing = this._activeTasks.get(taskId);
+    if (!existing) return null;
+    existing.status = status;
+    existing.summary = String(summary || '').slice(0, 200);
+    existing.updated_at = new Date().toISOString();
+    this.emitEvent('task', { task: existing });
+    return existing;
+  }
+
+  getStateSnapshot() {
+    const accounts = this.accountPool ? this.accountPool.getSnapshot() : [];
+    return {
+      ok: true,
+      status: this.isRunning ? 'running' : 'stopped',
+      pid: process.pid,
+      origin: this.origin,
+      ipc_path: this.ipcPath,
+      started_at: this._startedAt,
+      connection: {
+        status: this._connectionStatus,
+        bridge_url: this.bridgeUrl,
+        company: this.companyName,
+        project: this.projectName,
+      },
+      accounts,
+      tasks: Array.from(this._activeTasks.values()).slice(-20),
+      pending_approvals: Array.from(this._pendingApprovals.values()),
+      logs: this._logs.slice(-50),
+      open_sockets: this._sockets.size,
+    };
+  }
+
+  _checkControlAuth(req) {
+    const header = String(req.headers['x-inagate-control-token'] || '');
+    const bearer = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+    return timingSafeMatch(header, this.controlToken) || timingSafeMatch(bearer, this.controlToken);
+  }
+
+  _trackServerSockets(server) {
+    server.on('connection', (socket) => {
+      this._sockets.add(socket);
+      socket.once('close', () => {
+        this._sockets.delete(socket);
+      });
+    });
+  }
+
+  async _handleRequest(req, res) {
+    const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
+    const pathname = parsedUrl.pathname;
+    const method = req.method || 'GET';
+
+    try {
+      if (method === 'GET' && pathname === '/health') {
+        return sendJson(res, 200, {
+          ok: true,
+          status: 'running',
+          pid: process.pid,
+          origin: this.origin,
+          ipc_path: this.ipcPath,
+          started_at: this._startedAt,
+          accounts: this.accountPool ? this.accountPool.getSnapshot().length : 0,
+          active_tasks: Array.from(this._activeTasks.values()).filter((t) => t.status === 'running').length,
+          pending_approvals: this._pendingApprovals.size,
+        });
+      }
+
+      if (method === 'GET' && pathname === '/api/state') {
+        if (!this._checkControlAuth(req)) {
+          return sendJson(res, 401, { ok: false, error: 'Unauthorized', code: ERROR_CODES.GATEWAY_UNAUTHORIZED });
+        }
+        return sendJson(res, 200, this.getStateSnapshot());
+      }
+
+      if (method === 'POST' && pathname === '/api/proxy/request') {
+        if (!this.credentialProxy) {
+          return sendJson(res, 503, { ok: false, error: 'CredentialProxy no configurado.' });
+        }
+        const sessionId = String(req.headers['x-inagate-proxy-session'] || '').trim();
+        const body = await readJsonBody(req);
+        const upstreamRes = await this.credentialProxy.proxyOutbound({
+          sessionId,
+          url: body.url,
+          method: body.method || 'POST',
+          headers: body.headers || {},
+          body: typeof body.body === 'string' ? body.body : (body.body !== undefined ? JSON.stringify(body.body) : undefined),
+          headerStyle: body.header_style || 'bearer',
+        });
+        const upstreamText = await upstreamRes.text();
+        return sendJson(res, upstreamRes.status, {
+          ok: upstreamRes.ok,
+          status: upstreamRes.status,
+          body: upstreamText,
+        });
+      }
+
+      if (method === 'POST' && pathname.startsWith('/api/approvals/') && pathname.endsWith('/decide')) {
+        if (!this._checkControlAuth(req)) {
+          return sendJson(res, 401, { ok: false, error: 'Unauthorized', code: ERROR_CODES.GATEWAY_UNAUTHORIZED });
+        }
+        const approvalId = decodeURIComponent(pathname.slice('/api/approvals/'.length, -'/decide'.length));
+        const body = await readJsonBody(req);
+        const decided = this.decideApproval(approvalId, body.decision || 'deny', { actor: body.actor || 'api' });
+        if (!decided) return sendJson(res, 404, { ok: false, error: `Aprobación '${approvalId}' no encontrada.` });
+        return sendJson(res, 200, { ok: true, approval: decided });
+      }
+
+      if (method === 'POST' && pathname === '/api/execute') {
+        if (!this._checkControlAuth(req)) {
+          return sendJson(res, 401, { ok: false, error: 'Unauthorized', code: ERROR_CODES.GATEWAY_UNAUTHORIZED });
+        }
+        if (!this.adapterRegistry) {
+          return sendJson(res, 503, { ok: false, error: 'AdapterRegistry no configurado.' });
+        }
+        const body = await readJsonBody(req);
+        const result = await this.executeThroughPool(body);
+        return sendJson(res, 200, { ok: true, result });
+      }
+
+      if (method === 'POST' && pathname === '/api/shutdown') {
+        if (!this._checkControlAuth(req)) {
+          return sendJson(res, 401, { ok: false, error: 'Unauthorized', code: ERROR_CODES.GATEWAY_UNAUTHORIZED });
+        }
+        sendJson(res, 200, { ok: true, status: 'stopping' });
+        setImmediate(() => {
+          this.stop().catch((err) => {
+            this.addLog('error', `Shutdown error: ${safeErrorMessage(err)}`);
+          });
+        });
+        return;
+      }
+
+      return sendJson(res, 404, { ok: false, error: 'Not Found' });
+    } catch (err) {
+      const status = err instanceof GatewayError ? err.status : 500;
+      const code = err instanceof GatewayError ? err.code : 'INTERNAL_ERROR';
+      return sendJson(res, status, { ok: false, error: safeErrorMessage(err), code });
+    }
+  }
+
+  /**
+   * Ejecuta una tarea usando AccountPool + ProviderAdapter + CredentialProxy (con failover 429 <500ms).
+   */
+  async executeThroughPool({
+    taskId = `tsk_${crypto.randomBytes(4).toString('hex')}`,
+    ownerId = 'default',
+    provider = 'antigravity',
+    model = null,
+    prompt = '',
+    effort = null,
+    cwd = process.cwd(),
+    attributionEnv = null,
+    extraOptions = {},
+    signal = undefined,
+  } = {}) {
+    const adapter = this.adapterRegistry.get(provider);
+    if (!adapter) {
+      throw new GatewayError(ERROR_CODES.ADAPTER_NOT_FOUND, `Adaptador '${provider}' no registrado.`, { status: 404 });
+    }
+
+    const runner = async (account) => {
+      const tracked = this.trackTask({
+        id: taskId,
+        title: String(prompt || '').slice(0, 80) || taskId,
+        provider,
+        account_id: account?.id || null,
+        status: 'running',
+      });
+
+      // Emitir sesión efímera de proxy de credenciales si está configurado
+      let proxySession = null;
+      let sandboxEnv = null;
+      if (this.credentialProxy) {
+        const credKey = account?.credentialKey || `${provider}/${account?.id || 'default'}`;
+        proxySession = this.credentialProxy.mintTaskSession({
+          taskId,
+          ownerId,
+          credentialKey: credKey,
+        });
+        sandboxEnv = this.credentialProxy.buildSandboxEnv({
+          gatewayUrl: this.origin,
+          sessionId: proxySession.sessionId,
+          extraEnv: {
+            ...(account?.profileHome ? { HOME: account.profileHome } : {}),
+            ...(attributionEnv || {}),
+          },
+        });
+      }
+
+      try {
+        const collected = { text: '', usage: null, finishReason: null, events: [], accountId: account?.id || null };
+        for await (const evt of adapter.execute({
+          taskId,
+          model,
+          prompt,
+          effort,
+          cwd,
+          account,
+          sandboxEnv,
+          gatewayUrl: this.origin,
+          proxySessionId: proxySession?.sessionId || null,
+          ...extraOptions,
+        }, { signal })) {
+          collected.events.push(evt);
+          if (evt.type === 'text' && typeof evt.text === 'string') collected.text += evt.text;
+          if (evt.type === 'usage') collected.usage = evt.usage;
+          if (evt.type === 'finish') collected.finishReason = evt.reason || 'completed';
+        }
+        this.finishTask(tracked.id, { status: 'completed', summary: collected.text.slice(0, 120) });
+        return collected;
+      } catch (err) {
+        this.finishTask(tracked.id, { status: 'failed', summary: safeErrorMessage(err) });
+        throw err;
+      } finally {
+        if (proxySession && this.credentialProxy) {
+          this.credentialProxy.revokeTaskSession(proxySession.sessionId);
+        }
+      }
+    };
+
+    if (this.accountPool) {
+      return this.accountPool.executeWithFailover({
+        ownerId,
+        provider,
+        taskId,
+        runFn: runner,
+        onFailover: (info) => {
+          this.addLog('warn', `Failover ${provider}: ${info.fromAccountId} → ${info.toAccountId} (${info.reason}, ${info.failoverMs}ms)`);
+          this.emitEvent('account_failover', info);
+        },
+      });
+    }
+    return runner(null);
+  }
+
+  async start() {
+    if (this.isRunning) return { origin: this.origin, port: this._port, ipcPath: this.ipcPath };
+    this._stopped = false;
+
+    this._httpServer = http.createServer((req, res) => {
+      this._handleRequest(req, res).catch((err) => {
+        sendJson(res, 500, { ok: false, error: safeErrorMessage(err) });
+      });
+    });
+    this._trackServerSockets(this._httpServer);
+
+    await new Promise((resolve, reject) => {
+      this._httpServer.once('error', reject);
+      this._httpServer.listen(this.requestedPort, this.host, () => {
+        this._httpServer.removeListener('error', reject);
+        resolve();
+      });
+    });
+
+    const addr = this._httpServer.address();
+    this._port = typeof addr === 'object' && addr ? addr.port : this.requestedPort;
+    this._startedAt = new Date().toISOString();
+
+    if (this.ipcPath && process.platform !== 'win32') {
+      fs.mkdirSync(path.dirname(this.ipcPath), { recursive: true, mode: 0o700 });
+      try { fs.unlinkSync(this.ipcPath); } catch (err) {
+        if (err && err.code !== 'ENOENT') throw err;
+      }
+      this._ipcServer = http.createServer((req, res) => {
+        this._handleRequest(req, res).catch((err) => {
+          sendJson(res, 500, { ok: false, error: safeErrorMessage(err) });
+        });
+      });
+      this._trackServerSockets(this._ipcServer);
+      await new Promise((resolve, reject) => {
+        this._ipcServer.once('error', reject);
+        this._ipcServer.listen(this.ipcPath, () => {
+          this._ipcServer.removeListener('error', reject);
+          resolve();
+        });
+      });
+      fs.chmodSync(this.ipcPath, 0o600);
+    }
+
+    this.addLog('info', `Gateway iniciado en ${this.origin}${this.ipcPath ? ` (IPC ${this.ipcPath})` : ''}`);
+    this.emitEvent('gateway', { status: 'running', origin: this.origin, port: this._port, ipc_path: this.ipcPath });
+    return { origin: this.origin, port: this._port, ipcPath: this.ipcPath, controlToken: this.controlToken };
+  }
+
+  /**
+   * Apagado determinístico: cierra todos los sockets rastreados y elimina el UNIX socket sin dejar huérfanos.
+   */
+  async stop({ closeTimeoutMs = 2000 } = {}) {
+    if (this._stopped) return;
+    this._stopped = true;
+    this.emitEvent('shutdown', { reason: 'requested' });
+
+    const servers = [this._httpServer, this._ipcServer].filter(Boolean);
+    for (const sock of this._sockets) {
+      try { sock.end(); } catch (err) {
+        if (process.env.DEBUG_GATEWAY === '1') process.stderr.write(`socket end warn: ${err.message}\n`);
+      }
+    }
+
+    const forceTimer = setTimeout(() => {
+      for (const sock of this._sockets) {
+        try { sock.destroy(); } catch (err) {
+          if (process.env.DEBUG_GATEWAY === '1') process.stderr.write(`socket destroy warn: ${err.message}\n`);
+        }
+      }
+    }, Math.min(closeTimeoutMs, 500));
+    forceTimer.unref?.();
+
+    await Promise.all(
+      servers.map((srv) => new Promise((resolve) => {
+        if (typeof srv.closeAllConnections === 'function') {
+          srv.closeAllConnections();
+        }
+        srv.close(() => resolve());
+      }))
+    );
+    clearTimeout(forceTimer);
+    for (const sock of this._sockets) {
+      try { sock.destroy(); } catch (err) {
+        if (process.env.DEBUG_GATEWAY === '1') process.stderr.write(`socket final destroy warn: ${err.message}\n`);
+      }
+    }
+    this._sockets.clear();
+
+    if (this.ipcPath) {
+      try { fs.unlinkSync(this.ipcPath); } catch (err) {
+        if (err && err.code !== 'ENOENT' && process.env.DEBUG_GATEWAY === '1') {
+          process.stderr.write(`ipc unlink warn: ${err.message}\n`);
+        }
+      }
+    }
+    this._httpServer = null;
+    this._ipcServer = null;
+    this._port = null;
+  }
+}

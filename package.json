@@ -1,15 +1,37 @@
 {
   "name": "inagate-bridge-connect",
-  "version": "1.1.0",
-  "description": "Kit de conexión a inagate-bridge: cliente CLI inagate-bridge-mcp (vía npx), ejemplos MCP e instructivos para agentes y humanos.",
+  "version": "2.0.0",
+  "description": "Gateway local bajo demanda, pool multi-cuenta, proxy de credenciales, adaptadores multi-proveedor y TUI Ink para INAGATE Bridge.",
   "license": "Apache-2.0",
   "type": "module",
   "bin": {
+    "inagate": "./bin/inagate.mjs",
+    "inagate-bridge-connect": "./bin/inagate.mjs",
     "inagate-bridge-mcp": "./cli/inagate-bridge-mcp.mjs",
     "inagate-bridge-executor": "./executor/inagate-bridge-executor.mjs"
   },
+  "files": [
+    "bin/",
+    "src/",
+    "cli/",
+    "executor/",
+    "examples/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "start": "node ./bin/inagate.mjs start",
+    "doctor": "node ./bin/inagate.mjs doctor",
+    "test": "node ./tests/test_t7_connect_suite.mjs",
+    "test:t7": "node ./tests/test_t7_connect_suite.mjs"
+  },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "1.32.1"
+    "@modelcontextprotocol/sdk": "1.32.1",
+    "ink": "^5.2.1",
+    "react": "^18.3.1"
+  },
+  "devDependencies": {
+    "ink-testing-library": "^4.0.0"
   },
   "engines": {
     "node": ">=18"
@@ -23,6 +45,9 @@
     "mcp",
     "model-context-protocol",
     "ai-agents",
+    "gateway",
+    "tui",
+    "ink",
     "cli"
   ]
 }
