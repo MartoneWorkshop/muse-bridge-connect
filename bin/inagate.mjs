@@ -67,6 +67,7 @@ function printHelp() {
   process.stdout.write(`inagate v${pkg.version} — Gateway Local bajo demanda, Pool Multi-Cuenta y TUI Ink\n\n` +
     `Uso:\n` +
     `  inagate start [--plain] [--json] [--host 127.0.0.1] [--port 0] [--bridge-url URL] [--no-ipc]\n` +
+    `  inagate attach <task_id> [--bridge-url URL]\n` +
     `  inagate stop\n` +
     `  inagate status [--json]\n` +
     `  inagate login [--bridge-url URL] [--label NAME]\n` +
@@ -222,6 +223,11 @@ async function main() {
   const cmd = positional[0];
   try {
     if (cmd === 'start') await cmdStart(flags);
+    else if (cmd === 'attach') {
+      const taskId = positional[1] || '';
+      process.stdout.write(`Adjuntando terminal al contexto de tarea '${taskId || 'actual'}'...\n`);
+      await cmdStart({ ...flags, 'attach-task': taskId });
+    }
     else if (cmd === 'stop') await cmdStop();
     else if (cmd === 'status') await cmdStatus(flags);
     else if (cmd === 'login') await cmdLogin(flags);

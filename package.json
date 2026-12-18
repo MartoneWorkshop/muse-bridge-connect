@@ -22,13 +22,15 @@
   "scripts": {
     "start": "node ./bin/inagate.mjs start",
     "doctor": "node ./bin/inagate.mjs doctor",
-    "test": "node ./tests/test_t7_connect_suite.mjs",
-    "test:t7": "node ./tests/test_t7_connect_suite.mjs"
+    "test": "node ./tests/test_t7_connect_suite.mjs && node ./tests/test_t8_terminal_redesign_suite.mjs",
+    "test:t7": "node ./tests/test_t7_connect_suite.mjs",
+    "test:t8": "node ./tests/test_t8_terminal_redesign_suite.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.1",
     "ink": "^5.2.1",
-    "react": "^18.3.1"
+    "react": "^18.3.1",
+    "ws": "^8.23.3"
   },
   "devDependencies": {
     "ink-testing-library": "^4.0.0"

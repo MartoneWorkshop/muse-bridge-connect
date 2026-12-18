@@ -15,6 +15,8 @@ import http from 'node:http';
 import path from 'node:path';
 import { GatewayError, ERROR_CODES, safeErrorMessage } from '../errors.mjs';
 import { assertSafeLoopbackBind, bindUrlHost } from './net-guard.mjs';
+import { RunOutputStore } from './output-ring.mjs';
+import { NotificationManager } from './notifications.mjs';
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_LOGS = 200;
@@ -86,6 +88,8 @@ export class LocalGatewayServer {
     accountPool = null,
     adapterRegistry = null,
     controlToken = null,
+    outputStore = null,
+    notifications = null,
   } = {}) {
     // Validación estricta al construir: rechaza 0.0.0.0, ::, ::ffff:0.0.0.0 o IPs no loopback
     this.host = assertSafeLoopbackBind(host);
@@ -99,6 +103,8 @@ export class LocalGatewayServer {
     this.accountPool = accountPool;
     this.adapterRegistry = adapterRegistry;
     this.controlToken = controlToken || `igctl_${crypto.randomBytes(24).toString('hex')}`;
+    this.outputStore = outputStore || new RunOutputStore();
+    this.notifications = notifications || new NotificationManager({ level: process.env.INAGATE_NOTIFY_LEVEL || 'action_only' });
 
     this.events = new EventEmitter();
     this._httpServer = null;
@@ -108,8 +114,10 @@ export class LocalGatewayServer {
     this._port = null;
     this._connectionStatus = 'disconnected';
     this._activeTasks = new Map();
+    this._subagents = new Map();
     this._pendingApprovals = new Map();
     this._logs = [];
+    this.globalPaused = false;
     this._stopped = false;
   }
 
@@ -180,8 +188,64 @@ export class LocalGatewayServer {
     };
     this._pendingApprovals.set(approvalId, item);
     this.addLog('warn', `Aprobación requerida [${approvalId}]: ${item.summary}`);
+    this.notifications.notify({
+      id: approvalId,
+      eventType: 'approval.requested',
+      title: `INAGATE · Aprobación (${item.employee})`,
+      message: item.summary,
+      shortcut: '[y]/[n] o /aprobar',
+    });
     this.emitEvent('approval_request', { approval: item });
     return item;
+  }
+
+  updateSubagentStatus({ id, name, status = 'running', step = '', taskId = null } = {}) {
+    if (!id) return null;
+    const entry = {
+      id: String(id),
+      name: String(name || id),
+      status: String(status),
+      step: String(step || '').slice(0, 100),
+      task_id: taskId || null,
+      updated_at: new Date().toISOString(),
+    };
+    this._subagents.set(entry.id, entry);
+    this.emitEvent('subagent_status', { subagent: entry, subagents: Array.from(this._subagents.values()) });
+    return entry;
+  }
+
+  appendRunOutput(runId, chunk, opts) {
+    return this.outputStore.append(runId, chunk, opts);
+  }
+
+  readLogTail(runId, opts) {
+    return this.outputStore.readTail(runId, opts);
+  }
+
+  setGlobalPaused(paused) {
+    this.globalPaused = Boolean(paused);
+    this.addLog('warn', this.globalPaused ? 'Pausa global ACTIVADA.' : 'Pausa global DESACTIVADA.');
+    this.emitEvent('gateway_paused', { paused: this.globalPaused });
+    return this.globalPaused;
+  }
+
+  async killTask(taskId, reason = 'cancelled by the user') {
+    const id = String(taskId);
+    let cancelled = false;
+    if (this.adapterRegistry) {
+      for (const adapter of this.adapterRegistry.list()) {
+        if (await adapter.cancel(id)) cancelled = true;
+      }
+    }
+    this.finishTask(id, { status: 'cancelled', summary: reason });
+    for (const sub of this._subagents.values()) {
+      if (sub.task_id === id && sub.status === 'running') {
+        sub.status = 'cancelled';
+        sub.step = reason;
+      }
+    }
+    this.emitEvent('task_cancelled', { task_id: id, reason, killed_process: cancelled });
+    return { task_id: id, outcome: cancelled ? 'requested' : 'already-finished', reason };
   }
 
   decideApproval(approvalId, decision, { actor = 'tui_user' } = {}) {
@@ -239,8 +303,10 @@ export class LocalGatewayServer {
       },
       accounts,
       tasks: Array.from(this._activeTasks.values()).slice(-20),
+      subagents: Array.from(this._subagents.values()),
       pending_approvals: Array.from(this._pendingApprovals.values()),
       logs: this._logs.slice(-50),
+      paused: this.globalPaused,
       open_sockets: this._sockets.size,
     };
   }
