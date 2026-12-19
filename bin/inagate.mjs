@@ -34,9 +34,10 @@ import {
   stopGatewayByState,
   writeGatewayState,
 } from '../src/gateway/lifecycle.mjs';
-import { runDeviceLoginFlow } from '../src/auth/device-flow.mjs';
+import { BRIDGE_CREDENTIAL_KEY, runDeviceLoginFlow } from '../src/auth/device-flow.mjs';
 import { BridgeApiClient } from '../src/bridge-client/api-client.mjs';
 import { BridgeWsClient } from '../src/bridge-client/ws-client.mjs';
+import { DEFAULT_BRIDGE_URL, normalizeBridgeUrl } from '../src/bridge-client/url.mjs';
 import { resolveWorkspaceContext } from '../src/workspace/tree.mjs';
 import { TurnChangeRecorder } from '../src/workspace/turn-changes.mjs';
 import { SkillManager } from '../src/skills/skill-manager.mjs';
@@ -44,7 +45,7 @@ import { MultiModelOrchestrator } from '../src/gateway/orchestrator.mjs';
 import { createDefaultRegistry, formatDoctorPlain, runDoctor, serializeBoundedEvent } from '../src/cli/doctor.mjs';
 import { attachPlainReporter } from '../src/cli/plain.mjs';
 import { launchInkTui, launchTerminalTui } from '../src/tui/app.mjs';
-import { safeErrorMessage } from '../src/errors.mjs';
+import { ERROR_CODES, safeErrorMessage } from '../src/errors.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../package.json'), 'utf8'));
@@ -96,52 +97,131 @@ function printHelp() {
   );
 }
 
-async function resolveBootstrapWorkspace({ apiClient, workspaceContext, requestedCompanyId = null, companyNameFallback = 'INAGATE' }) {
-  const companyId = requestedCompanyId || workspaceContext?.remembered_company_id || null;
-  try {
-    const boot = await apiClient.bootstrap({ companyId, cwdHash: workspaceContext?.cwd_hash });
-    if (boot && boot.ok) return boot;
-  } catch {
-    // Offline / sin dispositivo emparejado aún: arranca funcional sobre el árbol local con estado local limpio
-  }
-  return {
-    user: { id: 'local', name: os.userInfo().username || 'Usuario', role: 'user', default_company_id: 'local_co' },
-    companies: [{ id: 'local_co', name: companyNameFallback, is_default: true, trusted_employee_id: null }],
-    active_company: { id: 'local_co', name: companyNameFallback, is_default: true, trusted_employee_id: null },
-    trusted_employee: null,
-    employees_by_department: [],
-    catalog_models: [
-      { model_key: 'gemini-4-carbon-low', scaffold_tier: 'minimal' },
-      { model_key: 'gemini-4-hydrogen-low', scaffold_tier: 'guided' },
-    ],
-    pending_approvals: [],
-  };
-}
-
 function readStoredDeviceSession(credentialStore) {
   try {
-    return credentialStore.get('bridge/device_session') || null;
+    return credentialStore.resolve(BRIDGE_CREDENTIAL_KEY) || credentialStore.resolve('bridge/device_session') || null;
   } catch {
     return null;
   }
 }
 
+function resolveBridgeUrl(flags, deviceSession = null) {
+  const raw = flags['bridge-url'] || process.env.BRIDGE_URL || deviceSession?.bridge_url || DEFAULT_BRIDGE_URL;
+  return normalizeBridgeUrl(raw);
+}
+
+async function tryBootstrapWorkspace({ apiClient, workspaceContext, requestedCompanyId = null }) {
+  const companyId = requestedCompanyId || workspaceContext?.remembered_company_id || null;
+  try {
+    const boot = await apiClient.bootstrap({ companyId, cwdHash: workspaceContext?.cwd_hash });
+    if (boot && boot.ok) {
+      return { ok: true, workspace: boot, bridgeUrl: apiClient.bridgeUrl };
+    }
+    return {
+      ok: false,
+      authRequired: false,
+      connectRequired: true,
+      bridgeUrl: apiClient.bridgeUrl,
+      error: 'Respuesta inválida del Bridge al conectar.',
+    };
+  } catch (err) {
+    const isUnauthorized = err?.status === 401 || err?.code === ERROR_CODES.GATEWAY_UNAUTHORIZED;
+    return {
+      ok: false,
+      authRequired: isUnauthorized,
+      connectRequired: !isUnauthorized,
+      bridgeUrl: apiClient.bridgeUrl,
+      error: safeErrorMessage(err),
+    };
+  }
+}
+
 async function cmdStart(flags, { bareInvocation = false } = {}) {
   const credentialStore = new CredentialStore();
-  const bridgeUrl = String(flags['bridge-url'] || process.env.BRIDGE_URL || 'https://bridge.martoneworkshop.com');
+  let currentSession = readStoredDeviceSession(credentialStore);
+  let bridgeUrl = resolveBridgeUrl(flags, currentSession);
   const host = String(flags.host || '127.0.0.1');
   const port = flags.port !== undefined ? Number(flags.port) : 0;
   const ipcPath = flags['no-ipc'] ? null : defaultIpcPath();
   const stateFile = defaultStateFile();
   const cwd = flags.cwd ? path.resolve(String(flags.cwd)) : process.cwd();
   const workspaceContext = resolveWorkspaceContext({ cwd, addDirs: flags['add-dir'] || [] });
-  const deviceSession = readStoredDeviceSession(credentialStore);
+  const resolveToken = () => currentSession?.access_token || readStoredDeviceSession(credentialStore)?.access_token || process.env.INAGATE_TOKEN || null;
   const apiClient = new BridgeApiClient({
     bridgeUrl,
-    getToken: () => deviceSession?.access_token || process.env.INAGATE_TOKEN || null,
+    getToken: resolveToken,
   });
   const plainMode = Boolean(flags.plain || flags.json || !process.stdout.isTTY);
   const attachTaskId = flags['attach-task'] || null;
+
+  const prepareInteractiveWorkspace = async () => {
+    const token = resolveToken();
+    if (!token) {
+      return { ok: false, authRequired: true, connectRequired: false, bridgeUrl: apiClient.bridgeUrl, error: null };
+    }
+    const boot = await tryBootstrapWorkspace({
+      apiClient,
+      workspaceContext,
+      requestedCompanyId: flags.company || null,
+    });
+    if (!boot.ok && boot.authRequired && !process.env.INAGATE_TOKEN) {
+      try { credentialStore.delete(BRIDGE_CREDENTIAL_KEY); } catch { /* ignore */ }
+      currentSession = null;
+    }
+    return boot;
+  };
+
+  const makeAuthHandlers = ({ onConnected = null } = {}) => ({
+    onLogin: async ({ onPrompt, signal } = {}) => {
+      const res = await runDeviceLoginFlow({
+        bridgeUrl: apiClient.bridgeUrl,
+        credentialStore,
+        deviceLabel: String(flags.label || os.hostname()),
+        onPrompt,
+        signal,
+      });
+      currentSession = readStoredDeviceSession(credentialStore);
+      bridgeUrl = res.bridge_url || apiClient.bridgeUrl;
+      apiClient.bridgeUrl = bridgeUrl;
+      const boot = await tryBootstrapWorkspace({
+        apiClient,
+        workspaceContext,
+        requestedCompanyId: flags.company || null,
+      });
+      if (boot.ok) {
+        if (typeof onConnected === 'function') onConnected({ session: currentSession, bridgeUrl: boot.bridgeUrl || bridgeUrl });
+        return { ok: true, workspace: boot.workspace, bridgeUrl: boot.bridgeUrl || bridgeUrl };
+      }
+      return {
+        ok: false,
+        authRequired: boot.authRequired,
+        connectRequired: boot.connectRequired,
+        bridgeUrl: boot.bridgeUrl || apiClient.bridgeUrl,
+        error: boot.error,
+      };
+    },
+    onConnect: async () => {
+      if (!resolveToken()) {
+        return { ok: false, authRequired: true, bridgeUrl: apiClient.bridgeUrl, error: 'Sin sesión activa. Iniciá sesión primero.' };
+      }
+      const boot = await tryBootstrapWorkspace({
+        apiClient,
+        workspaceContext,
+        requestedCompanyId: flags.company || null,
+      });
+      if (boot.ok) {
+        if (typeof onConnected === 'function') onConnected({ session: currentSession, bridgeUrl: boot.bridgeUrl || apiClient.bridgeUrl });
+        return { ok: true, workspace: boot.workspace, bridgeUrl: boot.bridgeUrl || apiClient.bridgeUrl };
+      }
+      return {
+        ok: false,
+        authRequired: boot.authRequired,
+        connectRequired: boot.connectRequired,
+        bridgeUrl: boot.bridgeUrl || apiClient.bridgeUrl,
+        error: boot.error,
+      };
+    },
+  });
 
   // D-02: Si ya existe un Gateway Local vivo y estamos en TTY interactivo (bare `inagate` o `attach`),
   // adjuntarnos limpiamente vía IPC `gateway.sock` en vez de fallar con exit 1!
@@ -156,12 +236,7 @@ async function cmdStart(flags, { bareInvocation = false } = {}) {
         attachTaskId,
       });
       await attached.attach();
-      const workspace = await resolveBootstrapWorkspace({
-        apiClient,
-        workspaceContext,
-        requestedCompanyId: flags.company || null,
-        companyNameFallback: String(flags.company || workspaceContext.project_name || 'INAGATE'),
-      });
+      const bootState = await prepareInteractiveWorkspace();
       const turnChanges = new TurnChangeRecorder({ projectRoot: workspaceContext.project_root });
       const skillManager = new SkillManager({ projectRoot: workspaceContext.project_root });
       const shutdownAttached = async () => {
@@ -170,12 +245,16 @@ async function cmdStart(flags, { bareInvocation = false } = {}) {
       };
       const tui = launchTerminalTui({
         gateway: attached,
-        workspace,
+        workspace: bootState.ok ? bootState.workspace : { auth_required: true },
         workspaceContext,
         apiClient,
         skillManager,
         turnChanges,
         initialAttachTaskId: attachTaskId,
+        authRequired: !bootState.ok && Boolean(bootState.authRequired),
+        connectRequired: !bootState.ok && Boolean(bootState.connectRequired),
+        bridgeUrl: bootState.bridgeUrl || apiClient.bridgeUrl,
+        ...makeAuthHandlers(),
         onQuit: shutdownAttached,
       });
       await tui.waitUntilExit();
@@ -220,11 +299,24 @@ async function cmdStart(flags, { bareInvocation = false } = {}) {
   }, stateFile);
 
   let bridgeClient = null;
-  if (deviceSession?.access_token && !plainMode) {
+  let failoverBound = false;
+  const ensureBridgeWs = (session = currentSession, targetBridgeUrl = apiClient.bridgeUrl) => {
+    const tok = session?.access_token || resolveToken();
+    if (!tok || plainMode) return null;
+    const normalizedTarget = normalizeBridgeUrl(targetBridgeUrl);
+    if (bridgeClient) {
+      if (bridgeClient.bridgeUrl !== normalizedTarget) {
+        bridgeClient.disconnect();
+        bridgeClient = null;
+      } else {
+        if (bridgeClient.status === 'offline') bridgeClient.connect().catch(() => {});
+        return bridgeClient;
+      }
+    }
     bridgeClient = new BridgeWsClient({
-      bridgeUrl,
-      getToken: () => deviceSession.access_token,
-      deviceId: deviceSession.device_id || os.hostname(),
+      bridgeUrl: normalizedTarget,
+      getAccessToken: resolveToken,
+      deviceId: session?.device_id || os.hostname(),
     });
     bridgeClient.events.on('ready', () => gateway.setConnectionState({ status: 'connected' }));
     bridgeClient.events.on('disconnected', () => gateway.setConnectionState({ status: 'reconnecting' }));
@@ -240,16 +332,20 @@ async function cmdStart(flags, { bareInvocation = false } = {}) {
     bridgeClient.connect().catch(() => {});
 
     // /cuentas → Web: avisa rotación de cuenta (solo etiquetas y motivo; JAMÁS porcentajes/saldos — H-07)
-    accountPool.events.on('account_failover', (ev) => {
-      bridgeClient.emitTerminalEvent('account.rotated', {
-        provider: ev.provider,
-        from_label: ev.fromLabel,
-        to_label: ev.toLabel,
-        reason: ev.reason,
-        policy: ev.policy,
+    if (!failoverBound) {
+      failoverBound = true;
+      accountPool.events.on('account_failover', (ev) => {
+        bridgeClient?.emitTerminalEvent('account.rotated', {
+          provider: ev.provider,
+          from_label: ev.fromLabel,
+          to_label: ev.toLabel,
+          reason: ev.reason,
+          policy: ev.policy,
+        });
       });
-    });
-  }
+    }
+    return bridgeClient;
+  };
 
   const orchestrator = new MultiModelOrchestrator({
     gateway,
@@ -257,7 +353,7 @@ async function cmdStart(flags, { bareInvocation = false } = {}) {
     adapterRegistry,
     apiClient,
     bridgeClient,
-    ownerId: deviceSession?.agent?.id || 'local',
+    ownerId: currentSession?.owner_id || currentSession?.agent?.id || 'local',
   });
 
   let cleaning = false;
@@ -275,32 +371,65 @@ async function cmdStart(flags, { bareInvocation = false } = {}) {
   process.once('SIGTERM', () => { shutdown().finally(() => process.exit(0)); });
 
   if (!plainMode) {
-    const workspace = await resolveBootstrapWorkspace({
-      apiClient,
-      workspaceContext,
-      requestedCompanyId: flags.company || null,
-      companyNameFallback: String(flags.company || workspaceContext.project_name || 'INAGATE'),
-    });
-    const tui = flags.monitor
-      ? launchInkTui({
+    let bootState = await prepareInteractiveWorkspace();
+    if (bootState.ok) {
+      ensureBridgeWs(currentSession, bootState.bridgeUrl || bridgeUrl);
+    }
+    if (flags.monitor) {
+      if (!bootState.ok) {
+        if (bootState.authRequired) {
+          process.stderr.write('Sin sesión activa en INAGATE. Iniciá sesión primero para continuar.\n');
+          const authRes = await makeAuthHandlers({
+            onConnected: ({ session, bridgeUrl: nextUrl }) => ensureBridgeWs(session, nextUrl),
+          }).onLogin({
+            onPrompt: ({ message, url, code }) => {
+              process.stderr.write(`${message}\n  URL:    ${url}\n  CÓDIGO: ${code}\nEsperando aprobación...\n`);
+            },
+          });
+          if (!authRes.ok) {
+            process.stderr.write(`inagate: ${authRes.error || 'No se pudo conectar al Bridge.'}\n`);
+            await shutdown();
+            process.exitCode = 1;
+            return;
+          }
+          bootState = { ok: true, workspace: authRes.workspace, bridgeUrl: authRes.bridgeUrl };
+        } else {
+          process.stderr.write(`inagate: ${bootState.error || 'No se pudo conectar al Bridge.'}\n`);
+          await shutdown();
+          process.exitCode = 1;
+          return;
+        }
+      }
+      const tui = launchInkTui({
         gateway,
-        workspace,
+        workspace: bootState.workspace,
         bridgeClient,
-        onDoctor: () => runDoctor({ credentialStore, stateFile, bridgeUrl, accountPool }),
-        onQuit: shutdown,
-      })
-      : launchTerminalTui({
-        gateway,
-        workspace,
-        workspaceContext,
-        bridgeClient,
-        apiClient,
-        skillManager,
-        turnChanges,
-        orchestrator,
-        initialAttachTaskId: attachTaskId,
+        onDoctor: () => runDoctor({ credentialStore, stateFile, bridgeUrl: apiClient.bridgeUrl, accountPool }),
         onQuit: shutdown,
       });
+      await tui.waitUntilExit();
+      await shutdown();
+      return;
+    }
+
+    const tui = launchTerminalTui({
+      gateway,
+      workspace: bootState.ok ? bootState.workspace : { auth_required: true },
+      workspaceContext,
+      bridgeClient,
+      apiClient,
+      skillManager,
+      turnChanges,
+      orchestrator,
+      initialAttachTaskId: attachTaskId,
+      authRequired: !bootState.ok && Boolean(bootState.authRequired),
+      connectRequired: !bootState.ok && Boolean(bootState.connectRequired),
+      bridgeUrl: bootState.bridgeUrl || apiClient.bridgeUrl,
+      ...makeAuthHandlers({
+        onConnected: ({ session, bridgeUrl: nextUrl }) => ensureBridgeWs(session, nextUrl),
+      }),
+      onQuit: shutdown,
+    });
     await tui.waitUntilExit();
     await shutdown();
   } else if (flags.once) {
@@ -325,8 +454,9 @@ async function cmdStatus(flags) {
 }
 
 async function cmdLogin(flags) {
-  const bridgeUrl = String(flags['bridge-url'] || process.env.BRIDGE_URL || 'https://bridge.martoneworkshop.com');
   const credentialStore = new CredentialStore();
+  const currentSession = readStoredDeviceSession(credentialStore);
+  const bridgeUrl = resolveBridgeUrl(flags, currentSession);
   const result = await runDeviceLoginFlow({
     bridgeUrl,
     credentialStore,
@@ -335,12 +465,15 @@ async function cmdLogin(flags) {
       process.stderr.write(`${message}\n  URL:    ${url}\n  CÓDIGO: ${code}\nEsperando aprobación...\n`);
     },
   });
-  process.stdout.write(`Dispositivo emparejado OK: ${result.device_id} (usuario: ${result.agent?.id || 'ok'})\n`);
+  process.stdout.write(`Dispositivo emparejado OK: ${result.device_id} (usuario: ${result.agent?.id || 'ok'} · bridge: ${result.bridge_url})\n`);
 }
 
 async function cmdDoctor(flags) {
-  const bridgeUrl = String(flags['bridge-url'] || process.env.BRIDGE_URL || 'https://bridge.martoneworkshop.com');
+  const credentialStore = new CredentialStore();
+  const currentSession = readStoredDeviceSession(credentialStore);
+  const bridgeUrl = resolveBridgeUrl(flags, currentSession);
   const report = await runDoctor({
+    credentialStore,
     bridgeUrl,
     skipNetwork: Boolean(flags['skip-network']),
   });

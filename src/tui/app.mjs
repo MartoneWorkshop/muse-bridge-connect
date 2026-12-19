@@ -62,6 +62,7 @@ export function GatewayTuiApp({
   sessionController = null,
   workspace = null,
   bridgeClient = null,
+  authRequired = false,
   onPair = null,
   onReconnect = null,
   onDoctor = null,
@@ -69,9 +70,10 @@ export function GatewayTuiApp({
   initialBanner = null,
 } = {}) {
   const { exit } = useApp();
+  const mustAuth = Boolean(authRequired || workspace?.auth_required);
   const controller = useMemo(
-    () => sessionController || new TerminalSessionController({ workspace: workspace || {}, gateway, bridgeClient }),
-    [sessionController, workspace, gateway, bridgeClient]
+    () => sessionController || new TerminalSessionController({ workspace: mustAuth ? { auth_required: true } : (workspace || {}), gateway, bridgeClient }),
+    [sessionController, workspace, gateway, bridgeClient, mustAuth]
   );
 
   const [snap, setSnap] = useState(() => gateway.getStateSnapshot());
@@ -125,6 +127,13 @@ export function GatewayTuiApp({
     if (key.ctrl && String(input || '').toLowerCase() === 'c') {
       setNotice('Cerrando Gateway limpiamente…');
       Promise.resolve(typeof onQuit === 'function' ? onQuit() : gateway.stop()).finally(() => exit());
+      return;
+    }
+
+    if (mustAuth || wsState.auth_required) {
+      if (!key.ctrl && !key.meta && String(input || '').toLowerCase() === 'q') {
+        Promise.resolve(typeof onQuit === 'function' ? onQuit() : gateway.stop()).finally(() => exit());
+      }
       return;
     }
 
@@ -249,6 +258,16 @@ export function GatewayTuiApp({
     ? `${activeCompany.name}${activeCompany.is_default ? '★' : ''}`
     : `${conn.company || 'INAGATE'}/${conn.project || 'default'}`;
   const trustedLabel = trusted ? `${trusted.name} (${trusted.model_key || 'default'})` : '⚠ Sin confianza (fallback)';
+
+  if (mustAuth || wsState.auth_required) {
+    return h(
+      Box,
+      { flexDirection: 'column', width: '100%' },
+      h(Text, { bold: true, color: 'cyan' }, 'INAGATE GATEWAY v2 · Login requerido'),
+      h(Text, { color: 'yellow' }, 'Sin sesión activa. Ejecutá `inagate login` o iniciá `inagate` para conectar antes de ver empresas u opciones.'),
+      h(Text, { dimColor: true }, '[q] / [Ctrl+C] Salir')
+    );
+  }
 
   return h(
     Box,

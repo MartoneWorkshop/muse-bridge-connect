@@ -20,13 +20,15 @@ import {
   buildAuthMessage,
   buildCleanWsUrl,
 } from './protocol.mjs';
+import { normalizeBridgeUrl } from './url.mjs';
 
 const BACKOFF_CAPS_MS = [500, 1000, 2000, 4000, 8000, 10000];
 
 export class BridgeWsClient {
   constructor({
     bridgeUrl,
-    getAccessToken,
+    getAccessToken = null,
+    getToken = null,
     refreshAccessToken = null,
     reconcileRestFn = null,
     deviceId = null,
@@ -36,9 +38,9 @@ export class BridgeWsClient {
     wsFactory = (url) => new WebSocket(url),
     randomFn = Math.random,
   } = {}) {
-    this.bridgeUrl = String(bridgeUrl || '').replace(/\/+$/, '');
+    this.bridgeUrl = normalizeBridgeUrl(bridgeUrl);
     this.wsUrl = assertNoTokenInWsUrl(buildCleanWsUrl(this.bridgeUrl));
-    this.getAccessToken = getAccessToken;
+    this.getAccessToken = typeof getAccessToken === 'function' ? getAccessToken : getToken;
     this.refreshAccessToken = refreshAccessToken;
     this.reconcileRestFn = reconcileRestFn;
     this.deviceId = deviceId;

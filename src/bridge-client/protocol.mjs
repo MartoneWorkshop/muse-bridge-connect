@@ -4,6 +4,7 @@
  */
 
 import { GatewayError, ERROR_CODES } from '../errors.mjs';
+import { DEFAULT_BRIDGE_URL, normalizeBridgeUrl } from './url.mjs';
 
 export const PROTOCOL_VERSION = 2;
 
@@ -34,7 +35,7 @@ export const TERMINAL_TO_WEB_EVENTS = Object.freeze(new Set([
 ]));
 
 export function buildCleanWsUrl(bridgeUrl) {
-  const u = new URL(String(bridgeUrl || 'https://bridge.martoneworkshop.com'));
+  const u = new URL(normalizeBridgeUrl(bridgeUrl || DEFAULT_BRIDGE_URL));
   u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:';
   const basePath = u.pathname.replace(/\/+$/, '');
   u.pathname = `${basePath}/ws`;

@@ -206,23 +206,25 @@ export class TerminalSessionController {
   }
 
   _normalizeWorkspace(ws) {
-    const companies = Array.isArray(ws.companies) ? ws.companies : [];
-    const activeCompany = ws.active_company || companies.find((c) => c.is_default) || companies[0] || null;
-    const trustedEmployee = ws.trusted_employee || null;
-    const fallbackMode = !trustedEmployee;
+    const authRequired = Boolean(ws?.auth_required);
+    const companies = authRequired ? [] : (Array.isArray(ws.companies) ? ws.companies : []);
+    const activeCompany = authRequired ? null : (ws.active_company || companies.find((c) => c.is_default) || companies[0] || null);
+    const trustedEmployee = authRequired ? null : (ws.trusted_employee || null);
+    const fallbackMode = authRequired ? false : !trustedEmployee;
     return {
       user: ws.user || { id: 'local', name: 'Usuario', role: 'user', default_company_id: null },
+      auth_required: authRequired,
       companies,
       active_company: activeCompany,
       trusted_employee: trustedEmployee,
       fallback_mode: fallbackMode,
-      delegation_allowed: !fallbackMode,
-      fallback_notice: fallbackMode
+      delegation_allowed: !authRequired && !fallbackMode,
+      fallback_notice: (!authRequired && fallbackMode)
         ? 'Sin empleado de confianza en esta empresa: operando en modo directo sin delegación. Ejecutá /mascota para crear uno o /empleados confianza <nombre>.'
         : null,
-      employees_by_department: Array.isArray(ws.employees_by_department) ? ws.employees_by_department : [],
-      catalog_models: Array.isArray(ws.catalog_models) ? ws.catalog_models : [],
-      pending_approvals: Array.isArray(ws.pending_approvals) ? ws.pending_approvals : [],
+      employees_by_department: authRequired ? [] : (Array.isArray(ws.employees_by_department) ? ws.employees_by_department : []),
+      catalog_models: authRequired ? [] : (Array.isArray(ws.catalog_models) ? ws.catalog_models : []),
+      pending_approvals: authRequired ? [] : (Array.isArray(ws.pending_approvals) ? ws.pending_approvals : []),
     };
   }
 
@@ -404,6 +406,18 @@ export class TerminalSessionController {
    * Ejecuta `!<cmd>`, comando `/` o mensaje libre del usuario.
    */
   async executeInput(rawInput) {
+    if (this.state.auth_required) {
+      const parsedAuth = parseSlashInput(rawInput);
+      if (parsedAuth.isCommand && parsedAuth.command === 'salir') {
+        return { ok: true, kind: 'exit_requested', text: 'Cerrando sesión de terminal limpiamente…' };
+      }
+      return {
+        ok: false,
+        kind: 'auth_required',
+        text: 'Sin sesión activa. Completá el login primero antes de usar empresas u opciones.',
+      };
+    }
+
     // 1. Shell passthrough `!<cmd>` vs escape `!!`
     const bang = classifyBangInput(rawInput);
     if (bang.kind === 'escaped_chat') {

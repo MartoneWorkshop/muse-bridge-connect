@@ -9,6 +9,7 @@
 
 import { CredentialStore } from '../credentials/store.mjs';
 import { BRIDGE_CREDENTIAL_KEY } from '../auth/device-flow.mjs';
+import { DEFAULT_BRIDGE_URL, normalizeBridgeUrl } from '../bridge-client/url.mjs';
 import { assertSafeLoopbackBind, isWildcardHost } from '../gateway/net-guard.mjs';
 import { getGatewayStatus } from '../gateway/lifecycle.mjs';
 import { AdapterRegistry } from '../adapters/registry.mjs';
@@ -60,7 +61,7 @@ export function createDefaultRegistry({ credentialStore, fetchFn = globalThis.fe
 export async function runDoctor({
   credentialStore = new CredentialStore(),
   stateFile = undefined,
-  bridgeUrl = process.env.BRIDGE_URL || 'https://bridge.martoneworkshop.com',
+  bridgeUrl = undefined,
   skipNetwork = false,
   fetchFn = globalThis.fetch,
   accountPool = null,
@@ -128,8 +129,15 @@ export async function runDoctor({
   );
 
   // 7. Conectividad opcional al Bridge
-  if (!skipNetwork && bridgeUrl) {
-    const url = `${String(bridgeUrl).replace(/\/+$/, '')}/health`;
+  let storedBridgeUrl = null;
+  try {
+    storedBridgeUrl = credentialStore.resolve(BRIDGE_CREDENTIAL_KEY)?.bridge_url || null;
+  } catch {
+    storedBridgeUrl = null;
+  }
+  const effectiveBridgeUrl = normalizeBridgeUrl(bridgeUrl || process.env.BRIDGE_URL || storedBridgeUrl || DEFAULT_BRIDGE_URL);
+  if (!skipNetwork && effectiveBridgeUrl) {
+    const url = `${effectiveBridgeUrl}/health`;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 3000);
     try {

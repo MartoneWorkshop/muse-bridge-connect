@@ -9,6 +9,7 @@
 
 import os from 'node:os';
 import { GatewayError, ERROR_CODES } from '../errors.mjs';
+import { buildBridgeUrlCandidates, normalizeBridgeUrl } from '../bridge-client/url.mjs';
 
 export const BRIDGE_CREDENTIAL_KEY = 'inagate/bridge-session';
 
@@ -51,35 +52,56 @@ export async function startDeviceLogin({
   fetchFn = globalThis.fetch,
   signal = undefined,
 } = {}) {
-  const base = String(bridgeUrl || '').replace(/\/+$/, '');
-  const res = await fetchFn(`${base}/api/auth/device/start`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      client_name: 'inagate-bridge-connect',
-      device_label: deviceLabel,
-      hostname: os.hostname(),
-      platform: `${process.platform}-${process.arch}`,
-      scope,
-    }),
-    signal,
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || !data.ok) {
-    throw new GatewayError(
-      ERROR_CODES.DEVICE_FLOW_FAILED,
-      data.error || `Error iniciando Device Flow (HTTP ${res.status}).`,
-      { status: res.status || 500 }
-    );
+  const candidates = buildBridgeUrlCandidates(bridgeUrl);
+  const triedEndpoints = [];
+  let lastError = null;
+
+  for (let i = 0; i < candidates.length; i++) {
+    const base = candidates[i];
+    const endpoint = `${base}/api/auth/device/start`;
+    triedEndpoints.push(endpoint);
+    const res = await fetchFn(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client_name: 'inagate-bridge-connect',
+        device_label: deviceLabel,
+        hostname: os.hostname(),
+        platform: `${process.platform}-${process.arch}`,
+        scope,
+      }),
+      signal,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.ok) {
+      const safeVerificationUri = assertNoTokenInUrl(data.verification_uri);
+      return {
+        device_code: data.device_code,
+        user_code: data.user_code,
+        verification_uri: safeVerificationUri,
+        expires_in: Number(data.expires_in) || 600,
+        interval: Math.max(1, Number(data.interval) || 2),
+        bridge_url: base,
+      };
+    }
+    lastError = {
+      status: res.status || 500,
+      error: data.error || null,
+    };
+    if (res.status === 404 && i < candidates.length - 1) {
+      continue;
+    }
+    break;
   }
-  const safeVerificationUri = assertNoTokenInUrl(data.verification_uri);
-  return {
-    device_code: data.device_code,
-    user_code: data.user_code,
-    verification_uri: safeVerificationUri,
-    expires_in: Number(data.expires_in) || 600,
-    interval: Math.max(1, Number(data.interval) || 2),
-  };
+
+  const msg = lastError?.status === 404
+    ? `Error iniciando Device Flow (HTTP 404) en ${triedEndpoints.join(' ni ')}. Verificá --bridge-url (para staging/preview usá /preview).`
+    : (lastError?.error || `Error iniciando Device Flow (HTTP ${lastError?.status || 500}).`);
+  throw new GatewayError(
+    ERROR_CODES.DEVICE_FLOW_FAILED,
+    msg,
+    { status: lastError?.status || 500, detail: { tried: triedEndpoints } }
+  );
 }
 
 export async function pollDeviceLoginOnce({
@@ -88,7 +110,7 @@ export async function pollDeviceLoginOnce({
   fetchFn = globalThis.fetch,
   signal = undefined,
 } = {}) {
-  const base = String(bridgeUrl || '').replace(/\/+$/, '');
+  const base = normalizeBridgeUrl(bridgeUrl);
   const res = await fetchFn(`${base}/api/auth/device/poll`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -139,12 +161,13 @@ export async function runDeviceLoginFlow({
     });
   }
 
+  const resolvedBridgeUrl = started.bridge_url || normalizeBridgeUrl(bridgeUrl);
   const deadline = Date.now() + Math.min(maxWaitMs, started.expires_in * 1000);
   const stepMs = Number(pollIntervalMs) > 0 ? Number(pollIntervalMs) : started.interval * 1000;
 
   while (Date.now() < deadline) {
     const poll = await pollDeviceLoginOnce({
-      bridgeUrl,
+      bridgeUrl: resolvedBridgeUrl,
       deviceCode: started.device_code,
       fetchFn,
       signal,
@@ -155,7 +178,7 @@ export async function runDeviceLoginFlow({
         ? credentialStore.set(BRIDGE_CREDENTIAL_KEY, {
           kind: 'bridge-device-session',
           provider: 'inagate-bridge',
-          bridge_url: String(bridgeUrl).replace(/\/+$/, ''),
+          bridge_url: resolvedBridgeUrl,
           device_id: payload.device_id,
           device_label: payload.device_label || deviceLabel,
           owner_id: payload.agent?.id || null,
@@ -166,6 +189,7 @@ export async function runDeviceLoginFlow({
         : null;
       return {
         ok: true,
+        bridge_url: resolvedBridgeUrl,
         device_id: payload.device_id,
         agent: payload.agent,
         credential: saved,
@@ -184,7 +208,7 @@ export async function revokePairedDevice({
   credentialStore = null,
   fetchFn = globalThis.fetch,
 } = {}) {
-  const base = String(bridgeUrl || '').replace(/\/+$/, '');
+  const base = normalizeBridgeUrl(bridgeUrl);
   const res = await fetchFn(`${base}/api/auth/device/revoke`, {
     method: 'POST',
     headers: {

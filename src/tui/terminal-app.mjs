@@ -12,7 +12,7 @@
  *   - Soporte `NO_COLOR`, `80×24`, `Queue + Steer`, `!<cmd>`, autocompletado `/` y `@`, relevos multi-modelo `⇄`.
  */
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Box, Static, Text, render, useApp, useInput, useStdout } from 'ink';
 import {
   TerminalSessionController,
@@ -71,16 +71,23 @@ export function FunctionalTerminalApp({
   onQuit = null,
   noColor = Boolean(process.env.NO_COLOR),
   initialAttachTaskId = null,
+  authRequired = false,
+  connectRequired = false,
+  bridgeUrl = 'https://bridge.martoneworkshop.com',
+  onLogin = null,
+  onConnect = null,
+  autoStartLogin = true,
 } = {}) {
   const { exit } = useApp();
   const { stdout } = useStdout();
   const cols = Math.max(40, stdout?.columns || 80);
 
   const c = (color) => (noColor ? undefined : color);
+  const initialGate = authRequired ? 'login_required' : (connectRequired ? 'connect_required' : 'none');
 
   const controller = useMemo(
     () => sessionController || new TerminalSessionController({
-      workspace: workspace || {},
+      workspace: initialGate !== 'none' ? { auth_required: true } : (workspace || {}),
       workspaceContext,
       gateway,
       bridgeClient,
@@ -89,8 +96,17 @@ export function FunctionalTerminalApp({
       turnChanges,
       orchestrator,
     }),
-    [sessionController, workspace, workspaceContext, gateway, bridgeClient, apiClient, skillManager, turnChanges, orchestrator]
+    [sessionController, workspace, workspaceContext, gateway, bridgeClient, apiClient, skillManager, turnChanges, orchestrator, initialGate]
   );
+
+  const formatBootHeader = (st) => {
+    const co = st.active_company?.name || gateway?.companyName || 'INAGATE';
+    const tr = st.trusted_employee?.name || 'sin-confianza';
+    const dir = workspaceContext?.display_path || '.';
+    const br = workspaceContext?.git_branch ? ` [${workspaceContext.git_branch}]` : '';
+    const attachNote = initialAttachTaskId ? ` · attach:${initialAttachTaskId}` : '';
+    return `◆ INAGATE v2 · ${co} · ${tr} · ${dir}${br}${attachNote} · /help`;
+  };
 
   const [snap, setSnap] = useState(() => gateway.getStateSnapshot());
   const [wsState, setWsState] = useState(() => ({ ...controller.state }));
@@ -98,19 +114,103 @@ export function FunctionalTerminalApp({
   const [queueItems, setQueueItems] = useState(() => controller.messageQueue.snapshot());
   const [isBusy, setIsBusy] = useState(false);
 
-  // Stream <Static> — cabecera inicial ≤ 2 líneas (R-COMPACTO)
-  const [staticItems, setStaticItems] = useState(() => {
-    const co = controller.state.active_company?.name || gateway?.companyName || 'INAGATE';
-    const tr = controller.state.trusted_employee?.name || 'sin-confianza';
-    const dir = workspaceContext?.display_path || '.';
-    const br = workspaceContext?.git_branch ? ` [${workspaceContext.git_branch}]` : '';
-    const attachNote = initialAttachTaskId ? ` · attach:${initialAttachTaskId}` : '';
-    return [{
-      id: 'boot_header',
-      kind: 'header',
-      text: `◆ INAGATE v2 · ${co} · ${tr} · ${dir}${br}${attachNote} · /help`,
-    }];
-  });
+  const [gateMode, setGateMode] = useState(initialGate);
+  const [loginPrompt, setLoginPrompt] = useState(null);
+  const [gateError, setGateError] = useState(null);
+  const [activeBridgeUrl, setActiveBridgeUrl] = useState(bridgeUrl);
+  const authInFlightRef = useRef(false);
+  const authAbortRef = useRef(null);
+
+  // Stream <Static> — vacío hasta autenticar/conectar si hay compuerta de login (R-COMPACTO)
+  const [staticItems, setStaticItems] = useState(() => (
+    initialGate !== 'none'
+      ? []
+      : [{
+        id: 'boot_header',
+        kind: 'header',
+        text: formatBootHeader(controller.state),
+      }]
+  ));
+
+  const completeConnection = (nextWorkspace) => {
+    const normalized = controller.updateWorkspace(nextWorkspace);
+    setWsState({ ...normalized });
+    setSnap(gateway.getStateSnapshot());
+    setStaticItems([{ id: 'boot_header', kind: 'header', text: formatBootHeader(normalized) }]);
+    setGateError(null);
+    setLoginPrompt(null);
+    setGateMode('none');
+  };
+
+  const startLoginFlow = () => {
+    if (authInFlightRef.current || typeof onLogin !== 'function') return;
+    authInFlightRef.current = true;
+    const ac = new AbortController();
+    authAbortRef.current = ac;
+    setGateMode('logging_in');
+    setGateError(null);
+    setLoginPrompt(null);
+    Promise.resolve(onLogin({ onPrompt: (p) => setLoginPrompt(p), signal: ac.signal }))
+      .then((res) => {
+        if (res?.bridgeUrl) setActiveBridgeUrl(res.bridgeUrl);
+        if (res?.ok && res?.workspace) {
+          completeConnection(res.workspace);
+        } else if (res?.connectRequired) {
+          setLoginPrompt(null);
+          setGateError(res.error || 'No se pudo conectar con el Bridge.');
+          setGateMode('connect_required');
+        } else {
+          setLoginPrompt(null);
+          setGateError(res?.error || 'Login incompleto.');
+          setGateMode('login_required');
+        }
+      })
+      .catch((err) => {
+        setLoginPrompt(null);
+        setGateError(err?.message || String(err));
+        setGateMode('login_required');
+      })
+      .finally(() => {
+        authInFlightRef.current = false;
+        authAbortRef.current = null;
+      });
+  };
+
+  const startConnectFlow = () => {
+    if (authInFlightRef.current || typeof onConnect !== 'function') return;
+    authInFlightRef.current = true;
+    setGateMode('connecting');
+    setGateError(null);
+    Promise.resolve(onConnect())
+      .then((res) => {
+        if (res?.bridgeUrl) setActiveBridgeUrl(res.bridgeUrl);
+        if (res?.ok && res?.workspace) {
+          completeConnection(res.workspace);
+        } else if (res?.authRequired) {
+          setGateError(res.error || 'Sesión expirada o inválida. Iniciá sesión primero.');
+          setGateMode('login_required');
+        } else {
+          setGateError(res?.error || 'No se pudo conectar con el Bridge.');
+          setGateMode('connect_required');
+        }
+      })
+      .catch((err) => {
+        setGateError(err?.message || String(err));
+        setGateMode('connect_required');
+      })
+      .finally(() => {
+        authInFlightRef.current = false;
+      });
+  };
+
+  useEffect(() => {
+    if (initialGate === 'login_required' && autoStartLogin && typeof onLogin === 'function') {
+      startLoginFlow();
+    }
+    return () => {
+      authAbortRef.current?.abort();
+    };
+  }, []);
 
   const [inputText, setInputText] = useState('');
   const [focusMode, setFocusMode] = useState('composer'); // composer | picker | approval | subagents | subagent_view | overlay
@@ -273,6 +373,27 @@ export function FunctionalTerminalApp({
   useInput((input, key) => {
     const ch = String(input || '');
     const lower = ch.toLowerCase();
+
+    if (gateMode !== 'none') {
+      if (key.ctrl && lower === 'c') {
+        authAbortRef.current?.abort();
+        Promise.resolve(typeof onQuit === 'function' ? onQuit() : gateway.stop()).finally(() => exit());
+        return;
+      }
+      if (gateMode === 'login_required' && (key.return || lower === 'r')) {
+        startLoginFlow();
+        return;
+      }
+      if (gateMode === 'connect_required' && (key.return || lower === 'r')) {
+        startConnectFlow();
+        return;
+      }
+      if (gateMode === 'connect_required' && lower === 'l') {
+        startLoginFlow();
+        return;
+      }
+      return;
+    }
 
     // Ctrl+C: x1 limpia composer/overlay o cancela turno; x2 cierra limpio
     if (key.ctrl && lower === 'c') {
@@ -540,6 +661,45 @@ export function FunctionalTerminalApp({
   const ruleLine = '─'.repeat(Math.min(cols, 120));
 
   const inspectedSub = inspectedSubId ? (snap.subagents || []).find((s) => s.id === inspectedSubId) : null;
+
+  if (gateMode !== 'none') {
+    return h(
+      Box,
+      { flexDirection: 'column', width: '100%' },
+      h(
+        Text,
+        { color: c('cyan'), bold: true, wrap: 'truncate-end' },
+        gateMode === 'connect_required' || gateMode === 'connecting'
+          ? `◆ INAGATE v2 · Conexión requerida (${activeBridgeUrl})`
+          : `◆ INAGATE v2 · Login requerido (${activeBridgeUrl})`
+      ),
+      loginPrompt
+        ? h(
+          Box,
+          { flexDirection: 'column' },
+          h(Text, { color: c('yellow'), wrap: 'wrap' }, loginPrompt.message || 'Abrí la URL e ingresá este código para conectar:'),
+          h(Text, { color: c('cyan'), bold: true, wrap: 'truncate-end' }, `  URL:    ${loginPrompt.url}`),
+          h(Text, { color: c('green'), bold: true, wrap: 'truncate-end' }, `  CÓDIGO: ${loginPrompt.code}`),
+          h(Text, { dimColor: true }, 'Esperando aprobación y conexión al Bridge… [Ctrl+C] Cancelar')
+        )
+        : null,
+      gateMode === 'logging_in' && !loginPrompt
+        ? h(Text, { dimColor: true }, `Iniciando flujo de login en ${activeBridgeUrl}…`)
+        : null,
+      gateMode === 'connecting'
+        ? h(Text, { dimColor: true }, `Conectando y cargando empresas desde ${activeBridgeUrl}…`)
+        : null,
+      gateError
+        ? h(Text, { color: c('red'), wrap: 'wrap' }, `✗ ${gateError}`)
+        : null,
+      gateMode === 'login_required'
+        ? h(Text, { color: c('green') }, '[Enter] Iniciar login · [Ctrl+C] Salir')
+        : null,
+      gateMode === 'connect_required'
+        ? h(Text, { color: c('yellow') }, '[Enter] Reintentar conexión · [l] Iniciar login · [Ctrl+C] Salir')
+        : null
+    );
+  }
 
   return h(
     Box,

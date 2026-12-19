@@ -5,24 +5,25 @@
  */
 
 import { GatewayError, ERROR_CODES } from '../errors.mjs';
+import { DEFAULT_BRIDGE_URL, buildBridgeUrlCandidates, normalizeBridgeUrl } from './url.mjs';
 
 export class BridgeApiClient {
   constructor({
-    bridgeUrl = 'https://bridge.martoneworkshop.com',
+    bridgeUrl = DEFAULT_BRIDGE_URL,
     getToken = () => null,
     fetchFn = globalThis.fetch,
     timeoutMs = 15_000,
   } = {}) {
-    this.bridgeUrl = String(bridgeUrl || '').replace(/\/+$/, '');
+    this.bridgeUrl = normalizeBridgeUrl(bridgeUrl);
     this.getToken = typeof getToken === 'function' ? getToken : () => getToken;
     this.fetchFn = fetchFn;
     this.timeoutMs = timeoutMs;
   }
 
-  async _request(method, route, { body = undefined, query = null } = {}) {
+  async _request(method, route, { body = undefined, query = null, baseUrl = this.bridgeUrl } = {}) {
     const token = await this.getToken();
     const qs = query ? new URLSearchParams(Object.entries(query).filter(([, v]) => v !== undefined && v !== null && v !== '')).toString() : '';
-    const url = `${this.bridgeUrl}${route}${qs ? `?${qs}` : ''}`;
+    const url = `${baseUrl}${route}${qs ? `?${qs}` : ''}`;
     const headers = {
       Accept: 'application/json',
       ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
@@ -59,9 +60,30 @@ export class BridgeApiClient {
   }
 
   async bootstrap({ companyId = null, cwdHash = null } = {}) {
-    return this._request('GET', '/api/terminal/bootstrap', {
-      query: { company_id: companyId, cwd_hash: cwdHash },
-    });
+    const candidates = buildBridgeUrlCandidates(this.bridgeUrl);
+    let lastErr = null;
+    for (let i = 0; i < candidates.length; i++) {
+      const candidate = candidates[i];
+      try {
+        const res = await this._request('GET', '/api/terminal/bootstrap', {
+          query: { company_id: companyId, cwd_hash: cwdHash },
+          baseUrl: candidate,
+        });
+        this.bridgeUrl = candidate;
+        return res;
+      } catch (err) {
+        lastErr = err;
+        if (err?.status === 401) {
+          this.bridgeUrl = candidate;
+          throw err;
+        }
+        if (err?.status === 404 && i < candidates.length - 1) {
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastErr;
   }
 
   async setDefaultCompany(companyId) {
