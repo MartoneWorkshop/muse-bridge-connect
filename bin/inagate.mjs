@@ -1,15 +1,19 @@
 #!/usr/bin/env node
 /**
- * bin/inagate.mjs — CLI principal de INAGATE Bridge Connect v2 (Pasos 065-077).
+ * bin/inagate.mjs — CLI principal de INAGATE Bridge Connect v2 (Terminal Funcional T9 · D-01..D-10 + R-COMPACTO).
  *
  * Comandos:
- *   inagate start [--plain] [--json] [--host 127.0.0.1] [--port 0] [--bridge-url URL] [--no-ipc]
+ *   inagate [--company ID] [--add-dir DIR]... [--resume [ID]] [--bridge-url URL] [--monitor] [--plain] [--json]
+ *   inagate start [mismas opciones]
+ *   inagate attach <task_id> [--bridge-url URL]
  *   inagate stop
  *   inagate status [--json]
  *   inagate login [--bridge-url URL] [--label NAME]
  *   inagate doctor [--json] [--bridge-url URL] [--skip-network]
  *   inagate service install --opt-in [--dry-run]
  *   inagate --version | --help
+ *
+ * Contrato CLI (`CLI_CONTRACT`): stdout = datos puros; stderr = diagnósticos/avisos; respeta `NO_COLOR`.
  */
 
 import fs from 'node:fs';
@@ -20,6 +24,7 @@ import { CredentialStore, writeFileAtomic } from '../src/credentials/store.mjs';
 import { CredentialProxy } from '../src/gateway/credential-proxy.mjs';
 import { AccountPool } from '../src/gateway/account-pool.mjs';
 import { LocalGatewayServer } from '../src/gateway/server.mjs';
+import { AttachedGatewayClient } from '../src/gateway/ipc-client.mjs';
 import {
   buildOptInServiceSpec,
   clearGatewayState,
@@ -30,9 +35,15 @@ import {
   writeGatewayState,
 } from '../src/gateway/lifecycle.mjs';
 import { runDeviceLoginFlow } from '../src/auth/device-flow.mjs';
+import { BridgeApiClient } from '../src/bridge-client/api-client.mjs';
+import { BridgeWsClient } from '../src/bridge-client/ws-client.mjs';
+import { resolveWorkspaceContext } from '../src/workspace/tree.mjs';
+import { TurnChangeRecorder } from '../src/workspace/turn-changes.mjs';
+import { SkillManager } from '../src/skills/skill-manager.mjs';
+import { MultiModelOrchestrator } from '../src/gateway/orchestrator.mjs';
 import { createDefaultRegistry, formatDoctorPlain, runDoctor, serializeBoundedEvent } from '../src/cli/doctor.mjs';
 import { attachPlainReporter } from '../src/cli/plain.mjs';
-import { launchInkTui } from '../src/tui/app.mjs';
+import { launchInkTui, launchTerminalTui } from '../src/tui/app.mjs';
 import { safeErrorMessage } from '../src/errors.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -40,13 +51,19 @@ const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../package.json'
 
 function parseArgs(argv) {
   const positional = [];
-  const flags = {};
+  const flags = { 'add-dir': [] };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '-v' || arg === '--version') {
       flags.version = true;
     } else if (arg === '-h' || arg === '--help') {
       flags.help = true;
+    } else if (arg === '--add-dir') {
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith('--')) {
+        flags['add-dir'].push(next);
+        i++;
+      }
     } else if (arg.startsWith('--')) {
       const key = arg.slice(2);
       const next = argv[i + 1];
@@ -64,28 +81,107 @@ function parseArgs(argv) {
 }
 
 function printHelp() {
-  process.stdout.write(`inagate v${pkg.version} — Gateway Local bajo demanda, Pool Multi-Cuenta y TUI Ink\n\n` +
+  process.stdout.write(
+    `inagate v${pkg.version} — Terminal Funcional INAGATE (compacta estilo agy, multi-modelo, Subscription-First)\n\n` +
     `Uso:\n` +
-    `  inagate start [--plain] [--json] [--host 127.0.0.1] [--port 0] [--bridge-url URL] [--no-ipc]\n` +
+    `  inagate [--company ID] [--add-dir DIR]... [--resume [ID]] [--bridge-url URL] [--monitor] [--plain] [--json]\n` +
+    `  inagate start [--plain] [--json] [--host 127.0.0.1] [--port 0] [--bridge-url URL] [--no-ipc] [--monitor]\n` +
     `  inagate attach <task_id> [--bridge-url URL]\n` +
     `  inagate stop\n` +
     `  inagate status [--json]\n` +
     `  inagate login [--bridge-url URL] [--label NAME]\n` +
     `  inagate doctor [--json] [--bridge-url URL] [--skip-network]\n` +
     `  inagate service install --opt-in [--dry-run]\n` +
-    `  inagate --version | --help\n`);
+    `  inagate --version | --help\n`
+  );
 }
 
-async function cmdStart(flags) {
+async function resolveBootstrapWorkspace({ apiClient, workspaceContext, requestedCompanyId = null, companyNameFallback = 'INAGATE' }) {
+  const companyId = requestedCompanyId || workspaceContext?.remembered_company_id || null;
+  try {
+    const boot = await apiClient.bootstrap({ companyId, cwdHash: workspaceContext?.cwd_hash });
+    if (boot && boot.ok) return boot;
+  } catch {
+    // Offline / sin dispositivo emparejado aún: arranca funcional sobre el árbol local con estado local limpio
+  }
+  return {
+    user: { id: 'local', name: os.userInfo().username || 'Usuario', role: 'user', default_company_id: 'local_co' },
+    companies: [{ id: 'local_co', name: companyNameFallback, is_default: true, trusted_employee_id: null }],
+    active_company: { id: 'local_co', name: companyNameFallback, is_default: true, trusted_employee_id: null },
+    trusted_employee: null,
+    employees_by_department: [],
+    catalog_models: [
+      { model_key: 'gemini-4-carbon-low', scaffold_tier: 'minimal' },
+      { model_key: 'gemini-4-hydrogen-low', scaffold_tier: 'guided' },
+    ],
+    pending_approvals: [],
+  };
+}
+
+function readStoredDeviceSession(credentialStore) {
+  try {
+    return credentialStore.get('bridge/device_session') || null;
+  } catch {
+    return null;
+  }
+}
+
+async function cmdStart(flags, { bareInvocation = false } = {}) {
   const credentialStore = new CredentialStore();
   const bridgeUrl = String(flags['bridge-url'] || process.env.BRIDGE_URL || 'https://bridge.martoneworkshop.com');
   const host = String(flags.host || '127.0.0.1');
   const port = flags.port !== undefined ? Number(flags.port) : 0;
   const ipcPath = flags['no-ipc'] ? null : defaultIpcPath();
   const stateFile = defaultStateFile();
+  const cwd = flags.cwd ? path.resolve(String(flags.cwd)) : process.cwd();
+  const workspaceContext = resolveWorkspaceContext({ cwd, addDirs: flags['add-dir'] || [] });
+  const deviceSession = readStoredDeviceSession(credentialStore);
+  const apiClient = new BridgeApiClient({
+    bridgeUrl,
+    getToken: () => deviceSession?.access_token || process.env.INAGATE_TOKEN || null,
+  });
+  const plainMode = Boolean(flags.plain || flags.json || !process.stdout.isTTY);
+  const attachTaskId = flags['attach-task'] || null;
 
+  // D-02: Si ya existe un Gateway Local vivo y estamos en TTY interactivo (bare `inagate` o `attach`),
+  // adjuntarnos limpiamente vía IPC `gateway.sock` en vez de fallar con exit 1!
   const existing = await getGatewayStatus({ stateFile });
   if (existing.running) {
+    if (!plainMode && (bareInvocation || attachTaskId || flags.attach)) {
+      const attached = new AttachedGatewayClient({
+        ipcPath: existing.state?.ipcPath || ipcPath,
+        origin: existing.state?.origin,
+        controlToken: existing.state?.controlToken || '',
+        cwd: workspaceContext.cwd,
+        attachTaskId,
+      });
+      await attached.attach();
+      const workspace = await resolveBootstrapWorkspace({
+        apiClient,
+        workspaceContext,
+        requestedCompanyId: flags.company || null,
+        companyNameFallback: String(flags.company || workspaceContext.project_name || 'INAGATE'),
+      });
+      const turnChanges = new TurnChangeRecorder({ projectRoot: workspaceContext.project_root });
+      const skillManager = new SkillManager({ projectRoot: workspaceContext.project_root });
+      const shutdownAttached = async () => {
+        await attached.detach();
+        turnChanges.dispose();
+      };
+      const tui = launchTerminalTui({
+        gateway: attached,
+        workspace,
+        workspaceContext,
+        apiClient,
+        skillManager,
+        turnChanges,
+        initialAttachTaskId: attachTaskId,
+        onQuit: shutdownAttached,
+      });
+      await tui.waitUntilExit();
+      await shutdownAttached();
+      return;
+    }
     process.stderr.write(`inagate: gateway ya en ejecución en ${existing.state?.origin} (pid ${existing.state?.pid}).\n`);
     process.exitCode = 1;
     return;
@@ -94,6 +190,8 @@ async function cmdStart(flags) {
   const adapterRegistry = createDefaultRegistry({ credentialStore });
   const accountPool = new AccountPool({ bridgeUrl });
   const credentialProxy = new CredentialProxy({ credentialStore });
+  const turnChanges = new TurnChangeRecorder({ projectRoot: workspaceContext.project_root });
+  const skillManager = new SkillManager({ projectRoot: workspaceContext.project_root });
 
   const gateway = new LocalGatewayServer({
     host,
@@ -101,14 +199,13 @@ async function cmdStart(flags) {
     ipcPath,
     bridgeUrl,
     companyName: String(flags.company || process.env.INAGATE_COMPANY || 'INAGATE'),
-    projectName: String(flags.project || process.env.INAGATE_PROJECT || 'default'),
+    projectName: String(flags.project || process.env.INAGATE_PROJECT || workspaceContext.project_name || 'default'),
     credentialStore,
     credentialProxy,
     accountPool,
     adapterRegistry,
   });
 
-  const plainMode = Boolean(flags.plain || flags.json || !process.stdout.isTTY);
   const detachPlain = plainMode ? attachPlainReporter({ gateway, jsonMode: Boolean(flags.json) }) : null;
 
   const started = await gateway.start();
@@ -122,10 +219,42 @@ async function cmdStart(flags) {
     startedAt: new Date().toISOString(),
   }, stateFile);
 
+  let bridgeClient = null;
+  if (deviceSession?.access_token && !plainMode) {
+    bridgeClient = new BridgeWsClient({
+      bridgeUrl,
+      getToken: () => deviceSession.access_token,
+      deviceId: deviceSession.device_id || os.hostname(),
+    });
+    bridgeClient.events.on('ready', () => gateway.setConnectionState({ status: 'connected' }));
+    bridgeClient.events.on('disconnected', () => gateway.setConnectionState({ status: 'reconnecting' }));
+    bridgeClient.events.on('approval.resolved', (d) => {
+      if (d?.id) gateway.resolveApprovalElsewhere(d.id, { decision: d.decision || 'approved', actor: d.channel || 'web' });
+    });
+    bridgeClient.events.on('task.cancelled', (d) => {
+      if (d?.task_id) gateway.killTask(d.task_id, d.reason || 'cancelled by the user').catch(() => {});
+    });
+    bridgeClient.events.on('gateway.paused', (d) => {
+      gateway.setGlobalPaused(Boolean(d?.paused));
+    });
+    bridgeClient.connect().catch(() => {});
+  }
+
+  const orchestrator = new MultiModelOrchestrator({
+    gateway,
+    accountPool,
+    adapterRegistry,
+    apiClient,
+    bridgeClient,
+    ownerId: deviceSession?.agent?.id || 'local',
+  });
+
   let cleaning = false;
   const shutdown = async () => {
     if (cleaning) return;
     cleaning = true;
+    try { bridgeClient?.disconnect(); } catch { /* ignore */ }
+    turnChanges.dispose();
     await gateway.stop();
     clearGatewayState(stateFile);
     if (detachPlain) detachPlain();
@@ -135,11 +264,32 @@ async function cmdStart(flags) {
   process.once('SIGTERM', () => { shutdown().finally(() => process.exit(0)); });
 
   if (!plainMode) {
-    const tui = launchInkTui({
-      gateway,
-      onDoctor: () => runDoctor({ credentialStore, stateFile, bridgeUrl, accountPool }),
-      onQuit: shutdown,
+    const workspace = await resolveBootstrapWorkspace({
+      apiClient,
+      workspaceContext,
+      requestedCompanyId: flags.company || null,
+      companyNameFallback: String(flags.company || workspaceContext.project_name || 'INAGATE'),
     });
+    const tui = flags.monitor
+      ? launchInkTui({
+        gateway,
+        workspace,
+        bridgeClient,
+        onDoctor: () => runDoctor({ credentialStore, stateFile, bridgeUrl, accountPool }),
+        onQuit: shutdown,
+      })
+      : launchTerminalTui({
+        gateway,
+        workspace,
+        workspaceContext,
+        bridgeClient,
+        apiClient,
+        skillManager,
+        turnChanges,
+        orchestrator,
+        initialAttachTaskId: attachTaskId,
+        onQuit: shutdown,
+      });
     await tui.waitUntilExit();
     await shutdown();
   } else if (flags.once) {
@@ -171,7 +321,7 @@ async function cmdLogin(flags) {
     credentialStore,
     deviceLabel: String(flags.label || os.hostname()),
     onPrompt: ({ message, url, code }) => {
-      process.stdout.write(`${message}\n  URL:    ${url}\n  CÓDIGO: ${code}\nEsperando aprobación...\n`);
+      process.stderr.write(`${message}\n  URL:    ${url}\n  CÓDIGO: ${code}\nEsperando aprobación...\n`);
     },
   });
   process.stdout.write(`Dispositivo emparejado OK: ${result.device_id} (usuario: ${result.agent?.id || 'ok'})\n`);
@@ -215,18 +365,29 @@ async function main() {
     process.stdout.write(`${pkg.version}\n`);
     return;
   }
-  if (flags.help || positional.length === 0) {
+  if (flags.help) {
+    printHelp();
+    return;
+  }
+
+  // D-02: Bare `inagate` en TTY abre directo en `process.cwd()` (o con `--plain --once`);
+  // solo cae a `--help` si no es TTY y no pasó flags de arranque.
+  if (positional.length === 0) {
+    if (process.stdout.isTTY || flags.plain || flags.json || flags.once) {
+      await cmdStart(flags, { bareInvocation: true });
+      return;
+    }
     printHelp();
     return;
   }
 
   const cmd = positional[0];
   try {
-    if (cmd === 'start') await cmdStart(flags);
+    if (cmd === 'start') await cmdStart(flags, { bareInvocation: false });
     else if (cmd === 'attach') {
       const taskId = positional[1] || '';
-      process.stdout.write(`Adjuntando terminal al contexto de tarea '${taskId || 'actual'}'...\n`);
-      await cmdStart({ ...flags, 'attach-task': taskId });
+      process.stderr.write(`Adjuntando terminal al contexto de tarea '${taskId || 'actual'}'...\n`);
+      await cmdStart({ ...flags, attach: true, 'attach-task': taskId }, { bareInvocation: true });
     }
     else if (cmd === 'stop') await cmdStop();
     else if (cmd === 'status') await cmdStatus(flags);

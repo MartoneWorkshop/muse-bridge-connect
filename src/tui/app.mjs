@@ -14,6 +14,9 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Box, Text, render, useApp, useInput } from 'ink';
 import { TerminalSessionController } from '../cli/slash-commands.mjs';
+import { FunctionalTerminalApp, launchTerminalTui } from './terminal-app.mjs';
+
+export { FunctionalTerminalApp, launchTerminalTui };
 
 const h = React.createElement;
 

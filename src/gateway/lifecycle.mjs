@@ -13,6 +13,9 @@ import path from 'node:path';
 import { GatewayError, ERROR_CODES } from '../errors.mjs';
 import { defaultInagateDir, writeFileAtomic, assertOwnerOnly } from '../credentials/store.mjs';
 
+export { defaultInagateDir };
+export const defaultInagateHome = defaultInagateDir;
+
 export function defaultStateFile(inagateDir = defaultInagateDir()) {
   return path.join(inagateDir, 'gateway.state.json');
 }

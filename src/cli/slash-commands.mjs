@@ -12,12 +12,25 @@
  *     `/cuenta`, `/reconectar`, `/admin`, `/pausa`, `/estado`, `/actividad`, `/cuotas`, `/uso`, `/logs`, `/help`.
  */
 
+import { classifyBangInput, BangShellRunner } from './bang-shell.mjs';
+import { PermissionEngine } from './permissions.mjs';
+import { ClientMessageQueue } from './queue-steer.mjs';
+import { listWorkspaceFiles, saveWorkspaceCompanyMemory } from '../workspace/tree.mjs';
+
 export const SLASH_COMMAND_CATALOG = Object.freeze([
   // Huecos de primera clase + Mascota
-  { name: 'company', cat: 'A/C', usage: '/company [nombre|id | default [nombre|id]]', desc: 'Cambiar empresa activa (selector estilo /model) o fijar predeterminada' },
-  { name: 'model', cat: 'A/C', usage: '/model [modelo [effort]]', desc: 'Cambiar modelo del empleado de confianza de la empresa activa' },
+  { name: 'company', cat: 'A/C', usage: '/company [nombre|id | default|pin [nombre|id]]', desc: 'Cambiar empresa activa (selector estilo /model) o fijar predeterminada' },
+  { name: 'model', cat: 'A/C', usage: '/model [modelo [effort] | <modelo> <prompt>]', desc: 'Cambiar modelo del empleado de confianza o correr 1 turno' },
   { name: 'empleados', cat: 'C', usage: '/empleados [modelo <emp> <modelo> | confianza <emp> | nuevo <nombre>]', desc: 'Ver empleados por departamento, cambiar modelo o designar confianza' },
   { name: 'mascota', cat: 'A', usage: '/mascota [empresa <nombre> [empleado] | confianza <nombre> | auditar]', desc: 'Mascota Guía (vía prioritaria para crear empresa y empleado de confianza)' },
+
+  // Trabajo diario sobre árbol de trabajo (T9)
+  { name: 'diff', cat: 'A', usage: '/diff [turno | git | <archivo>]', desc: 'Ver diffs del turno actual o working tree sin commitear' },
+  { name: 'plan', cat: 'A', usage: '/plan [mensaje | off]', desc: 'Modo planificación solo-lectura determinista' },
+  { name: 'context', cat: 'D', usage: '/context', desc: 'Desglose de contexto cargado (AGENTS.md, skills, tools, historial)' },
+  { name: 'resume', cat: 'A', usage: '/resume [checkpoint_id]', desc: 'Reanudar conversación o checkpoint guardado' },
+  { name: 'rewind', cat: 'A', usage: '/rewind [pasos]', desc: 'Rebobinar conversación al checkpoint previo' },
+  { name: 'btw', cat: 'A', usage: '/btw <pregunta>', desc: 'Pregunta lateral efímera sin ensuciar el hilo principal' },
 
   // Categoría A — Chat, canales, pines, búsqueda
   { name: 'canal', cat: 'A', usage: '/canal [lista | nuevo <nombre> | <canal>]', desc: 'Cambiar o crear canal en la empresa activa' },
@@ -29,7 +42,7 @@ export const SLASH_COMMAND_CATALOG = Object.freeze([
   { name: 'aprobar', cat: 'B', usage: '/aprobar [lista | ver <id> | ok <id> | no <id>]', desc: 'Bandeja individual unificada de aprobaciones (Web↔Terminal)' },
   { name: 'tareas', cat: 'B', usage: '/tareas [activas | todas | detener <id>]', desc: 'Bandeja de tareas y kill-switch individual (<3s)' },
   { name: 'informes', cat: 'B/D', usage: '/informes [filtro | leer <id> | exportar <id>]', desc: 'Bandeja única de Archiveros y Reportes' },
-  { name: 'skills', cat: 'B/C', usage: '/skills [buscar <q> | instalar <slug> | publicar]', desc: 'Tienda de Skills (instalación directa sin carrito)' },
+  { name: 'skills', cat: 'B/C', usage: '/skills [buscar <q> | instalar <slug> | import <ruta> | reload | publicar]', desc: 'Skills locales (.agents/.inagate) + Tienda + import validado G1–G6' },
   { name: 'bugs', cat: 'B', usage: '/bugs', desc: 'Bandeja de reportes de bugs' },
   { name: 'bug', cat: 'B', usage: '/bug <descripción>', desc: 'Reportar bug desde el chat con contexto automático' },
 
@@ -43,21 +56,86 @@ export const SLASH_COMMAND_CATALOG = Object.freeze([
   { name: 'estado', cat: 'D', usage: '/estado', desc: 'Estado general, empresa, empleado de confianza y KPIs' },
   { name: 'actividad', cat: 'D', usage: '/actividad', desc: 'Feed unificado de actividad operativa' },
   { name: 'cuotas', cat: 'D', usage: '/cuotas', desc: 'Estado saludable/cooldown del pool de cuentas (privado del humano)' },
-  { name: 'uso', cat: 'D', usage: '/uso', desc: 'Telemetría de consumo de tokens y USD' },
+  { name: 'uso', cat: 'D', usage: '/uso (alias /usage)', desc: 'Telemetría de consumo: suscripciones ($0 API) vs API por uso' },
   { name: 'logs', cat: 'D', usage: '/logs <run_id>', desc: 'Tail de logs bajo demanda desde OutputRing local' },
+  { name: 'salir', cat: 'D', usage: '/salir', desc: 'Cerrar esta sesión de terminal limpiamente' },
   { name: 'help', cat: 'D', usage: '/help', desc: 'Mostrar todos los comandos disponibles por categoría A–D' },
 ]);
 
+const SLASH_ALIASES = Object.freeze({
+  usage: 'uso',
+  exit: 'salir',
+  quit: 'salir',
+});
+
+/**
+ * Parsea una entrada `/comando`. Regla Omnigent `_repl.py:4351`: si el primer token contiene
+ * un segundo `/` (ej. `/home/salem/app.js`), es una ruta de archivo, NO un comando `/`.
+ */
 export function parseSlashInput(rawInput) {
   const trimmed = String(rawInput || '').trim();
   if (!trimmed.startsWith('/')) {
     return { isCommand: false, text: trimmed };
   }
+  const firstSpace = trimmed.search(/\s/);
+  const firstToken = firstSpace === -1 ? trimmed : trimmed.slice(0, firstSpace);
+  if (firstToken.length <= 1 || firstToken.slice(1).includes('/')) {
+    return { isCommand: false, text: trimmed };
+  }
   const tokens = trimmed.slice(1).match(/(?:[^\s"]+|"[^"]*")+/g) || [];
   const cleaned = tokens.map((t) => (t.startsWith('"') && t.endsWith('"') ? t.slice(1, -1) : t));
-  const cmd = String(cleaned[0] || '').toLowerCase();
+  const rawCmd = String(cleaned[0] || '').toLowerCase();
+  const cmd = SLASH_ALIASES[rawCmd] || rawCmd;
   const args = cleaned.slice(1);
-  return { isCommand: true, command: cmd, args, raw: trimmed };
+  return { isCommand: true, command: cmd, rawCommand: rawCmd, args, raw: trimmed };
+}
+
+/**
+ * Autocompletado `/` en 3 niveles (patrón Omnigent `_repl.py:8972-8999`):
+ *   1) prefix match  2) substring en nombre  3) display label (nunca descripción).
+ */
+export function rankSlashCompletions(rawText, { skills = [], limit = 8 } = {}) {
+  const s = String(rawText || '');
+  if (!s.startsWith('/') || /\s/.test(s) || s.slice(1).includes('/')) return [];
+  const q = s.slice(1).toLowerCase();
+  const entries = [
+    ...SLASH_COMMAND_CATALOG.map((c) => ({ name: `/${c.name}`, label: c.name, desc: c.desc, kind: 'command' })),
+    ...skills
+      .filter((sk) => sk && sk.user_invocable !== false)
+      .map((sk) => ({ name: `/${sk.name}`, label: sk.name, desc: sk.description || 'skill local', kind: 'skill' })),
+  ];
+  const prefix = [];
+  const substr = [];
+  const label = [];
+  for (const e of entries) {
+    const body = e.name.slice(1).toLowerCase();
+    if (!q || body.startsWith(q)) prefix.push(e);
+    else if (body.includes(q)) substr.push(e);
+    else if (e.label.toLowerCase().includes(q)) label.push(e);
+  }
+  return [...prefix, ...substr, ...label].slice(0, limit);
+}
+
+/**
+ * Autocompletado `@` para empleados de la empresa activa y archivos del árbol de trabajo.
+ */
+export function rankAtCompletions(rawText, { employees = [], projectRoot = null, limit = 8 } = {}) {
+  const match = String(rawText || '').match(/(?:^|\s)@([^\s]*)$/);
+  if (!match) return [];
+  const q = match[1].toLowerCase();
+  const items = [];
+  for (const emp of employees) {
+    const name = String(emp.name || emp.id || '');
+    if (!q || name.toLowerCase().includes(q)) {
+      items.push({ kind: 'employee', token: `@${name.split(/\s+/)[0]}`, label: `${name} (${emp.model_key || 'default'})` });
+    }
+  }
+  if (projectRoot) {
+    for (const rel of listWorkspaceFiles(projectRoot, { query: q, limit })) {
+      items.push({ kind: 'file', token: `@${rel}`, label: rel });
+    }
+  }
+  return items.slice(0, limit);
 }
 
 /**
@@ -68,21 +146,61 @@ export function parseSlashInput(rawInput) {
 export class TerminalSessionController {
   constructor({
     workspace = null,
+    workspaceContext = null,
     gateway = null,
     bridgeClient = null,
     apiClient = null,
+    permissionEngine = null,
+    messageQueue = null,
+    bangShell = null,
+    turnChanges = null,
+    skillManager = null,
+    orchestrator = null,
+    inagateHome = null,
   } = {}) {
     this.gateway = gateway;
     this.bridgeClient = bridgeClient;
     this.apiClient = apiClient;
+    this.workspaceContext = workspaceContext || null;
+    this.inagateHome = inagateHome;
+    this.permissionEngine = permissionEngine || new PermissionEngine();
+    this.messageQueue = messageQueue || new ClientMessageQueue();
+    this.bangShell = bangShell || new BangShellRunner({ cwd: workspaceContext?.cwd || process.cwd() });
+    this.turnChanges = turnChanges || null;
+    this.skillManager = skillManager || null;
+    this.orchestrator = orchestrator || null;
     this.state = this._normalizeWorkspace(workspace || {});
     this.activeChannel = 'general';
     this.pins = [];
     this.messages = [];
+    this.checkpoints = [];
     this.activity = [];
     this.bugs = [];
     this.reports = [];
     this.skills = [];
+    this.planDraft = null;
+  }
+
+  getAllEmployeesFlat() {
+    const out = [];
+    for (const dept of this.state.employees_by_department || []) {
+      for (const emp of dept.employees || []) {
+        out.push({ ...emp, department_name: dept.department_name });
+      }
+    }
+    return out;
+  }
+
+  recordCheckpoint(label = '') {
+    const cp = {
+      id: `cp_${this.checkpoints.length + 1}`,
+      label: label || `turno-${this.checkpoints.length + 1}`,
+      messageCount: this.messages.length,
+      companyId: this.state.active_company?.id || null,
+      ts: new Date().toISOString(),
+    };
+    this.checkpoints.push(cp);
+    return cp;
   }
 
   _normalizeWorkspace(ws) {
@@ -127,9 +245,44 @@ export class TerminalSessionController {
   /**
    * Envío de chat libre al empleado de confianza (o fallback claro sin delegación si no existe).
    */
-  async handleChatMessage(text) {
+  async handleChatMessage(text, { modelOverride = null, ephemeralBtw = false } = {}) {
     const clean = String(text || '').trim();
     if (!clean) return { ok: false, kind: 'empty', text: '' };
+
+    // Plegar salidas previas de `!<cmd>` en el contexto del turno (patrón Omnigent `_repl.py:4390`)
+    const promptWithBang = ephemeralBtw ? clean : this.bangShell.consumePendingForPrompt(clean);
+    const runtimeCtx = this.workspaceContext?.runtime_context_line || null;
+
+    // Soporte `@<empleado> <mensaje>` sin salir del chat del de confianza
+    const atEmpMatch = clean.match(/^@([a-zA-Z0-9_.\-]+)\s+(.+)$/);
+    if (atEmpMatch) {
+      const targetEmp = this.findEmployee(atEmpMatch[1]);
+      if (targetEmp) {
+        const directMsg = {
+          id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          sender: 'Tú',
+          role: 'user',
+          channel: this.activeChannel,
+          text: clean,
+          ts: new Date().toISOString(),
+        };
+        if (!ephemeralBtw) this.messages.push(directMsg);
+        const reply = {
+          id: `msg_${Date.now()}_dir`,
+          sender: `${targetEmp.name} (directo)`,
+          employee_id: targetEmp.id,
+          model_key: targetEmp.model_key,
+          role: 'assistant',
+          channel: this.activeChannel,
+          delegation_allowed: false,
+          text: `[${targetEmp.name} · ${targetEmp.model_key || 'default'}] Recibido directo: "${atEmpMatch[2].slice(0, 100)}"`,
+          ts: new Date().toISOString(),
+        };
+        if (!ephemeralBtw) this.messages.push(reply);
+        return { ok: true, kind: 'direct_employee_reply', employee: targetEmp, message: reply, text: reply.text };
+      }
+    }
+
     const userMsg = {
       id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       sender: 'Tú',
@@ -138,7 +291,10 @@ export class TerminalSessionController {
       text: clean,
       ts: new Date().toISOString(),
     };
-    this.messages.push(userMsg);
+    if (!ephemeralBtw) {
+      this.recordCheckpoint(clean.slice(0, 40));
+      this.messages.push(userMsg);
+    }
 
     if (this.state.fallback_mode || !this.state.trusted_employee) {
       const reply = {
@@ -151,41 +307,69 @@ export class TerminalSessionController {
         text: `${this.state.fallback_notice}\nRecibido en modo directo (sin delegar a subagentes): "${clean.slice(0, 120)}"`,
         ts: new Date().toISOString(),
       };
-      this.messages.push(reply);
+      if (!ephemeralBtw) this.messages.push(reply);
       return { ok: true, kind: 'chat_fallback', delegation_allowed: false, message: reply };
     }
 
     const trusted = this.state.trusted_employee;
+    const effectiveModel = modelOverride || trusted.model_key;
     let replyText = null;
     if (this.apiClient?.sendChatTurn) {
       const apiRes = await this.apiClient.sendChatTurn({
         companyId: this.state.active_company?.id,
         employeeId: trusted.id,
-        modelKey: trusted.model_key,
+        modelKey: effectiveModel,
         channel: this.activeChannel,
-        text: clean,
+        text: promptWithBang,
+        runtimeContext: runtimeCtx,
+        workspaceRoot: this.workspaceContext?.project_root || null,
       });
       replyText = apiRes?.reply || apiRes?.text || null;
     }
+    const planTag = this.permissionEngine.isPlanMode() ? ' [PLAN solo-lectura]' : '';
     const reply = {
       id: `msg_${Date.now()}_emp`,
-      sender: trusted.name,
+      sender: ephemeralBtw ? `${trusted.name} (btw)` : trusted.name,
       employee_id: trusted.id,
-      model_key: trusted.model_key,
+      model_key: effectiveModel,
       role: 'assistant',
       channel: this.activeChannel,
-      delegation_allowed: true,
-      text: replyText || `[${trusted.name} · ${trusted.model_key || 'modelo default'}] En curso sobre "${clean.slice(0, 100)}"`,
+      delegation_allowed: !this.permissionEngine.isPlanMode(),
+      text: replyText || `[${trusted.name} · ${effectiveModel || 'modelo default'}${planTag}] En curso sobre "${clean.slice(0, 100)}"`,
       ts: new Date().toISOString(),
     };
-    this.messages.push(reply);
-    return { ok: true, kind: 'chat_reply', delegation_allowed: true, message: reply };
+    if (!ephemeralBtw) this.messages.push(reply);
+    return { ok: true, kind: ephemeralBtw ? 'btw_reply' : 'chat_reply', delegation_allowed: reply.delegation_allowed, message: reply, text: reply.text };
   }
 
   /**
-   * Ejecuta un comando `/` o mensaje libre del usuario.
+   * Ejecuta `!<cmd>`, comando `/` o mensaje libre del usuario.
    */
   async executeInput(rawInput) {
+    // 1. Shell passthrough `!<cmd>` vs escape `!!`
+    const bang = classifyBangInput(rawInput);
+    if (bang.kind === 'escaped_chat') {
+      return this.handleChatMessage(bang.text);
+    }
+    if (bang.kind === 'bang') {
+      const perm = this.permissionEngine.evaluate({
+        phase: 'shell',
+        actionKind: 'shell_write',
+        toolName: 'bang_shell',
+        workspaceRoots: this.workspaceContext?.writable_roots || [process.cwd()],
+      });
+      if (perm.verdict === 'DENY') {
+        return { ok: false, kind: 'permission_denied', code: perm.code, text: `⛔ ${perm.reason}` };
+      }
+      const res = await this.bangShell.run(bang.command, { cwd: this.workspaceContext?.cwd || process.cwd() });
+      return {
+        ok: res.ok,
+        kind: 'bang_result',
+        bang: res,
+        text: `! ${res.command} (exit=${res.exitCode}, ${res.elapsedMs}ms)\n${res.display}`,
+      };
+    }
+
     const parsed = parseSlashInput(rawInput);
     if (!parsed.isCommand) {
       return this.handleChatMessage(parsed.text);
@@ -213,7 +397,7 @@ export class TerminalSessionController {
             text: 'Seleccioná empresa (↑/↓ Enter):',
           };
         }
-        if (args[0].toLowerCase() === 'default') {
+        if (args[0].toLowerCase() === 'default' || args[0].toLowerCase() === 'pin') {
           const targetArg = args.slice(1).join(' ').trim();
           const target = targetArg
             ? this.state.companies.find((c) => c.id === targetArg || c.name.toLowerCase() === targetArg.toLowerCase())
@@ -225,13 +409,25 @@ export class TerminalSessionController {
           this.state.user.default_company_id = target.id;
           for (const c of this.state.companies) c.is_default = c.id === target.id;
           if (this.state.active_company) this.state.active_company.is_default = this.state.active_company.id === target.id;
+          if (this.workspaceContext?.project_root) {
+            saveWorkspaceCompanyMemory(this.workspaceContext.project_root, target.id, this.inagateHome || undefined);
+          }
           return { ok: true, kind: 'default_company_set', company_id: target.id, text: `Empresa predeterminada fijada: ${target.name} ★` };
         }
         const query = args.join(' ').trim().toLowerCase();
         const found = this.state.companies.find((c) => c.id.toLowerCase() === query || c.name.toLowerCase() === query || c.name.toLowerCase().includes(query));
         if (!found) return { ok: false, kind: 'error', text: `Empresa '${args.join(' ')}' no encontrada.` };
+        // Purgar salidas `!` y caché de aprobaciones al cambiar de empresa (D-04, aislamiento)
+        this.bangShell.clearPending();
+        this.permissionEngine.clearSessionApprovals();
+        if (this.workspaceContext?.project_root) {
+          saveWorkspaceCompanyMemory(this.workspaceContext.project_root, found.id, this.inagateHome || undefined);
+        }
         if (this.apiClient?.loadBootstrap) {
           const refreshed = await this.apiClient.loadBootstrap(found.id);
+          this.updateWorkspace(refreshed);
+        } else if (this.apiClient?.bootstrap) {
+          const refreshed = await this.apiClient.bootstrap({ companyId: found.id, cwdHash: this.workspaceContext?.cwd_hash });
           this.updateWorkspace(refreshed);
         } else {
           this.state.active_company = found;
@@ -282,14 +478,21 @@ export class TerminalSessionController {
           };
         }
         const modelKey = args[0];
-        const effort = args[1] || undefined;
+        const maybeEffort = args[1] ? String(args[1]).toLowerCase() : null;
+        const validEfforts = new Set(['none', 'low', 'medium', 'high', 'xhigh', 'max']);
+        // Soporte `/model <modelo> <prompt>` (override 1 turno estilo agy)
+        if (args.length >= 2 && !validEfforts.has(maybeEffort)) {
+          const oneShotPrompt = args.slice(1).join(' ');
+          return this.handleChatMessage(oneShotPrompt, { modelOverride: modelKey });
+        }
+        const effort = maybeEffort && validEfforts.has(maybeEffort) ? maybeEffort : undefined;
         if (this.apiClient?.setEmployeeModel) {
-          await this.apiClient.setEmployeeModel({
-            companyId: this.state.active_company?.id,
-            employeeId: this.state.trusted_employee.id,
+          await this.apiClient.setEmployeeModel(
+            this.state.active_company?.id,
+            this.state.trusted_employee.id,
             modelKey,
-            effort,
-          });
+            effort
+          );
         }
         this.state.trusted_employee.model_key = modelKey;
         if (effort) this.state.trusted_employee.default_effort = effort;
@@ -543,13 +746,174 @@ export class TerminalSessionController {
       }
 
       case 'skills': {
-        const sub = String(args[0] || 'buscar').toLowerCase();
+        const sub = String(args[0] || 'lista').toLowerCase();
+        if (sub === 'reload') {
+          const catalog = this.skillManager ? this.skillManager.reload() : this.skills;
+          return { ok: true, kind: 'skills_reloaded', skills: catalog, text: `Skills recargados (${catalog.length} disponibles).` };
+        }
+        if (sub === 'import' && args[1]) {
+          if (!this.skillManager) {
+            return { ok: false, kind: 'error', text: 'SkillManager local no inicializado.' };
+          }
+          const defaultScope = this.workspaceContext?.is_git_repo ? 'project' : 'user';
+          const proposal = this.skillManager.stageImport(args[1], { defaultScope });
+          const sk = proposal.skill;
+          const summary = `Importar skill '${sk.name}' (${sk.files.length} archivos, ${sk.scripts.length} scripts, destino default=${defaultScope})`;
+          if (this.gateway?.enqueueApproval) {
+            this.gateway.enqueueApproval({
+              id: proposal.id,
+              employee: 'SkillImport(G6)',
+              action: 'skill_import_write',
+              summary,
+              risk: sk.scripts.length > 0 || sk.permissions_requested.length > 0 ? 'high' : 'medium',
+              policyName: 'skill_import_g6',
+              phase: 'skill_import',
+              scopeRoot: this.workspaceContext?.project_root || process.cwd(),
+            });
+          }
+          return {
+            ok: true,
+            kind: 'skill_import_staged',
+            requires_approval: true,
+            proposal,
+            text: `G1–G5 OK · ${summary}\nDescripción: ${sk.description}\nPermisos: ${sk.permissions_requested.join(', ') || 'solo markdown'}\nConfirmá con /skills aprobar ${proposal.id} [project|user|company]`,
+          };
+        }
+        if (sub === 'aprobar' && args[1]) {
+          if (!this.skillManager) return { ok: false, kind: 'error', text: 'SkillManager no inicializado.' };
+          const scope = args[2] || (this.workspaceContext?.is_git_repo ? 'project' : 'user');
+          const committed = await this.skillManager.commitApprovedImport(args[1], {
+            scope,
+            apiClient: this.apiClient,
+            companyId: this.state.active_company?.id || null,
+          });
+          if (this.gateway?.decideApproval) {
+            this.gateway.decideApproval(args[1], 'approve', { actor: 'terminal_skill_g6' });
+          }
+          return { ok: true, kind: 'skill_imported', ...committed, text: `Skill '${committed.name}' adoptada en ${committed.destination} (${committed.scope}).` };
+        }
         if (sub === 'instalar' && args[1]) {
           return { ok: true, kind: 'skill_installed', slug: args[1], text: `Skill '${args[1]}' instalada directamente (sin carrito).` };
         }
         if (sub === 'publicar') return { ok: true, kind: 'skill_publish', text: 'Flujo de publicación de skill iniciado.' };
-        return { ok: true, kind: 'skills_list', query: args.slice(1).join(' '), text: `Catálogo de skills (${this.skills.length}). Usá /skills instalar <slug>.` };
+        const catalog = this.skillManager ? this.skillManager.listCatalog() : this.skills;
+        const q = sub === 'buscar' ? args.slice(1).join(' ').toLowerCase() : '';
+        const filtered = q ? catalog.filter((s) => s.name.toLowerCase().includes(q) || (s.description || '').toLowerCase().includes(q)) : catalog;
+        const lines = filtered.map((s) => `• /${s.name} [${s.source}] — ${s.description}`);
+        return {
+          ok: true,
+          kind: 'skills_list',
+          query: q,
+          skills: filtered,
+          text: lines.length ? lines.join('\n') : `Catálogo de skills (${filtered.length}). Usá /skills import <carpeta> o /skills instalar <slug>.`,
+        };
       }
+
+      case 'diff': {
+        const sub = String(args[0] || 'turno').toLowerCase();
+        if (!this.turnChanges) {
+          return { ok: true, kind: 'diff_empty', files: [], text: 'Sin grabador de cambios activo para este árbol.' };
+        }
+        if (sub === 'git') {
+          const wt = this.turnChanges.getWorkingTreeSummary();
+          const lines = wt.files.map((f) => `M ${f.display} (+${f.added} -${f.removed})`);
+          return { ok: true, kind: 'diff_git', files: wt.files, text: lines.length ? lines.join('\n') : 'Working tree limpio (sin cambios sin commitear).' };
+        }
+        if (sub !== 'turno') {
+          const fd = this.turnChanges.getTurnFileDiff(args.join(' '));
+          if (!fd) return { ok: false, kind: 'error', text: `Sin diff en el turno para '${args.join(' ')}'.` };
+          return { ok: true, kind: 'diff_file', diff: fd, text: [fd.header, ...fd.lines.map((l) => l.text)].join('\n') };
+        }
+        const sum = this.turnChanges.getTurnSummary();
+        if (!sum.files.length) return { ok: true, kind: 'diff_empty', files: [], text: 'Sin cambios registrados en el último turno.' };
+        return {
+          ok: true,
+          kind: 'open_picker',
+          picker: 'diff',
+          items: sum.files.map((f) => ({ id: f.path, label: `${f.display}`, meta: `+${f.added} -${f.removed}` })),
+          files: sum.files,
+          text: `Cambios del turno (${sum.total}):\n${sum.files.map((f) => `✎ ${f.display} (+${f.added} -${f.removed})`).join('\n')}`,
+        };
+      }
+
+      case 'plan': {
+        const arg = args.join(' ').trim();
+        if (arg.toLowerCase() === 'off') {
+          const mode = this.permissionEngine.exitPlanMode();
+          return { ok: true, kind: 'plan_mode_off', approval_mode: mode, text: `Plan mode desactivado → modo '${mode}'.` };
+        }
+        this.permissionEngine.enterPlanMode();
+        if (arg) {
+          const chatRes = await this.handleChatMessage(arg);
+          return { ...chatRes, kind: 'plan_mode_turn', approval_mode: 'plan' };
+        }
+        return {
+          ok: true,
+          kind: 'plan_mode_on',
+          approval_mode: 'plan',
+          text: 'Modo /plan ACTIVO (solo lectura determinista: escrituras/shell bloqueados). Salí con /plan off.',
+        };
+      }
+
+      case 'context': {
+        const instrChars = this.workspaceContext?.instructions?.total_chars || 0;
+        const instrFiles = (this.workspaceContext?.instructions?.files || []).map((f) => f.rel);
+        const skills = this.skillManager ? this.skillManager.listCatalog({ includeDisabledModel: false }) : [];
+        const skillsChars = skills.reduce((acc, s) => acc + s.name.length + (s.description || '').length, 0);
+        const histChars = this.messages.reduce((acc, m) => acc + String(m.text || '').length, 0);
+        const estTokens = (c) => Math.ceil(c / 4);
+        const breakdown = {
+          workspace_root: this.workspaceContext?.project_root || process.cwd(),
+          git_branch: this.workspaceContext?.git_branch || null,
+          instructions_files: instrFiles,
+          instructions_chars: instrChars,
+          skills_count: skills.length,
+          skills_chars: skillsChars,
+          history_messages: this.messages.length,
+          history_chars: histChars,
+          est_total_tokens: estTokens(instrChars + skillsChars + histChars),
+        };
+        return {
+          ok: true,
+          kind: 'context_breakdown',
+          breakdown,
+          text: `Contexto · árbol=${breakdown.workspace_root}${breakdown.git_branch ? ` [${breakdown.git_branch}]` : ''} · AGENTS=${instrChars}c (${instrFiles.join(', ') || 'ninguno'}) · skills=${skills.length} (${skillsChars}c) · chat=${this.messages.length} msgs (~${breakdown.est_total_tokens} tok)`,
+        };
+      }
+
+      case 'resume': {
+        if (args[0]) {
+          const cp = this.checkpoints.find((c) => c.id === args[0]);
+          if (!cp) return { ok: false, kind: 'error', text: `Checkpoint '${args[0]}' no encontrado.` };
+          return { ok: true, kind: 'session_resumed', checkpoint: cp, text: `Sesión enfocada en ${cp.id} (${cp.label}).` };
+        }
+        return {
+          ok: true,
+          kind: 'open_picker',
+          picker: 'resume',
+          items: this.checkpoints.slice(-10).reverse().map((c) => ({ id: c.id, label: c.label, meta: `${c.messageCount} msgs` })),
+          text: this.checkpoints.length ? 'Checkpoints de sesión:' : 'Sin checkpoints guardados aún.',
+        };
+      }
+
+      case 'rewind': {
+        const steps = Math.max(1, Number(args[0]) || 1);
+        if (this.checkpoints.length === 0) return { ok: false, kind: 'error', text: 'Sin checkpoints para rebobinar.' };
+        const idx = Math.max(0, this.checkpoints.length - steps);
+        const cp = this.checkpoints[idx];
+        this.messages.splice(cp.messageCount);
+        this.checkpoints.splice(idx);
+        return { ok: true, kind: 'session_rewound', checkpoint: cp, text: `Rebobinado a ${cp.id} (${this.messages.length} msgs restantes).` };
+      }
+
+      case 'btw': {
+        const q = args.join(' ').trim();
+        if (!q) return { ok: false, kind: 'error', text: 'Uso: /btw <pregunta lateral>' };
+        return this.handleChatMessage(q, { ephemeralBtw: true });
+      }
+
+      case 'salir':
+        return { ok: true, kind: 'exit_requested', text: 'Cerrando sesión de terminal limpiamente…' };
 
       case 'bugs':
         return { ok: true, kind: 'bugs_list', bugs: this.bugs, text: `Bandeja de bugs (${this.bugs.length}).` };
@@ -609,8 +973,20 @@ export class TerminalSessionController {
       case 'cuotas':
       case 'uso': {
         const accounts = this.gateway?.accountPool ? this.gateway.accountPool.getSnapshot() : [];
-        const lines = accounts.map((a) => `• ${a.provider}:${a.label} → ${a.health_status} (req=${a.request_count}, failovers=${a.failover_count})`);
-        return { ok: true, kind: command, accounts, text: lines.length ? lines.join('\n') : 'Sin telemetría de cuentas aún.' };
+        const totalApi = accounts.reduce((s, a) => s + Number(a.api_cost_usd || 0), 0);
+        const totalEquiv = accounts.reduce((s, a) => s + Number(a.equiv_cost_usd || 0), 0);
+        const lines = accounts.map(
+          (a) => `• ${a.provider}:${a.label} [${a.billing_mode || 'subscription'}] → ${a.health_status} (req=${a.request_count}, failovers=${a.failover_count}, api=$${Number(a.api_cost_usd || 0).toFixed(4)})`
+        );
+        const header = `Costo API real: $${totalApi.toFixed(4)} (ref equiv: $${totalEquiv.toFixed(4)})`;
+        return {
+          ok: true,
+          kind: command,
+          accounts,
+          api_cost_usd: Number(totalApi.toFixed(6)),
+          equiv_cost_usd: Number(totalEquiv.toFixed(6)),
+          text: lines.length ? `${header}\n${lines.join('\n')}` : `${header} · Sin cuentas cargadas aún.`,
+        };
       }
 
       case 'logs': {

@@ -45,12 +45,20 @@ export class AccountPool {
         { status: 400 }
       );
     }
+    const inferredBilling = account.billingMode || account.billing_mode || (
+      ['antigravity', 'agy'].includes(String(account.provider).toLowerCase()) || account.mode === 'cli'
+        ? 'subscription'
+        : (['ollama', 'local', 'vllm'].includes(String(account.provider).toLowerCase()) ? 'local' : 'subscription')
+    );
     const normalized = {
       id: String(account.id),
       provider: String(account.provider).toLowerCase(),
       ownerId: String(account.ownerId),
       label: String(account.label || account.id),
       priority: Number.isFinite(Number(account.priority)) ? Number(account.priority) : 100,
+      billingMode: ['subscription', 'api', 'local'].includes(inferredBilling) ? inferredBilling : 'subscription',
+      maxConcurrent: Number.isFinite(Number(account.maxConcurrent)) && Number(account.maxConcurrent) > 0 ? Number(account.maxConcurrent) : 2,
+      inFlight: 0,
       credentialKey: account.credentialKey || `${String(account.provider).toLowerCase()}/${account.id}`,
       profileHome: account.profileHome || null,
       baseUrl: account.baseUrl || null,
@@ -61,6 +69,8 @@ export class AccountPool {
       lastUsedAt: account.lastUsedAt ? Number(account.lastUsedAt) : 0,
       requestCount: 0,
       failoverCount: 0,
+      apiCostUsd: 0,
+      equivCostUsd: 0,
     };
     this._accounts.set(normalized.id, normalized);
     return normalized;
@@ -72,9 +82,10 @@ export class AccountPool {
 
   /**
    * Lista cuentas saludables elegibles estrictamente del MISMO dueño y proveedor,
+   * filtrables por `billingMode` (D-10: Subscription-First, nunca desbordar silenciosamente a API paga),
    * ordenadas por prioridad (asc) y luego LRU (lastUsedAt asc).
    */
-  getEligibleAccounts({ ownerId, provider, excludeIds = new Set() } = {}) {
+  getEligibleAccounts({ ownerId, provider, excludeIds = new Set(), billingMode = null } = {}) {
     const now = this.nowFn();
     const normProvider = String(provider || '').toLowerCase();
     const normOwner = String(ownerId || '');
@@ -83,6 +94,7 @@ export class AccountPool {
     for (const acc of this._accounts.values()) {
       if (acc.ownerId !== normOwner) continue;
       if (acc.provider !== normProvider) continue;
+      if (billingMode && acc.billingMode !== billingMode) continue;
       if (excludeIds.has(acc.id)) continue;
       if (acc.healthStatus === 'auth_error') continue;
       // Recuperación automática cuando vence cooldown_until
@@ -104,13 +116,25 @@ export class AccountPool {
     return eligible;
   }
 
-  selectAccount({ ownerId, provider, excludeIds = new Set() } = {}) {
-    const eligible = this.getEligibleAccounts({ ownerId, provider, excludeIds });
+  selectAccount({ ownerId, provider, excludeIds = new Set(), billingMode = null } = {}) {
+    const eligible = this.getEligibleAccounts({ ownerId, provider, excludeIds, billingMode });
     if (eligible.length === 0) return null;
     const picked = eligible[0];
     picked.lastUsedAt = this.nowFn();
     picked.requestCount += 1;
     return picked;
+  }
+
+  recordUsageCost(accountId, { equivCostUsd = 0 } = {}) {
+    const acc = this._accounts.get(String(accountId));
+    if (!acc) return null;
+    const eq = Number.isFinite(Number(equivCostUsd)) ? Number(equivCostUsd) : 0;
+    acc.equivCostUsd = Number((acc.equivCostUsd + eq).toFixed(6));
+    // Regla D-10 / I-13: gasto API real = $0.00 en suscripción o local
+    if (acc.billingMode === 'api') {
+      acc.apiCostUsd = Number((acc.apiCostUsd + eq).toFixed(6));
+    }
+    return { billing_mode: acc.billingMode, api_cost_usd: acc.apiCostUsd, equiv_cost_usd: acc.equivCostUsd };
   }
 
   markCooldown(accountId, { code = 'RATE_LIMIT', retryAfterMs = null, errorMessage = '' } = {}) {
@@ -177,13 +201,50 @@ export class AccountPool {
    * Ejecuta `runFn(account)` con rotación automática y failover `<500 ms` ante 429 / QUOTA / AUTH.
    * Nunca realiza retry infinito y nunca cruza cuentas entre distintos `ownerId`.
    */
-  async executeWithFailover({ ownerId, provider, taskId = null, runFn, onFailover = null } = {}) {
+  async executeWithFailover({
+    ownerId,
+    provider,
+    taskId = null,
+    billingMode = null,
+    allowApiOverflow = false,
+    runFn,
+    onFailover = null,
+  } = {}) {
     const tried = new Set();
     let lastErr = null;
+    const strictLane = billingMode || null;
 
     while (true) {
-      const account = this.selectAccount({ ownerId, provider, excludeIds: tried });
+      const account = this.selectAccount({ ownerId, provider, excludeIds: tried, billingMode: strictLane });
       if (!account) {
+        // Regla D-10: si se pidió `subscription` (Subscription-First) y existe cuenta `api` disponible,
+        // bloquear con API_OVERFLOW_APPROVAL_REQUIRED salvo consentimiento explícito `allowApiOverflow: true`.
+        if (strictLane === 'subscription') {
+          const apiCandidates = this.getEligibleAccounts({ ownerId, provider, excludeIds: tried, billingMode: 'api' });
+          if (apiCandidates.length > 0) {
+            if (allowApiOverflow) {
+              const apiAcc = this.selectAccount({ ownerId, provider, excludeIds: tried, billingMode: 'api' });
+              if (apiAcc) {
+                tried.add(apiAcc.id);
+                return await runFn(apiAcc);
+              }
+            }
+            throw new GatewayError(
+              ERROR_CODES.API_OVERFLOW_APPROVAL_REQUIRED,
+              `Suscripciones agotadas para '${provider}'; hay clave API disponible pero requiere aprobación explícita (ASK) para evitar cobro sorpresa.`,
+              {
+                status: 402,
+                retryable: false,
+                detail: {
+                  ownerId,
+                  provider,
+                  tried: Array.from(tried),
+                  available_api_accounts: apiCandidates.map((a) => a.id),
+                },
+              }
+            );
+          }
+        }
         const earliestRetryAt = this._findEarliestRetryAt({ ownerId, provider });
         throw new GatewayError(
           ERROR_CODES.ALL_ACCOUNTS_COOLDOWN,
@@ -204,6 +265,7 @@ export class AccountPool {
       }
 
       tried.add(account.id);
+      account.inFlight += 1;
       try {
         return await runFn(account);
       } catch (err) {
@@ -226,7 +288,7 @@ export class AccountPool {
           errorMessage: err?.message || '',
         });
 
-        const nextCandidates = this.getEligibleAccounts({ ownerId, provider, excludeIds: tried });
+        const nextCandidates = this.getEligibleAccounts({ ownerId, provider, excludeIds: tried, billingMode: strictLane });
         if (nextCandidates.length > 0) {
           const failoverMs = Math.max(0, this.nowFn() - failStart);
           const failoverEvent = {
@@ -245,6 +307,8 @@ export class AccountPool {
           this.events.emit('account_failover', failoverEvent);
           if (typeof onFailover === 'function') onFailover(failoverEvent);
         }
+      } finally {
+        account.inFlight = Math.max(0, account.inFlight - 1);
       }
     }
   }
@@ -275,6 +339,10 @@ export class AccountPool {
         provider: acc.provider,
         owner_id: acc.ownerId,
         priority: acc.priority,
+        billing_mode: acc.billingMode,
+        in_flight: acc.inFlight,
+        api_cost_usd: acc.apiCostUsd,
+        equiv_cost_usd: acc.equivCostUsd,
         health_status: inCooldown ? acc.healthStatus : (acc.healthStatus === 'auth_error' ? 'auth_error' : 'healthy'),
         cooldown_remaining_ms: inCooldown ? Math.max(0, acc.cooldownUntil - now) : 0,
         request_count: acc.requestCount,

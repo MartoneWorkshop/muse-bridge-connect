@@ -116,6 +116,8 @@ export class LocalGatewayServer {
     this._activeTasks = new Map();
     this._subagents = new Map();
     this._pendingApprovals = new Map();
+    this._attachedClients = new Map();
+    this._handoffs = [];
     this._logs = [];
     this.globalPaused = false;
     this._stopped = false;
@@ -174,15 +176,34 @@ export class LocalGatewayServer {
     return evt;
   }
 
-  enqueueApproval({ id = null, taskId = null, employee = 'agent', action = 'high_risk_tool', summary = '', risk = 'high' } = {}) {
+  enqueueApproval({
+    id = null,
+    taskId = null,
+    targetTaskId = null,
+    subagentTitle = null,
+    employee = 'agent',
+    action = 'high_risk_tool',
+    summary = '',
+    risk = 'high',
+    diffPreview = null,
+    policyName = null,
+    phase = 'tool_call',
+    scopeRoot = null,
+  } = {}) {
     const approvalId = id || `apr_${crypto.randomBytes(4).toString('hex')}`;
     const item = {
       id: approvalId,
       task_id: taskId,
+      target_task_id: targetTaskId || taskId || null,
+      subagent_title: subagentTitle || null,
       employee,
       action,
       summary: String(summary || action).slice(0, 240),
       risk,
+      diff_preview: diffPreview || null,
+      policy_name: policyName || action,
+      phase,
+      scope_root: scopeRoot || null,
       status: 'pending',
       created_at: new Date().toISOString(),
     };
@@ -191,27 +212,104 @@ export class LocalGatewayServer {
     this.notifications.notify({
       id: approvalId,
       eventType: 'approval.requested',
-      title: `INAGATE · Aprobación (${item.employee})`,
+      title: `INAGATE · Aprobación (${item.subagent_title ? `${item.subagent_title} · ` : ''}${item.employee})`,
       message: item.summary,
-      shortcut: '[y]/[n] o /aprobar',
+      shortcut: 'Ctrl+G o /aprobar',
     });
     this.emitEvent('approval_request', { approval: item });
     return item;
   }
 
-  updateSubagentStatus({ id, name, status = 'running', step = '', taskId = null } = {}) {
+  resolveApprovalElsewhere(approvalId, { decision = 'approved', actor = 'web' } = {}) {
+    const item = this._pendingApprovals.get(approvalId);
+    if (!item) return null;
+    item.status = decision === 'approve' || decision === 'approved' ? 'approved' : 'denied';
+    item.decided_at = new Date().toISOString();
+    item.decided_by = actor;
+    item.resolved_elsewhere = true;
+    this._pendingApprovals.delete(approvalId);
+    this.emitEvent('approval_resolved_elsewhere', { approval: item });
+    return item;
+  }
+
+  updateSubagentStatus({
+    id,
+    name,
+    status = 'running',
+    step = '',
+    taskId = null,
+    purpose = null,
+    modelTag = null,
+    provider = null,
+    worktree = null,
+    waitingApprovalId = null,
+  } = {}) {
     if (!id) return null;
+    const prev = this._subagents.get(String(id));
+    const nowIso = new Date().toISOString();
+    const isWorking = status === 'running' || status === 'working';
     const entry = {
       id: String(id),
-      name: String(name || id),
+      name: String(name || prev?.name || id),
       status: String(status),
       step: String(step || '').slice(0, 100),
-      task_id: taskId || null,
-      updated_at: new Date().toISOString(),
+      task_id: taskId || prev?.task_id || null,
+      purpose: purpose || prev?.purpose || null,
+      model_tag: modelTag || prev?.model_tag || null,
+      provider: provider || prev?.provider || null,
+      worktree: worktree || prev?.worktree || null,
+      waiting_approval_id: waitingApprovalId !== undefined ? waitingApprovalId : (prev?.waiting_approval_id || null),
+      started_at: prev?.started_at || nowIso,
+      finished_at: isWorking ? null : (prev?.finished_at || nowIso),
+      updated_at: nowIso,
     };
     this._subagents.set(entry.id, entry);
     this.emitEvent('subagent_status', { subagent: entry, subagents: Array.from(this._subagents.values()) });
     return entry;
+  }
+
+  recordHandoff(handoff = {}) {
+    const entry = {
+      id: handoff.id || `hoff_${crypto.randomBytes(4).toString('hex')}`,
+      from_employee: String(handoff.from_employee || 'confianza'),
+      from_model: String(handoff.from_model || 'default'),
+      to_employee: String(handoff.to_employee || 'subagente'),
+      to_model: String(handoff.to_model || 'default'),
+      task_id: handoff.task_id || null,
+      purpose: String(handoff.purpose || 'implement'),
+      worktree_branch: handoff.worktree_branch || null,
+      diff_snapshot_path: handoff.diff_snapshot_path || null,
+      base_sha: handoff.base_sha || null,
+      head_sha: handoff.head_sha || null,
+      artifact_refs: Array.isArray(handoff.artifact_refs) ? handoff.artifact_refs : [],
+      acceptance_criteria: Array.isArray(handoff.acceptance_criteria) ? handoff.acceptance_criteria : [],
+      open_risks: Array.isArray(handoff.open_risks) ? handoff.open_risks : [],
+      ts: new Date().toISOString(),
+    };
+    this._handoffs.push(entry);
+    if (this._handoffs.length > 50) this._handoffs.splice(0, this._handoffs.length - 50);
+    this.emitEvent('handoff_passed', { handoff: entry });
+    return entry;
+  }
+
+  attachClient({ clientId, cwd = process.cwd(), attachTaskId = null, pid = process.pid } = {}) {
+    const id = String(clientId || `tui_${crypto.randomBytes(4).toString('hex')}`);
+    const rec = {
+      client_id: id,
+      cwd: String(cwd),
+      attach_task_id: attachTaskId || null,
+      pid: Number(pid) || process.pid,
+      attached_at: new Date().toISOString(),
+    };
+    this._attachedClients.set(id, rec);
+    this.emitEvent('client_attached', { client: rec, count: this._attachedClients.size });
+    return rec;
+  }
+
+  detachClient(clientId) {
+    const existed = this._attachedClients.delete(String(clientId || ''));
+    if (existed) this.emitEvent('client_detached', { client_id: String(clientId), count: this._attachedClients.size });
+    return existed;
   }
 
   appendRunOutput(runId, chunk, opts) {
@@ -248,16 +346,18 @@ export class LocalGatewayServer {
     return { task_id: id, outcome: cancelled ? 'requested' : 'already-finished', reason };
   }
 
-  decideApproval(approvalId, decision, { actor = 'tui_user' } = {}) {
+  decideApproval(approvalId, decision, { actor = 'tui_user', targetTaskId = null, reason = '' } = {}) {
     const item = this._pendingApprovals.get(approvalId);
     if (!item) return null;
     const normalized = decision === 'approve' || decision === 'approved' ? 'approved' : 'denied';
     item.status = normalized;
     item.decided_at = new Date().toISOString();
     item.decided_by = actor;
+    item.reason = reason || '';
+    item.resolved_target_task_id = targetTaskId || item.target_task_id || item.task_id || null;
     this._pendingApprovals.delete(approvalId);
     this.addLog('info', `Aprobación ${approvalId} → ${normalized} (${actor})`);
-    this.emitEvent('approval_decision', { approval: item });
+    this.emitEvent('approval_decision', { approval: item, target_task_id: item.resolved_target_task_id });
     return item;
   }
 
@@ -305,6 +405,8 @@ export class LocalGatewayServer {
       tasks: Array.from(this._activeTasks.values()).slice(-20),
       subagents: Array.from(this._subagents.values()),
       pending_approvals: Array.from(this._pendingApprovals.values()),
+      handoffs: this._handoffs.slice(-20),
+      attached_clients: Array.from(this._attachedClients.values()),
       logs: this._logs.slice(-50),
       paused: this.globalPaused,
       open_sockets: this._sockets.size,
@@ -381,9 +483,69 @@ export class LocalGatewayServer {
         }
         const approvalId = decodeURIComponent(pathname.slice('/api/approvals/'.length, -'/decide'.length));
         const body = await readJsonBody(req);
-        const decided = this.decideApproval(approvalId, body.decision || 'deny', { actor: body.actor || 'api' });
+        const decided = this.decideApproval(approvalId, body.decision || 'deny', {
+          actor: body.actor || 'api',
+          targetTaskId: body.target_task_id || null,
+          reason: body.reason || '',
+        });
         if (!decided) return sendJson(res, 404, { ok: false, error: `Aprobación '${approvalId}' no encontrada.` });
         return sendJson(res, 200, { ok: true, approval: decided });
+      }
+
+      if (method === 'POST' && pathname === '/api/clients/attach') {
+        if (!this._checkControlAuth(req)) {
+          return sendJson(res, 401, { ok: false, error: 'Unauthorized', code: ERROR_CODES.GATEWAY_UNAUTHORIZED });
+        }
+        const body = await readJsonBody(req);
+        const client = this.attachClient({
+          clientId: body.client_id,
+          cwd: body.cwd,
+          attachTaskId: body.attach_task_id,
+          pid: body.pid,
+        });
+        return sendJson(res, 200, { ok: true, client, state: this.getStateSnapshot() });
+      }
+
+      if (method === 'POST' && pathname === '/api/clients/detach') {
+        if (!this._checkControlAuth(req)) {
+          return sendJson(res, 401, { ok: false, error: 'Unauthorized', code: ERROR_CODES.GATEWAY_UNAUTHORIZED });
+        }
+        const body = await readJsonBody(req);
+        return sendJson(res, 200, { ok: true, detached: this.detachClient(body.client_id) });
+      }
+
+      if (method === 'GET' && pathname === '/api/clients') {
+        if (!this._checkControlAuth(req)) {
+          return sendJson(res, 401, { ok: false, error: 'Unauthorized', code: ERROR_CODES.GATEWAY_UNAUTHORIZED });
+        }
+        return sendJson(res, 200, { ok: true, clients: Array.from(this._attachedClients.values()) });
+      }
+
+      if (method === 'POST' && pathname === '/api/pause') {
+        if (!this._checkControlAuth(req)) {
+          return sendJson(res, 401, { ok: false, error: 'Unauthorized', code: ERROR_CODES.GATEWAY_UNAUTHORIZED });
+        }
+        const body = await readJsonBody(req);
+        return sendJson(res, 200, { ok: true, paused: this.setGlobalPaused(body.paused) });
+      }
+
+      if (method === 'POST' && pathname.startsWith('/api/tasks/') && pathname.endsWith('/cancel')) {
+        if (!this._checkControlAuth(req)) {
+          return sendJson(res, 401, { ok: false, error: 'Unauthorized', code: ERROR_CODES.GATEWAY_UNAUTHORIZED });
+        }
+        const taskId = decodeURIComponent(pathname.slice('/api/tasks/'.length, -'/cancel'.length));
+        const body = await readJsonBody(req);
+        const resCancel = await this.killTask(taskId, body.reason || 'cancelled by the user');
+        return sendJson(res, 200, { ok: true, ...resCancel });
+      }
+
+      if (method === 'POST' && pathname === '/api/handoff') {
+        if (!this._checkControlAuth(req)) {
+          return sendJson(res, 401, { ok: false, error: 'Unauthorized', code: ERROR_CODES.GATEWAY_UNAUTHORIZED });
+        }
+        const body = await readJsonBody(req);
+        const handoff = this.recordHandoff(body);
+        return sendJson(res, 201, { ok: true, handoff });
       }
 
       if (method === 'POST' && pathname === '/api/execute') {

@@ -28,6 +28,9 @@ export const TERMINAL_TO_WEB_EVENTS = Object.freeze(new Set([
   'run.log_tail_chunk',
   'run.error_alert',
   'account.rotated',
+  'handoff.passed',
+  'workspace.changes_summary',
+  'subagent.approval_forwarded',
 ]));
 
 export function buildCleanWsUrl(bridgeUrl) {
