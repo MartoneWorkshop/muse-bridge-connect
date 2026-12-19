@@ -22,7 +22,7 @@
   "scripts": {
     "start": "node ./bin/inagate.mjs start",
     "doctor": "node ./bin/inagate.mjs doctor",
-    "test": "node ./tests/test_t7_connect_suite.mjs && node ./tests/test_t8_terminal_redesign_suite.mjs && node ./tests/test_t9_terminal_funcional_suite.mjs",
+    "test": "node ./tests/test_t7_connect_suite.mjs && node ./tests/test_t8_terminal_redesign_suite.mjs && node ./tests/test_t9_terminal_funcional_suite.mjs && node ./tests/test_t9_cuentas_suite.mjs",
     "test:t7": "node ./tests/test_t7_connect_suite.mjs",
     "test:t8": "node ./tests/test_t8_terminal_redesign_suite.mjs"
   },

@@ -16,6 +16,7 @@ import { classifyBangInput, BangShellRunner } from './bang-shell.mjs';
 import { PermissionEngine } from './permissions.mjs';
 import { ClientMessageQueue } from './queue-steer.mjs';
 import { listWorkspaceFiles, saveWorkspaceCompanyMemory } from '../workspace/tree.mjs';
+import { formatAccountsCompactReport } from '../gateway/agy-profiles.mjs';
 
 export const SLASH_COMMAND_CATALOG = Object.freeze([
   // Huecos de primera clase + Mascota
@@ -47,6 +48,7 @@ export const SLASH_COMMAND_CATALOG = Object.freeze([
   { name: 'bug', cat: 'B', usage: '/bug <descripción>', desc: 'Reportar bug desde el chat con contexto automático' },
 
   // Categoría C — Cuenta, administración y emergencia
+  { name: 'cuentas', cat: 'C', usage: '/cuentas [refrescar | conectar <perfil|auto> [etiqueta] | activar <cuenta> | modo auto|pedir | quitar <cuenta> | limpiar [cuenta]]', desc: 'Pool de cuentas agy: cuota restante, activa, renovación y switch auto/pedir OK' },
   { name: 'cuenta', cat: 'C', usage: '/cuenta', desc: 'Ver cuenta activa, dispositivo emparejado y pool' },
   { name: 'reconectar', cat: 'C', usage: '/reconectar', desc: 'Reconectar enlace WebSocket v2 al Bridge' },
   { name: 'admin', cat: 'C', usage: '/admin <usuarios|sesiones|permisos|auditoria>', desc: 'Administración de plataforma (solo rol admin)' },
@@ -340,6 +342,62 @@ export class TerminalSessionController {
     };
     if (!ephemeralBtw) this.messages.push(reply);
     return { ok: true, kind: ephemeralBtw ? 'btw_reply' : 'chat_reply', delegation_allowed: reply.delegation_allowed, message: reply, text: reply.text };
+  }
+
+  async _handleCuentas(args = []) {
+    if (!this.gateway) return { ok: false, kind: 'error', text: 'Gateway local no disponible.' };
+    const sub = String(args[0] || '').toLowerCase();
+    const ownerId = this.state.user?.id && this.state.user.id !== 'local' ? this.state.user.id : 'local';
+    const renderReport = async (refresh) => {
+      const report = await this.gateway.getAccountsQuota({ refresh });
+      return { report, text: formatAccountsCompactReport(report) };
+    };
+
+    if (sub === 'modo' || sub === 'switch' || sub === 'policy') {
+      if (!args[1]) {
+        const cur = this.gateway.getStateSnapshot().failover_policy || 'auto';
+        return { ok: true, kind: 'accounts_policy', failover_policy: cur, text: `Switch ante cuota agotada: ${cur === 'ask' ? 'pedir OK (avisa y confirma)' : 'auto (silencioso)'}. Cambiar: /cuentas modo auto|pedir` };
+      }
+      const next = await this.gateway.setFailoverPolicy(args[1]);
+      return { ok: true, kind: 'accounts_policy', failover_policy: next, text: next === 'ask' ? '✓ Switch de cuenta: PEDIR OK. Al agotarse la cuota te aviso y espero tu aprobación (Ctrl+G).' : '✓ Switch de cuenta: AUTO silencioso. Rota a la siguiente cuenta sin interrumpir.' };
+    }
+
+    if (sub === 'conectar' || sub === 'agregar' || sub === 'add') {
+      const target = args[1];
+      if (!target) return { ok: false, kind: 'error', text: 'Uso: /cuentas conectar <perfil|ruta|auto> [etiqueta]' };
+      const res = await this.gateway.connectAccount(
+        target.toLowerCase() === 'auto'
+          ? { auto: true, ownerId }
+          : { profileHome: target, label: args[2] || null, ownerId }
+      );
+      const list = Array.isArray(res.connected) ? res.connected : [res];
+      const names = list.map((r) => r.account?.label).filter(Boolean).join(', ');
+      const { text } = await renderReport(true);
+      const skipped = Array.isArray(res.skipped) && res.skipped.length
+        ? `\n  omitidos: ${res.skipped.map((s) => `${s.label} (${s.reason})`).join(' · ')}`
+        : '';
+      return { ok: true, kind: 'accounts_connected', text: `✓ Conectada(s) al pool: ${names || '—'}${skipped}\n${text}` };
+    }
+
+    if (sub === 'activar' || sub === 'usar' || sub === 'switch-a') {
+      if (!args[1]) return { ok: false, kind: 'error', text: 'Uso: /cuentas activar <cuenta|etiqueta>' };
+      const acc = await this.gateway.setActiveAccount(args[1], { ownerId });
+      return { ok: true, kind: 'account_activated', text: `★ Cuenta activa → ${acc.label || args[1]}` };
+    }
+
+    if (sub === 'quitar' || sub === 'remover') {
+      if (!args[1]) return { ok: false, kind: 'error', text: 'Uso: /cuentas quitar <cuenta>' };
+      const removed = await this.gateway.removeAccount(args[1]);
+      return { ok: removed, kind: 'account_removed', text: removed ? `Cuenta '${args[1]}' quitada del pool (no borra el perfil agy).` : `Cuenta '${args[1]}' no encontrada.` };
+    }
+
+    if (sub === 'limpiar') {
+      const n = await this.gateway.clearAccountCooldown(args[1] || null);
+      return { ok: true, kind: 'accounts_cleared', text: `Cooldown limpiado en ${n} cuenta(s).` };
+    }
+
+    const { report, text } = await renderReport(sub === 'refrescar' || sub === 'refresh');
+    return { ok: true, kind: 'accounts_report', report, text };
   }
 
   /**
@@ -924,6 +982,14 @@ export class TerminalSessionController {
         const entry = { id: `bug_${Date.now()}`, description: desc, company_id: this.state.active_company?.id || null };
         this.bugs.push(entry);
         return { ok: true, kind: 'bug_reported', bug: entry, text: `Bug reportado [${entry.id}]: ${desc}` };
+      }
+
+      case 'cuentas': {
+        try {
+          return await this._handleCuentas(args);
+        } catch (err) {
+          return { ok: false, kind: 'error', text: `✗ /cuentas: ${err?.message || String(err)}` };
+        }
       }
 
       case 'cuenta': {

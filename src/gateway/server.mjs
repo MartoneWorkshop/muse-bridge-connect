@@ -12,11 +12,18 @@ import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { GatewayError, ERROR_CODES, safeErrorMessage } from '../errors.mjs';
 import { assertSafeLoopbackBind, bindUrlHost } from './net-guard.mjs';
 import { RunOutputStore } from './output-ring.mjs';
 import { NotificationManager } from './notifications.mjs';
+import {
+  buildOwnerQuotaReport,
+  autoConnectAgyProfiles,
+  connectAgyProfileToPool,
+  discoverLocalAgyProfiles,
+} from './agy-profiles.mjs';
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_LOGS = 200;
@@ -90,6 +97,8 @@ export class LocalGatewayServer {
     controlToken = null,
     outputStore = null,
     notifications = null,
+    quotaProbeRunFn = null,
+    homeDir = os.homedir(),
   } = {}) {
     // Validación estricta al construir: rechaza 0.0.0.0, ::, ::ffff:0.0.0.0 o IPs no loopback
     this.host = assertSafeLoopbackBind(host);
@@ -105,6 +114,8 @@ export class LocalGatewayServer {
     this.controlToken = controlToken || `igctl_${crypto.randomBytes(24).toString('hex')}`;
     this.outputStore = outputStore || new RunOutputStore();
     this.notifications = notifications || new NotificationManager({ level: process.env.INAGATE_NOTIFY_LEVEL || 'action_only' });
+    this.quotaProbeRunFn = typeof quotaProbeRunFn === 'function' ? quotaProbeRunFn : null;
+    this.homeDir = homeDir;
 
     this.events = new EventEmitter();
     this._httpServer = null;
@@ -116,11 +127,17 @@ export class LocalGatewayServer {
     this._activeTasks = new Map();
     this._subagents = new Map();
     this._pendingApprovals = new Map();
+    this._approvalWaiters = new Map();
+    this._quotaProbeCache = new Map();
     this._attachedClients = new Map();
     this._handoffs = [];
     this._logs = [];
     this.globalPaused = false;
     this._stopped = false;
+
+    if (this.accountPool && !this.accountPool.requestFailoverApproval) {
+      this.accountPool.requestFailoverApproval = (proposal) => this.requestAccountSwitchApproval(proposal);
+    }
   }
 
   get port() {
@@ -228,8 +245,185 @@ export class LocalGatewayServer {
     item.decided_by = actor;
     item.resolved_elsewhere = true;
     this._pendingApprovals.delete(approvalId);
+    this._resolveApprovalWaiter(approvalId, {
+      approved: item.status === 'approved',
+      actor,
+      decision: item.status,
+    });
     this.emitEvent('approval_resolved_elsewhere', { approval: item });
     return item;
+  }
+
+  _resolveApprovalWaiter(approvalId, payload) {
+    const waiter = this._approvalWaiters.get(approvalId);
+    if (!waiter) return;
+    this._approvalWaiters.delete(approvalId);
+    if (waiter.timer) clearTimeout(waiter.timer);
+    waiter.resolve(payload);
+  }
+
+  /**
+   * Encola aprobación interactiva para cambio de cuenta cuando el modo de switch es `ask` (avisar y pedir OK).
+   */
+  requestAccountSwitchApproval(proposal = {}, { timeoutMs = 120_000 } = {}) {
+    const fromLabel = proposal.fromLabel || proposal.fromAccountId || 'actual';
+    const toLabel = proposal.toLabel || proposal.toAccountId || 'respaldo';
+    const item = this.enqueueApproval({
+      taskId: proposal.taskId || null,
+      employee: 'AccountPool',
+      action: 'account_switch',
+      summary: `Cuota/límite agotado en ${fromLabel} (${proposal.reason || 'QUOTA'}) → ¿cambiar a ${toLabel}?`,
+      risk: 'medium',
+      policyName: 'account_failover_switch',
+      phase: 'account_switch',
+    });
+    this.emitEvent('account_switch_requested', {
+      approval_id: item.id,
+      provider: proposal.provider || 'antigravity',
+      from_label: fromLabel,
+      to_label: toLabel,
+      reason: proposal.reason || 'QUOTA',
+    });
+
+    return new Promise((resolve) => {
+      const timer = timeoutMs > 0
+        ? setTimeout(() => {
+          this._approvalWaiters.delete(item.id);
+          if (this._pendingApprovals.has(item.id)) {
+            this.decideApproval(item.id, 'deny', { actor: 'timeout_fail_closed', reason: 'timeout' });
+          }
+          resolve({ approved: false, actor: 'timeout_fail_closed' });
+        }, timeoutMs)
+        : null;
+      timer?.unref?.();
+      this._approvalWaiters.set(item.id, { resolve, timer });
+    });
+  }
+
+  async getAccountsQuota({ ownerId = null, provider = null, refresh = false } = {}) {
+    if (!this.accountPool) {
+      return {
+        ok: true,
+        failover_policy: 'auto',
+        accounts: [],
+        discovered_profiles: discoverLocalAgyProfiles({ homeDir: this.homeDir }).map((p) => ({ ...p, connected: false })),
+        probed_at: new Date().toISOString(),
+      };
+    }
+    return buildOwnerQuotaReport({
+      accountPool: this.accountPool,
+      ownerId,
+      provider,
+      runCmdFn: this.quotaProbeRunFn,
+      forceRefresh: Boolean(refresh),
+      cache: this._quotaProbeCache,
+      homeDir: this.homeDir,
+    });
+  }
+
+  async connectAccount({
+    profileHome = null,
+    auto = false,
+    label = null,
+    ownerId = 'local',
+    priority = null,
+    billingMode = 'subscription',
+    makeActive = false,
+    verifyQuota = true,
+    apiClient = null,
+  } = {}) {
+    if (!this.accountPool) {
+      throw new GatewayError(ERROR_CODES.GATEWAY_NOT_RUNNING, 'AccountPool no configurado.', { status: 503 });
+    }
+    if (auto) {
+      const { connected, skipped } = await autoConnectAgyProfiles({
+        accountPool: this.accountPool,
+        ownerId,
+        billingMode,
+        runCmdFn: this.quotaProbeRunFn,
+        apiClient,
+        homeDir: this.homeDir,
+      });
+      // La cuenta activa inicial es la primera con cuota disponible (no una agotada / sin sesión)
+      const best = connected.find((c) => c.account.health_status === 'healthy');
+      if (best) this.accountPool.setActiveAccount(best.account.id, { ownerId, provider: 'antigravity' });
+      this._quotaProbeCache.clear();
+      this.emitEvent('accounts_changed', { count: this.accountPool.getSnapshot().length });
+      return { ok: true, connected, skipped, count: connected.length };
+    }
+
+    const res = await connectAgyProfileToPool({
+      accountPool: this.accountPool,
+      profileHome,
+      label,
+      ownerId,
+      priority,
+      billingMode,
+      makeActive,
+      verifyQuota,
+      runCmdFn: this.quotaProbeRunFn,
+      apiClient,
+      homeDir: this.homeDir,
+    });
+    this._quotaProbeCache.clear();
+    this.emitEvent('accounts_changed', { count: this.accountPool.getSnapshot().length });
+    return res;
+  }
+
+  setActiveAccount(accountIdOrLabel, { ownerId = null, provider = null } = {}) {
+    if (!this.accountPool) {
+      throw new GatewayError(ERROR_CODES.GATEWAY_NOT_RUNNING, 'AccountPool no configurado.', { status: 503 });
+    }
+    const acc = this.accountPool.setActiveAccount(accountIdOrLabel, { ownerId, provider });
+    this.addLog('info', `Cuenta activa → ${acc.provider}:${acc.label}`);
+    this.emitEvent('account_switched', {
+      provider: acc.provider,
+      to_account_id: acc.id,
+      to_label: acc.label,
+      policy: this.accountPool.getFailoverPolicy(),
+      manual: true,
+    });
+    return acc;
+  }
+
+  setFailoverPolicy(policy) {
+    if (!this.accountPool) {
+      throw new GatewayError(ERROR_CODES.GATEWAY_NOT_RUNNING, 'AccountPool no configurado.', { status: 503 });
+    }
+    const next = this.accountPool.setFailoverPolicy(policy);
+    this.addLog('info', `Política de switch de cuentas → ${next}`);
+    this.emitEvent('failover_policy_changed', { failover_policy: next });
+    return next;
+  }
+
+  removeAccount(accountIdOrLabel) {
+    if (!this.accountPool) return false;
+    const found = this.accountPool.findAccount(accountIdOrLabel);
+    if (!found) return false;
+    const removed = this.accountPool.removeAccount(found.id);
+    if (removed) {
+      this._quotaProbeCache.clear();
+      this.emitEvent('accounts_changed', { count: this.accountPool.getSnapshot().length });
+    }
+    return removed;
+  }
+
+  clearAccountCooldown(accountIdOrLabel = null) {
+    if (!this.accountPool) return 0;
+    if (accountIdOrLabel) {
+      const found = this.accountPool.findAccount(accountIdOrLabel);
+      if (!found) return 0;
+      this.accountPool.clearCooldown(found.id);
+      this.emitEvent('accounts_changed', { count: this.accountPool.getSnapshot().length });
+      return 1;
+    }
+    let count = 0;
+    for (const acc of this.accountPool.getSnapshot()) {
+      this.accountPool.clearCooldown(acc.id);
+      count++;
+    }
+    this.emitEvent('accounts_changed', { count: this.accountPool.getSnapshot().length });
+    return count;
   }
 
   updateSubagentStatus({
@@ -356,6 +550,12 @@ export class LocalGatewayServer {
     item.reason = reason || '';
     item.resolved_target_task_id = targetTaskId || item.target_task_id || item.task_id || null;
     this._pendingApprovals.delete(approvalId);
+    this._resolveApprovalWaiter(approvalId, {
+      approved: normalized === 'approved',
+      actor,
+      decision: normalized,
+      reason: item.reason,
+    });
     this.addLog('info', `Aprobación ${approvalId} → ${normalized} (${actor})`);
     this.emitEvent('approval_decision', { approval: item, target_task_id: item.resolved_target_task_id });
     return item;
@@ -402,6 +602,7 @@ export class LocalGatewayServer {
         project: this.projectName,
       },
       accounts,
+      failover_policy: this.accountPool ? this.accountPool.getFailoverPolicy() : 'auto',
       tasks: Array.from(this._activeTasks.values()).slice(-20),
       subagents: Array.from(this._subagents.values()),
       pending_approvals: Array.from(this._pendingApprovals.values()),
@@ -537,6 +738,85 @@ export class LocalGatewayServer {
         const body = await readJsonBody(req);
         const resCancel = await this.killTask(taskId, body.reason || 'cancelled by the user');
         return sendJson(res, 200, { ok: true, ...resCancel });
+      }
+
+      if (method === 'GET' && pathname === '/api/accounts') {
+        if (!this._checkControlAuth(req)) {
+          return sendJson(res, 401, { ok: false, error: 'Unauthorized', code: ERROR_CODES.GATEWAY_UNAUTHORIZED });
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          failover_policy: this.accountPool ? this.accountPool.getFailoverPolicy() : 'auto',
+          accounts: this.accountPool ? this.accountPool.getSnapshot() : [],
+        });
+      }
+
+      if (method === 'GET' && pathname === '/api/accounts/quota') {
+        if (!this._checkControlAuth(req)) {
+          return sendJson(res, 401, { ok: false, error: 'Unauthorized', code: ERROR_CODES.GATEWAY_UNAUTHORIZED });
+        }
+        const refresh = parsedUrl.searchParams.get('refresh') === '1' || parsedUrl.searchParams.get('refresh') === 'true';
+        const ownerId = parsedUrl.searchParams.get('owner_id') || null;
+        const provider = parsedUrl.searchParams.get('provider') || null;
+        const report = await this.getAccountsQuota({ ownerId, provider, refresh });
+        return sendJson(res, 200, report);
+      }
+
+      if (method === 'POST' && pathname === '/api/accounts/connect') {
+        if (!this._checkControlAuth(req)) {
+          return sendJson(res, 401, { ok: false, error: 'Unauthorized', code: ERROR_CODES.GATEWAY_UNAUTHORIZED });
+        }
+        const body = await readJsonBody(req);
+        const result = await this.connectAccount({
+          profileHome: body.profile_home || body.profileHome || null,
+          auto: Boolean(body.auto),
+          label: body.label || null,
+          ownerId: body.owner_id || body.ownerId || 'local',
+          priority: body.priority,
+          billingMode: body.billing_mode || body.billingMode || 'subscription',
+          makeActive: Boolean(body.make_active || body.makeActive),
+          verifyQuota: body.verify_quota !== false,
+        });
+        return sendJson(res, 201, result);
+      }
+
+      if (method === 'POST' && pathname === '/api/accounts/active') {
+        if (!this._checkControlAuth(req)) {
+          return sendJson(res, 401, { ok: false, error: 'Unauthorized', code: ERROR_CODES.GATEWAY_UNAUTHORIZED });
+        }
+        const body = await readJsonBody(req);
+        const acc = this.setActiveAccount(body.account_id || body.label || '', {
+          ownerId: body.owner_id || null,
+          provider: body.provider || null,
+        });
+        return sendJson(res, 200, { ok: true, active_account: { id: acc.id, label: acc.label, provider: acc.provider } });
+      }
+
+      if (method === 'POST' && pathname === '/api/accounts/policy') {
+        if (!this._checkControlAuth(req)) {
+          return sendJson(res, 401, { ok: false, error: 'Unauthorized', code: ERROR_CODES.GATEWAY_UNAUTHORIZED });
+        }
+        const body = await readJsonBody(req);
+        const next = this.setFailoverPolicy(body.failover_policy || body.policy || body.mode);
+        return sendJson(res, 200, { ok: true, failover_policy: next });
+      }
+
+      if (method === 'POST' && pathname === '/api/accounts/clear-cooldown') {
+        if (!this._checkControlAuth(req)) {
+          return sendJson(res, 401, { ok: false, error: 'Unauthorized', code: ERROR_CODES.GATEWAY_UNAUTHORIZED });
+        }
+        const body = await readJsonBody(req);
+        const cleared = this.clearAccountCooldown(body.account_id || null);
+        return sendJson(res, 200, { ok: true, cleared });
+      }
+
+      if (method === 'DELETE' && pathname.startsWith('/api/accounts/')) {
+        if (!this._checkControlAuth(req)) {
+          return sendJson(res, 401, { ok: false, error: 'Unauthorized', code: ERROR_CODES.GATEWAY_UNAUTHORIZED });
+        }
+        const accId = decodeURIComponent(pathname.slice('/api/accounts/'.length));
+        const removed = this.removeAccount(accId);
+        return sendJson(res, removed ? 200 : 404, { ok: removed, removed, account_id: accId });
       }
 
       if (method === 'POST' && pathname === '/api/handoff') {
@@ -731,6 +1011,9 @@ export class LocalGatewayServer {
   async stop({ closeTimeoutMs = 2000 } = {}) {
     if (this._stopped) return;
     this._stopped = true;
+    for (const approvalId of Array.from(this._approvalWaiters.keys())) {
+      this._resolveApprovalWaiter(approvalId, { approved: false, actor: 'gateway_shutdown', decision: 'denied' });
+    }
     this.emitEvent('shutdown', { reason: 'requested' });
 
     const servers = [this._httpServer, this._ipcServer].filter(Boolean);

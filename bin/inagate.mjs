@@ -22,7 +22,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CredentialStore, writeFileAtomic } from '../src/credentials/store.mjs';
 import { CredentialProxy } from '../src/gateway/credential-proxy.mjs';
-import { AccountPool } from '../src/gateway/account-pool.mjs';
+import { AccountPool, defaultAccountsFile } from '../src/gateway/account-pool.mjs';
 import { LocalGatewayServer } from '../src/gateway/server.mjs';
 import { AttachedGatewayClient } from '../src/gateway/ipc-client.mjs';
 import {
@@ -188,7 +188,7 @@ async function cmdStart(flags, { bareInvocation = false } = {}) {
   }
 
   const adapterRegistry = createDefaultRegistry({ credentialStore });
-  const accountPool = new AccountPool({ bridgeUrl });
+  const accountPool = new AccountPool({ bridgeUrl, stateFile: process.env.INAGATE_ACCOUNTS_FILE || defaultAccountsFile() });
   const credentialProxy = new CredentialProxy({ credentialStore });
   const turnChanges = new TurnChangeRecorder({ projectRoot: workspaceContext.project_root });
   const skillManager = new SkillManager({ projectRoot: workspaceContext.project_root });
@@ -238,6 +238,17 @@ async function cmdStart(flags, { bareInvocation = false } = {}) {
       gateway.setGlobalPaused(Boolean(d?.paused));
     });
     bridgeClient.connect().catch(() => {});
+
+    // /cuentas → Web: avisa rotación de cuenta (solo etiquetas y motivo; JAMÁS porcentajes/saldos — H-07)
+    accountPool.events.on('account_failover', (ev) => {
+      bridgeClient.emitTerminalEvent('account.rotated', {
+        provider: ev.provider,
+        from_label: ev.fromLabel,
+        to_label: ev.toLabel,
+        reason: ev.reason,
+        policy: ev.policy,
+      });
+    });
   }
 
   const orchestrator = new MultiModelOrchestrator({

@@ -132,6 +132,20 @@ export class BridgeApiClient {
     });
   }
 
+  async registerProviderAccount({ provider = 'antigravity', accountLabel, sessionRef = null } = {}) {
+    return this._request('POST', '/api/provider-accounts', {
+      body: {
+        provider,
+        account_label: accountLabel,
+        ...(sessionRef ? { session_ref: sessionRef } : {}),
+      },
+    });
+  }
+
+  async listProviderAccounts() {
+    return this._request('GET', '/api/provider-accounts');
+  }
+
   async sendChatTurn({ companyId, employeeId, channel = 'general', text, runtimeContext = null, workspaceRoot = null }) {
     return this._request('POST', '/api/messages', {
       body: {

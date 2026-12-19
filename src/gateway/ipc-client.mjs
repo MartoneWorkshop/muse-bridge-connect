@@ -170,6 +170,87 @@ export class AttachedGatewayClient {
     return Boolean(paused);
   }
 
+  async getAccountsQuota({ ownerId = null, provider = null, refresh = false } = {}) {
+    const qs = new URLSearchParams();
+    if (refresh) qs.set('refresh', '1');
+    if (ownerId) qs.set('owner_id', ownerId);
+    if (provider) qs.set('provider', provider);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return ipcHttpRequest({
+      ipcPath: this.ipcPath,
+      origin: this.origin,
+      controlToken: this.controlToken,
+      method: 'GET',
+      pathname: `/api/accounts/quota${suffix}`,
+      timeoutMs: 20_000,
+    });
+  }
+
+  async connectAccount(payload = {}) {
+    const res = await ipcHttpRequest({
+      ipcPath: this.ipcPath,
+      origin: this.origin,
+      controlToken: this.controlToken,
+      method: 'POST',
+      pathname: '/api/accounts/connect',
+      body: payload,
+      timeoutMs: 20_000,
+    });
+    await this.refresh().catch(() => {});
+    return res;
+  }
+
+  async setActiveAccount(accountIdOrLabel, { ownerId = null, provider = null } = {}) {
+    const res = await ipcHttpRequest({
+      ipcPath: this.ipcPath,
+      origin: this.origin,
+      controlToken: this.controlToken,
+      method: 'POST',
+      pathname: '/api/accounts/active',
+      body: { account_id: accountIdOrLabel, owner_id: ownerId, provider },
+    });
+    await this.refresh().catch(() => {});
+    return res?.active_account || res;
+  }
+
+  async setFailoverPolicy(policy) {
+    const res = await ipcHttpRequest({
+      ipcPath: this.ipcPath,
+      origin: this.origin,
+      controlToken: this.controlToken,
+      method: 'POST',
+      pathname: '/api/accounts/policy',
+      body: { failover_policy: policy },
+    });
+    await this.refresh().catch(() => {});
+    return res?.failover_policy || policy;
+  }
+
+  async removeAccount(accountIdOrLabel) {
+    const res = await ipcHttpRequest({
+      ipcPath: this.ipcPath,
+      origin: this.origin,
+      controlToken: this.controlToken,
+      method: 'DELETE',
+      pathname: `/api/accounts/${encodeURIComponent(accountIdOrLabel)}`,
+    });
+    await this.refresh().catch(() => {});
+    return Boolean(res?.removed);
+  }
+
+  async clearAccountCooldown(accountIdOrLabel = null) {
+    const res = await ipcHttpRequest({
+      ipcPath: this.ipcPath,
+      origin: this.origin,
+      controlToken: this.controlToken,
+      method: 'POST',
+      pathname: '/api/accounts/clear-cooldown',
+      body: { account_id: accountIdOrLabel },
+    });
+    await this.refresh().catch(() => {});
+    return Number(res?.cleared || 0);
+  }
+
   async killTask(taskId, reason = 'cancelled by the user') {
     const res = await ipcHttpRequest({
       ipcPath: this.ipcPath,
