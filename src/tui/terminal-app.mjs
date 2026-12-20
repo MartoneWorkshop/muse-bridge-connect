@@ -25,7 +25,7 @@ import {
 import { formatHandoffLine, shortModelTag } from '../gateway/orchestrator.mjs';
 
 const __tuiDir = path.dirname(fileURLToPath(import.meta.url));
-let APP_VERSION = '2.2.0';
+let APP_VERSION = '2.3.0';
 try {
   APP_VERSION = String(JSON.parse(fs.readFileSync(path.resolve(__tuiDir, '../../package.json'), 'utf8')).version || APP_VERSION);
 } catch { /* fallback */ }
@@ -60,14 +60,15 @@ export const PROPUESTA_A_THEME = Object.freeze({
 
 const T = PROPUESTA_A_THEME;
 
-// Logo INAGATE real (extraído de dist-verde/assets/verde-app.js SVG `inagate-logo-mask`,
-// referencia visual: logo-inagate-referencia.png): domo/puerta violeta + dos ojos + punto lima.
+// Logo INAGATE real: convertido a pixel desde el SVG ORIGINAL (`inagate-logo-mask`, verde-app.js;
+// ~/dev/harness-auditoria/logo-inagate-svg-original.txt): domo/puerta violeta con la máscara de los ojos.
+// El SVG original NO trae punto lima: no se agrega ninguno. Medias celdas `▀`/`▄` (10 cols × 5 filas).
 const INAGATE_PORTAL_LOGO_ROWS = Object.freeze([
-  [[null, null], [null, null], [null, '#6d28d9'], ['#6d28d9', '#7c3aed'], ['#6d28d9', '#7c3aed'], ['#6d28d9', '#6d28d9'], ['#6d28d9', '#6d28d9'], [null, '#6d28d9'], [null, null], [null, null]],
-  [[null, null], ['#6d28d9', '#6d28d9'], ['#7c3aed', '#6d28d9'], ['#6d28d9', '#6d28d9'], ['#6d28d9', '#6d28d9'], ['#6d28d9', '#6d28d9'], ['#6d28d9', '#6d28d9'], ['#6d28d9', '#6d28d9'], ['#6d28d9', '#6d28d9'], [null, null]],
-  [['#6d28d9', '#6d28d9'], ['#6d28d9', '#6d28d9'], ['#6d28d9', '#6d28d9'], ['#6d28d9', '#6d28d9'], ['#6d28d9', null], ['#6d28d9', null], ['#6d28d9', '#6d28d9'], ['#6d28d9', '#6d28d9'], ['#6d28d9', '#6d28d9'], ['#6d28d9', '#6d28d9']],
-  [['#6d28d9', '#6d28d9'], ['#6d28d9', null], [null, null], [null, '#7c3aed'], [null, null], [null, null], [null, '#7c3aed'], [null, '#bef264'], ['#6d28d9', '#a3e635'], ['#6d28d9', null]],
-  [[null, null], ['#6d28d9', null], [null, null], [null, null], [null, null], [null, null], [null, null], ['#a3e635', null], ['#a3e635', null], [null, null]],
+  [[null, null], [null, '#4c1d95'], [null, '#6d28d9'], ['#5b21b6', '#6d28d9'], ['#6d28d9', '#6d28d9'], ['#6d28d9', '#6d28d9'], ['#5b21b6', '#6d28d9'], [null, '#6d28d9'], [null, '#4c1d95'], [null, null]],
+  [[null, '#5b21b6'], ['#6d28d9', '#6d28d9'], ['#6d28d9', '#6d28d9'], ['#6d28d9', '#6d28d9'], ['#6d28d9', '#6d28d9'], ['#6d28d9', '#6d28d9'], ['#6d28d9', '#6d28d9'], ['#6d28d9', '#6d28d9'], ['#6d28d9', '#6d28d9'], [null, '#5b21b6']],
+  [['#6d28d9', '#6d28d9'], ['#6d28d9', '#6d28d9'], ['#6d28d9', '#6d28d9'], ['#6d28d9', '#5b21b6'], ['#6d28d9', null], ['#6d28d9', null], ['#6d28d9', '#4c1d95'], ['#6d28d9', '#5b21b6'], ['#6d28d9', '#6d28d9'], ['#6d28d9', '#6d28d9']],
+  [['#6d28d9', '#5b21b6'], ['#6d28d9', '#5b21b6'], ['#5b21b6', null], [null, null], [null, null], [null, null], [null, null], [null, null], ['#4c1d95', null], ['#6d28d9', '#5b21b6']],
+  [[null, null], ['#5b21b6', '#4c1d95'], [null, null], ['#5b21b6', null], [null, null], [null, null], ['#5b21b6', null], [null, null], [null, null], [null, null]],
 ]);
 
 function renderPortalLogoCell([top, bot], key) {
@@ -834,7 +835,7 @@ export function FunctionalTerminalApp({
             updateInput('/muse revocar ');
             pushStatic('info', 'Escribí: /muse revocar <binding_id> (mata el token al instante).');
           } else if (chosen.id === 'explain') {
-            pushStatic('info', 'Conectá tu agente Muse personal sin Muse Code ni API paga: 1) /muse invitar genera código + huella, 2) tu Muse acepta con su huella, 3) /muse confirmar activa el MCP remoto (lease 20–30s, fencing creciente, 3 relojes y vocero provisional agy si está dormido).');
+            pushStatic('info', 'Sin Muse Code ni API paga y sin tokens que copiar: 1) /muse invitar te da un comando para la VM de tu agente, 2) el agente genera su propia clave y muestra su huella, 3) /muse confirmar <id> <huella> lo activa (MCP remoto, lease 20–30s, fencing creciente, 3 relojes y vocero provisional agy si está dormido).');
           }
         } else if (kind === 'admin_menu') {
           executeLine(`/admin ${chosen.id}`).catch(() => {});

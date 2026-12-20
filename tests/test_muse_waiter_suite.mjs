@@ -4,6 +4,9 @@
  * Watchdog, `/muse` UX y fallback provisional `agy` rotulado (con 3 relojes).
  */
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 import { LocalGatewayServer } from '../src/gateway/server.mjs';
 import { AccountPool } from '../src/gateway/account-pool.mjs';
@@ -17,6 +20,10 @@ import {
   clampLeaseSec,
   formatTurnClocksLine,
   PROVISIONAL_AGY_LABEL,
+  acceptInviteAsAgent,
+  fetchInviteStatusAsAgent,
+  generateMuseAgentToken,
+  loadMuseAgentCredentials,
 } from '../src/muse/waiter.mjs';
 
 let passed = 0;
@@ -128,7 +135,7 @@ await test('MW-4: /muse UX guiada + 3 relojes + vocero provisional agy rotulado 
       return { binding: { id: 'mtb_1' }, invite_code: 'minv_abc', terminal_fingerprint: 'ABCD-1234', expires_at: '2026-12-20T05:00:00Z' };
     },
     async confirmMuseBinding(id, fp) {
-      return { binding: { id, agent_label: 'Mi Muse', terminal_fingerprint: 'ABCD-1234', agent_fingerprint: fp, status: 'active' }, agent_token: 'mtok_xyz' };
+      return { binding: { id, agent_label: 'Mi Muse', terminal_fingerprint: 'ABCD-1234', agent_fingerprint: fp, status: 'active' }, agent_token: null, token_delivery: 'agent_side' };
     },
     async listMuseBindings() {
       return { bindings: [{ id: 'mtb_1', agent_label: 'Mi Muse', status: 'active', presence_state: 'sleeping', terminal_fingerprint: 'ABCD-1234', agent_fingerprint: 'EFGH-5678' }] };
@@ -165,9 +172,15 @@ await test('MW-4: /muse UX guiada + 3 relojes + vocero provisional agy rotulado 
   });
 
   assert.equal((await ctrl.executeInput('/muse')).picker, 'muse_menu');
-  assert.match((await ctrl.executeInput('/muse invitar Mi Muse')).text, /ABCD-1234/);
-  assert.match((await ctrl.executeInput('/muse confirmar mtb_1 EFGH-5678')).text, /mtok_xyz/);
-  assert.match((await ctrl.executeInput('/muse estado')).text, /dormido/);
+  const inv = await ctrl.executeInput('/muse invitar Mi Muse');
+  assert.match(inv.text, /ABCD-1234/);
+  assert.match(inv.text, /inagate muse-agent accept --code minv_abc/);
+  assert.match(inv.text, /Paso 3\/3/);
+  const conf = await ctrl.executeInput('/muse confirmar mtb_1 EFGH-5678');
+  assert.match(conf.text, /ACTIVO/);
+  assert.equal(/mtok_/.test(conf.text), false, 'el humano NO debe ver ningún token');
+  assert.equal(conf.token_delivery, 'agent_side');
+  assert.match((await ctrl.executeInput('/muse estado')).text, /listo · presencia dormido/);
   assert.equal((await ctrl.executeInput('/muse revocar mtb_1')).token_killed, true);
 
   const line = formatTurnClocksLine({ status: 'working', clocks: { queue_ms: 1200, agent_ms: 3400, total_ms: 4600 } });
@@ -178,6 +191,47 @@ await test('MW-4: /muse UX guiada + 3 relojes + vocero provisional agy rotulado 
   assert.equal(fb.responder_kind, 'agy_provisional');
   assert.ok(fb.text.includes(PROVISIONAL_AGY_LABEL));
   assert.equal(savedProv.reason, 'muse_sleeping');
+});
+
+await test('MW-5: el AGENTE acepta con su propio token+huella, lo guarda 0600 en su VM y consulta su estado sin que el humano vea tokens', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'inagate-muse-agent-'));
+  const credFile = path.join(tmp, 'muse-agent.json');
+  const seen = [];
+  let confirmed = false;
+  const fakeFetch = async (url, init) => {
+    const body = JSON.parse(init.body || '{}');
+    seen.push({ url, body });
+    if (url.endsWith('/invites/accept')) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, binding: { id: 'mtb_77' }, terminal_fingerprint: 'TERM-7777' }) };
+    }
+    if (url.endsWith('/invites/status')) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, status: confirmed ? 'active' : 'awaiting_confirm', active: confirmed }) };
+    }
+    return { ok: false, status: 404, text: async () => '{}' };
+  };
+  try {
+    const tok = generateMuseAgentToken();
+    assert.match(tok, /^mtok_[A-Za-z0-9_-]{40,200}$/, 'formato aceptado por el servidor');
+    const res = await acceptInviteAsAgent({ bridgeUrl: 'https://bridge.example/', inviteCode: 'minv_code', agentLabel: 'Mi Muse', credentialsFile: credFile, fetchImpl: fakeFetch });
+    const sent = seen[0].body;
+    assert.equal(sent.invite_code, 'minv_code');
+    assert.match(sent.agent_fingerprint, /^[A-Z0-9]{4}-[A-Z0-9]{4}$/);
+    assert.match(sent.agent_token, /^mtok_/);
+    assert.equal(res.binding_id, 'mtb_77');
+    assert.equal(res.terminal_fingerprint, 'TERM-7777');
+    assert.equal(fs.statSync(credFile).mode & 0o777, 0o600);
+    assert.equal(loadMuseAgentCredentials(credFile).agent_token, sent.agent_token);
+
+    const before = await fetchInviteStatusAsAgent({ credentialsFile: credFile, fetchImpl: fakeFetch });
+    assert.equal(before.status, 'awaiting_confirm');
+    confirmed = true;
+    const after = await fetchInviteStatusAsAgent({ credentialsFile: credFile, fetchImpl: fakeFetch });
+    assert.equal(after.active, true);
+    assert.equal(after.agent_fingerprint, sent.agent_fingerprint);
+    await assert.rejects(() => fetchInviteStatusAsAgent({ credentialsFile: path.join(tmp, 'no-existe.json'), fetchImpl: fakeFetch }), /muse-agent accept/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 process.stdout.write(`\n====================================================\n`);

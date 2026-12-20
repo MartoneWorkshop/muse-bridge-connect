@@ -10,6 +10,106 @@
  */
 
 import { EventEmitter } from 'node:events';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { writeFileAtomic } from '../credentials/store.mjs';
+
+const FINGERPRINT_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+
+/** Token del agente: se genera en SU VM y jamás viaja por manos humanas (el servidor solo guarda el SHA-256). */
+export function generateMuseAgentToken() {
+  return `mtok_${crypto.randomBytes(32).toString('base64url')}`;
+}
+
+export function generateAgentFingerprint() {
+  const bytes = crypto.randomBytes(8);
+  let out = '';
+  for (let i = 0; i < 8; i++) out += FINGERPRINT_ALPHABET[bytes[i] % FINGERPRINT_ALPHABET.length];
+  return `${out.slice(0, 4)}-${out.slice(4, 8)}`;
+}
+
+export function defaultMuseAgentFile(home = process.env.INAGATE_HOME || path.join(os.homedir(), '.inagate')) {
+  return path.join(home, 'muse-agent.json');
+}
+
+export function saveMuseAgentCredentials(creds, file = defaultMuseAgentFile()) {
+  writeFileAtomic(file, `${JSON.stringify(creds, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 });
+  return file;
+}
+
+export function loadMuseAgentCredentials(file = defaultMuseAgentFile()) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+async function postJson(fetchImpl, url, body, headers = {}) {
+  const res = await fetchImpl(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json', ...headers },
+    body: JSON.stringify(body || {}),
+  });
+  const text = await res.text();
+  let json = {};
+  try { json = text ? JSON.parse(text) : {}; } catch { json = { raw: text }; }
+  if (!res.ok) {
+    const err = new Error(json.error || `HTTP ${res.status}`);
+    err.status = res.status;
+    err.code = json.code || 'MUSE_HTTP_ERROR';
+    throw err;
+  }
+  return json;
+}
+
+/**
+ * Lado del AGENTE: acepta la invitación con su propio token + huella. El dueño solo confirma la huella
+ * en su terminal (`/muse confirmar`); nadie copia ni pega tokens.
+ */
+export async function acceptInviteAsAgent({
+  bridgeUrl,
+  inviteCode,
+  agentLabel = null,
+  credentialsFile = defaultMuseAgentFile(),
+  fetchImpl = globalThis.fetch,
+} = {}) {
+  if (!bridgeUrl || !inviteCode) throw new Error('bridgeUrl e inviteCode son requeridos.');
+  const base = String(bridgeUrl).replace(/\/+$/, '');
+  const agentToken = generateMuseAgentToken();
+  const agentFingerprint = generateAgentFingerprint();
+  const out = await postJson(fetchImpl, `${base}/api/muse-trusted/invites/accept`, {
+    invite_code: inviteCode,
+    agent_fingerprint: agentFingerprint,
+    agent_token: agentToken,
+    ...(agentLabel ? { agent_label: agentLabel } : {}),
+  });
+  const creds = {
+    bridge_url: base,
+    invite_code: inviteCode,
+    binding_id: out.binding?.id || null,
+    agent_token: agentToken,
+    agent_fingerprint: agentFingerprint,
+    terminal_fingerprint: out.terminal_fingerprint || null,
+    accepted_at: new Date().toISOString(),
+  };
+  saveMuseAgentCredentials(creds, credentialsFile);
+  return { ...creds, credentials_file: credentialsFile };
+}
+
+export async function fetchInviteStatusAsAgent({ credentialsFile = defaultMuseAgentFile(), fetchImpl = globalThis.fetch } = {}) {
+  const creds = loadMuseAgentCredentials(credentialsFile);
+  if (!creds?.bridge_url || !creds?.invite_code || !creds?.agent_token) {
+    throw new Error('No hay invitación aceptada en esta VM. Ejecutá: inagate muse-agent accept --code <codigo>');
+  }
+  const st = await postJson(fetchImpl, `${creds.bridge_url}/api/muse-trusted/invites/status`, {
+    invite_code: creds.invite_code,
+    agent_token: creds.agent_token,
+  });
+  return { ...st, agent_fingerprint: creds.agent_fingerprint, binding_id: creds.binding_id };
+}
 
 export const PROVISIONAL_AGY_LABEL = '[VOCERO PROVISIONAL · agy — Muse dormido]';
 export const TURN_STATUS_ES = Object.freeze({

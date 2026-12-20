@@ -636,13 +636,18 @@ export class TerminalSessionController {
         picker: 'muse_menu',
         pickerTitle: 'Agente Muse de Confianza',
         items: [
-          { id: 'invite', label: 'Invitar mi agente Muse personal', meta: 'genera código y huella terminal' },
-          { id: 'status', label: 'Ver estado, presencia y huellas', meta: 'dormido / despierto / trabajando' },
-          { id: 'confirm', label: 'Confirmar doble huella…', meta: '/muse confirmar <id> <huella>' },
-          { id: 'revoke', label: 'Revocar acceso (mata el token)…', meta: '/muse revocar <id>' },
-          { id: 'explain', label: '¿Cómo funciona?', meta: 'sin Muse Code, sin API paga' },
+          { id: 'invite', label: 'Paso 1 · Invitar a mi agente Muse', meta: 'genera el comando para su VM' },
+          { id: 'confirm', label: 'Paso 3 · Confirmar la huella de mi agente…', meta: '/muse confirmar <id> <huella>' },
+          { id: 'status', label: 'Ver en qué paso está cada agente', meta: 'dormido / despierto / trabajando' },
+          { id: 'revoke', label: 'Revocar acceso (corta al instante)…', meta: '/muse revocar <id>' },
+          { id: 'explain', label: '¿Cómo funciona? (sin tokens)', meta: 'sin Muse Code, sin API paga' },
         ],
-        text: 'Agente Muse de Confianza: conectá tu Muse personal por invitación + doble huella (MCP remoto con lease 20–30s, sin API paga).',
+        text: [
+          'Agente Muse de Confianza — 3 pasos, sin tokens que copiar:',
+          '  1) Acá: /muse invitar "Mi Muse"  → te doy un comando para la VM de tu agente.',
+          '  2) En la VM del agente: ejecuta ese comando; el agente genera su propia clave y te muestra su huella.',
+          '  3) Acá: /muse confirmar <id> <huella>  → si la huella coincide, queda ACTIVO.',
+        ].join('\n'),
       };
     }
 
@@ -651,6 +656,7 @@ export class TerminalSessionController {
       if (!this.apiClient?.createMuseInvite) return { ok: false, kind: 'error', text: 'API de Bridge no disponible para invitar agente Muse.' };
       const label = args.slice(1).join(' ').trim() || 'Mi Agente Muse';
       const out = await this.apiClient.createMuseInvite({ companyId, agentLabel: label });
+      const bridgeUrl = this.apiClient.bridgeUrl || 'https://bridge.martoneworkshop.com';
       return {
         ok: true,
         kind: 'muse_invite_created',
@@ -658,12 +664,16 @@ export class TerminalSessionController {
         invite_code: out.invite_code,
         terminal_fingerprint: out.terminal_fingerprint,
         text: [
-          `✓ Invitación creada para "${label}" (vence: ${out.expires_at}).`,
-          `  ID binding : ${out.binding.id}`,
-          `  Huella term: ${out.terminal_fingerprint}`,
-          `  Código inv.: ${out.invite_code}  (se muestra UNA sola vez; en el server solo se guarda SHA-256)`,
-          `Cuando tu agente Muse acepte con su huella, confirmá aquí con:`,
-          `  /muse confirmar ${out.binding.id} <HUELLA_DEL_AGENTE>`,
+          `✓ Paso 1/3 listo — invitación para "${label}" (vence: ${out.expires_at}).`,
+          '',
+          'Paso 2/3 — en la VM de tu agente Muse ejecutá (una sola vez):',
+          `  inagate muse-agent accept --code ${out.invite_code} --bridge-url ${bridgeUrl} --label "${label}"`,
+          `  (el código se muestra UNA sola vez; el servidor solo guarda su hash)`,
+          '',
+          'El agente genera su propia clave y te muestra SU huella. No hay tokens que copiar.',
+          `Huella de esta terminal: ${out.terminal_fingerprint}  (el agente debe poder verla en su accept)`,
+          '',
+          `Paso 3/3 — cuando tengas la huella del agente, acá: /muse confirmar ${out.binding.id} <HUELLA_DEL_AGENTE>`,
         ].join('\n'),
       };
     }
@@ -671,19 +681,22 @@ export class TerminalSessionController {
     if (sub === 'confirmar' || sub === 'confirm') {
       const bindingId = args[1];
       const fp = args[2];
-      if (!bindingId || !fp) return { ok: false, kind: 'error', text: 'Uso: /muse confirmar <binding_id> <HUELLA_DEL_AGENTE>' };
+      if (!bindingId || !fp) return { ok: false, kind: 'error', text: 'Uso: /muse confirmar <binding_id> <HUELLA_DEL_AGENTE>  (la huella la muestra tu agente al aceptar)' };
       if (!this.apiClient?.confirmMuseBinding) return { ok: false, kind: 'error', text: 'API de Bridge no disponible.' };
       const out = await this.apiClient.confirmMuseBinding(bindingId, fp);
+      const agentSide = out.token_delivery === 'agent_side' || !out.agent_token;
       return {
         ok: true,
         kind: 'muse_binding_confirmed',
         binding: out.binding,
-        // El token `agent_token` se entrega una sola vez al propietario para pegarlo en la VM del agente
+        token_delivery: out.token_delivery || (agentSide ? 'agent_side' : 'owner_once'),
         text: [
-          `✓ Doble confirmación OK — Agente "${out.binding.agent_label}" ACTIVO.`,
-          `  Huella term : ${out.binding.terminal_fingerprint}`,
-          `  Huella agt  : ${out.binding.agent_fingerprint}`,
-          `  Token VM    : ${out.agent_token}  (guardalo en la VM del agente; revocarlo lo mata al instante)`,
+          `✓ Paso 3/3 — Doble confirmación OK. Agente "${out.binding.agent_label}" ACTIVO.`,
+          `  Huella terminal: ${out.binding.terminal_fingerprint}  ↔  huella agente: ${out.binding.agent_fingerprint}`,
+          agentSide
+            ? '  La clave del agente quedó en su VM: vos no manejás ni ves ningún token. Revocar la corta al instante.'
+            : `  (Modo heredado) Token para la VM, se muestra UNA vez: ${out.agent_token}`,
+          '  Ya podés hablarle: tus mensajes le llegan por el MCP remoto y te responde sincronizado.',
         ].join('\n'),
       };
     }
@@ -710,7 +723,13 @@ export class TerminalSessionController {
         return { ok: true, kind: 'muse_status', bindings: [], text: 'Sin agentes Muse vinculados en esta empresa. Usá /muse invitar "<Nombre>".' };
       }
       const presEs = { sleeping: 'dormido', awake: 'despierto', working: 'trabajando', degraded: 'degradado' };
-      const lines = list.map((b) => `• [${b.id}] ${b.agent_label} · estado=${b.status} · presencia=${presEs[b.presence_state] || b.presence_state} · huella=${b.terminal_fingerprint}${b.agent_fingerprint ? `↔${b.agent_fingerprint}` : ''}`);
+      const nextStep = (b) => {
+        if (b.status === 'pending') return 'siguiente: en la VM del agente `inagate muse-agent accept --code <invitación>`';
+        if (b.status === 'awaiting_confirm') return `siguiente: /muse confirmar ${b.id} <huella que muestra tu agente>`;
+        if (b.status === 'active') return `listo · presencia ${presEs[b.presence_state] || b.presence_state}`;
+        return b.status === 'revoked' ? 'revocado (token cortado)' : `estado ${b.status}`;
+      };
+      const lines = list.map((b) => `• [${b.id}] ${b.agent_label} — ${nextStep(b)}${b.status === 'active' ? ` · huellas ${b.terminal_fingerprint}↔${b.agent_fingerprint}` : ''}`);
       return { ok: true, kind: 'muse_status', bindings: list, text: lines.join('\n') };
     }
 

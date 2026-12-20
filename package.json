@@ -1,6 +1,6 @@
 {
   "name": "inagate-bridge-connect",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "Gateway local bajo demanda, pool multi-cuenta, proxy de credenciales, adaptadores multi-proveedor y TUI Ink para INAGATE Bridge.",
   "license": "Apache-2.0",
   "type": "module",

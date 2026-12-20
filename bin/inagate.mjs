@@ -47,6 +47,7 @@ import { attachPlainReporter } from '../src/cli/plain.mjs';
 import { launchInkTui, launchTerminalTui } from '../src/tui/app.mjs';
 import { startVisorServer } from '../src/visor/server.mjs';
 import { checkForUpdateBackground, runSelfUpdate } from '../src/cli/updater.mjs';
+import { acceptInviteAsAgent, fetchInviteStatusAsAgent } from '../src/muse/waiter.mjs';
 import { ERROR_CODES, safeErrorMessage } from '../src/errors.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -94,6 +95,8 @@ function printHelp() {
     `  inagate status [--json]\n` +
     `  inagate login [--bridge-url URL] [--label NAME]\n` +
     `  inagate update [--check] [--force] [--json]\n` +
+    `  inagate muse-agent accept --code <invitacion> [--label NOMBRE] [--bridge-url URL]   (en la VM del agente Muse)\n` +
+    `  inagate muse-agent status                                                          (en la VM del agente Muse)\n` +
     `  inagate doctor [--json] [--bridge-url URL] [--skip-network]\n` +
     `  inagate visor [--host 127.0.0.1] [--port 3010]\n` +
     `  inagate service install --opt-in [--dry-run]\n` +
@@ -490,6 +493,45 @@ async function cmdUpdate(flags) {
   process.stdout.write(`✓ INAGATE actualizado a v${res.version} (${res.sha256.slice(0, 8)})\n  App: ${res.appDir}\n  Bin: ${res.binPath}\n`);
 }
 
+async function cmdMuseAgent(positional, flags) {
+  const sub = String(positional[1] || '').toLowerCase();
+  if (sub === 'accept') {
+    const code = String(flags.code || '').trim();
+    if (!code) {
+      process.stderr.write('inagate: falta --code. Uso: inagate muse-agent accept --code <invitacion> [--label NOMBRE] [--bridge-url URL]\n');
+      process.exitCode = 1;
+      return;
+    }
+    const credentialStore = new CredentialStore();
+    const bridgeUrl = resolveBridgeUrl(flags, readStoredDeviceSession(credentialStore));
+    const res = await acceptInviteAsAgent({ bridgeUrl, inviteCode: code, agentLabel: flags.label ? String(flags.label) : null });
+    process.stdout.write([
+      '✓ Invitación aceptada por este agente Muse.',
+      `  Huella de este agente : ${res.agent_fingerprint}`,
+      `  Huella de la terminal : ${res.terminal_fingerprint || '-'}`,
+      '',
+      'Próximo paso (lo hace tu dueño, no hay tokens que copiar):',
+      `  En su terminal INAGATE: /muse confirmar ${res.binding_id || '<id>'} ${res.agent_fingerprint}`,
+      'Cuando confirme, corré `inagate muse-agent status` para ver "ACTIVO".',
+      `(Credenciales de esta VM guardadas con permisos 0600 en ${res.credentials_file})`,
+      '',
+    ].join('\n'));
+    return;
+  }
+  if (sub === 'status') {
+    const st = await fetchInviteStatusAsAgent();
+    const labels = { pending: 'pendiente', awaiting_confirm: 'esperando confirmación del dueño', active: 'ACTIVO', revoked: 'REVOCADO', expired: 'vencido', rejected: 'rechazado' };
+    if (flags.json) {
+      process.stdout.write(`${serializeBoundedEvent({ type: 'muse_agent_status', ...st })}\n`);
+    } else {
+      process.stdout.write(`Agente Muse · binding ${st.binding_id} · estado: ${labels[st.status] || st.status} · huella: ${st.agent_fingerprint}\n`);
+    }
+    return;
+  }
+  process.stderr.write('inagate: uso: inagate muse-agent accept --code <invitacion> | inagate muse-agent status\n');
+  process.exitCode = 1;
+}
+
 async function cmdLogin(flags) {
   const credentialStore = new CredentialStore();
   const currentSession = readStoredDeviceSession(credentialStore);
@@ -587,6 +629,7 @@ async function main() {
     else if (cmd === 'status') await cmdStatus(flags);
     else if (cmd === 'login') await cmdLogin(flags);
     else if (cmd === 'update') await cmdUpdate(flags);
+    else if (cmd === 'muse-agent') await cmdMuseAgent(positional, flags);
     else if (cmd === 'doctor') await cmdDoctor(flags);
     else if (cmd === 'visor') await cmdVisor(flags);
     else if (cmd === 'service') await cmdService(positional, flags);
