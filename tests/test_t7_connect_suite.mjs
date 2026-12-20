@@ -690,8 +690,9 @@ try {
   await test('077: CLI bin/inagate.mjs responde --version, doctor --json y start --plain --once con exit 0', () => {
     const cliPath = path.resolve(new URL('../bin/inagate.mjs', import.meta.url).pathname);
     const env = { ...process.env, INAGATE_HOME: path.join(tmpRoot, 'cli-home') };
+    const expectedVer = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
     const ver = execFileSync(process.execPath, [cliPath, '--version'], { env, encoding: 'utf8' }).trim();
-    assert.equal(ver, '2.0.0');
+    assert.equal(ver, expectedVer);
 
     const docOut = execFileSync(process.execPath, [cliPath, 'doctor', '--json', '--skip-network'], { env, encoding: 'utf8' }).trim();
     const docLines = docOut.split('\n').map((l) => JSON.parse(l));

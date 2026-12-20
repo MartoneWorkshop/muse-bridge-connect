@@ -21,42 +21,42 @@ import { inferProviderFromModelKey } from '../gateway/orchestrator.mjs';
 
 export const SLASH_COMMAND_CATALOG = Object.freeze([
   // Huecos de primera clase + Mascota
-  { name: 'company', cat: 'A/C', usage: '/company [nombre|id | nueva <nombre> [empleado] | default|pin [nombre|id]]', desc: 'Cambiar, crear empresa nueva o fijar predeterminada' },
-  { name: 'model', cat: 'A/C', usage: '/model [modelo [effort] | <modelo> <prompt>]', desc: 'Cambiar modelo del empleado de confianza o correr 1 turno' },
-  { name: 'empleados', cat: 'C', usage: '/empleados [modelo <emp> <modelo> | confianza <emp> | nuevo <nombre>]', desc: 'Ver empleados por departamento, cambiar modelo o designar confianza' },
-  { name: 'mascota', cat: 'A', usage: '/mascota [empresa "<nombre>" ["empleado"] | help]', desc: 'Mascota Guía (crear empresa y empleado de confianza)' },
+  { name: 'company', cat: 'A/C', shortcut: 'co', usage: '/company [nombre|id | nueva <nombre> [empleado] | default|pin [nombre|id]]', desc: 'Cambiar, crear empresa nueva o fijar predeterminada' },
+  { name: 'model', cat: 'A/C', shortcut: 'mod', usage: '/model [modelo [effort] | <modelo> <prompt>]', desc: 'Cambiar modelo del empleado de confianza o correr 1 turno' },
+  { name: 'empleados', cat: 'C', shortcut: 'emp', usage: '/empleados [modelo <emp> <modelo> | confianza <emp> | nuevo <nombre>]', desc: 'Ver empleados por departamento, cambiar modelo o designar confianza' },
+  { name: 'mascota', cat: 'A', shortcut: '★', usage: '/mascota [empresa "<nombre>" ["empleado"] | help]', desc: 'Mascota Guía (crear empresa y empleado de confianza)' },
 
   // Trabajo diario sobre árbol de trabajo (T9)
-  { name: 'diff', cat: 'A', usage: '/diff [turno | git | <archivo>]', desc: 'Ver diffs del turno actual o working tree sin commitear' },
-  { name: 'plan', cat: 'A', usage: '/plan [mensaje | off]', desc: 'Menú guiado y modo planificación solo-lectura' },
-  { name: 'context', cat: 'D', usage: '/context', desc: 'Desglose de contexto cargado (AGENTS.md, skills, tools, historial)' },
-  { name: 'resume', cat: 'A', usage: '/resume [checkpoint_id]', desc: 'Reanudar conversación o checkpoint guardado' },
-  { name: 'rewind', cat: 'A', usage: '/rewind [pasos]', desc: 'Rebobinar conversación al checkpoint previo' },
-  { name: 'btw', cat: 'A', requiresArg: true, usage: '/btw <pregunta>', desc: 'Pregunta lateral efímera sin ensuciar el hilo principal' },
+  { name: 'diff', cat: 'A', shortcut: 'dif', usage: '/diff [turno | git | <archivo>]', desc: 'Ver diffs del turno actual o working tree sin commitear' },
+  { name: 'plan', cat: 'A', shortcut: 'S+Tab', usage: '/plan [mensaje | off]', desc: 'Menú guiado y modo planificación solo-lectura' },
+  { name: 'context', cat: 'D', shortcut: 'ctx', usage: '/context', desc: 'Desglose de contexto cargado (AGENTS.md, skills, tools, historial)' },
+  { name: 'resume', cat: 'A', shortcut: 'res', usage: '/resume [checkpoint_id]', desc: 'Reanudar conversación o checkpoint guardado' },
+  { name: 'rewind', cat: 'A', shortcut: 'rwd', usage: '/rewind [pasos]', desc: 'Rebobinar conversación al checkpoint previo' },
+  { name: 'btw', cat: 'A', shortcut: 'btw', requiresArg: true, usage: '/btw <pregunta>', desc: 'Pregunta lateral efímera sin ensuciar el hilo principal' },
 
   // Categoría A — Chat, canales y búsqueda
-  { name: 'canal', cat: 'A', usage: '/canal [lista | nuevo <nombre> | <canal>]', desc: 'Cambiar o crear canal en la empresa activa' },
-  { name: 'buscar', cat: 'A', requiresArg: true, usage: '/buscar <consulta>', desc: 'Búsqueda global (atajo Ctrl+K)' },
+  { name: 'canal', cat: 'A', shortcut: '#', usage: '/canal [lista | nuevo <nombre> | <canal>]', desc: 'Cambiar o crear canal en la empresa activa' },
+  { name: 'buscar', cat: 'A', shortcut: '^K', requiresArg: true, usage: '/buscar <consulta>', desc: 'Búsqueda global (atajo Ctrl+K)' },
 
   // Categoría B — Bandejas y Tienda de Skills
-  { name: 'aprobar', cat: 'B', usage: '/aprobar [lista | ver <id> | ok <id> | no <id>]', desc: 'Bandeja individual unificada de aprobaciones (Web↔Terminal)' },
-  { name: 'tareas', cat: 'B', usage: '/tareas [activas | todas | detener <id>]', desc: 'Bandeja real de tareas (Bridge + local) y kill-switch' },
-  { name: 'skills', cat: 'B/C', usage: '/skills [buscar <q> | instalar <slug> [scope] | import <ruta> | reload]', desc: 'Skills locales (.agents/.inagate) + Tienda + import validado G1–G6' },
-  { name: 'find-skills', cat: 'B', usage: '/find-skills [buscar <q> | ver <slug> | instalar <slug> [project|user|company]]', desc: 'Tienda de skills: buscar, ver SKILL.md e instalar por alcance' },
+  { name: 'aprobar', cat: 'B', shortcut: '^G', usage: '/aprobar [lista | ver <id> | ok <id> | no <id>]', desc: 'Bandeja individual unificada de aprobaciones (Web↔Terminal)' },
+  { name: 'tareas', cat: 'B', shortcut: '^S', usage: '/tareas [activas | todas | detener <id>]', desc: 'Bandeja real de tareas (Bridge + local) y kill-switch' },
+  { name: 'skills', cat: 'B/C', shortcut: 'sk', usage: '/skills [buscar <q> | instalar <slug> [scope] | import <ruta> | reload]', desc: 'Skills locales (.agents/.inagate) + Tienda + import validado G1–G6' },
+  { name: 'find-skills', cat: 'B', shortcut: 'pkg', usage: '/find-skills [buscar <q> | ver <slug> | instalar <slug> [project|user|company]]', desc: 'Tienda de skills: buscar, ver SKILL.md e instalar por alcance' },
 
   // Categoría C — Cuenta, administración y emergencia
-  { name: 'cuentas', cat: 'C', usage: '/cuentas [conectar | refrescar | activar | modo auto|pedir | quitar | limpiar]', desc: 'Menú guiado y pool de cuentas (cuota, switch auto/pedir OK)' },
-  { name: 'cuenta', cat: 'C', usage: '/cuenta', desc: 'Ver usuario actual, rol y resumen del pool de cuentas' },
-  { name: 'reconectar', cat: 'C', usage: '/reconectar', desc: 'Reconectar enlace WebSocket v2 al Bridge' },
-  { name: 'admin', cat: 'C', usage: '/admin [usuarios|proyectos|sesiones|permisos|auditoria]', desc: 'Panel real de administración (solo rol admin)' },
-  { name: 'pausa', cat: 'C', usage: '/pausa [on|off]', desc: 'Pausa global de emergencia (poller_governance Web↔Terminal)' },
+  { name: 'cuentas', cat: 'C', shortcut: 'acc', usage: '/cuentas [conectar | refrescar | activar | modo auto|pedir | quitar | limpiar]', desc: 'Menú guiado y pool de cuentas (cuota, switch auto/pedir OK)' },
+  { name: 'cuenta', cat: 'C', shortcut: 'me', usage: '/cuenta', desc: 'Ver usuario actual, rol y resumen del pool de cuentas' },
+  { name: 'reconectar', cat: 'C', shortcut: 'ws', usage: '/reconectar', desc: 'Reconectar enlace WebSocket v2 al Bridge' },
+  { name: 'admin', cat: 'C', shortcut: 'adm', usage: '/admin [usuarios|proyectos|sesiones|permisos|auditoria]', desc: 'Panel real de administración (solo rol admin)' },
+  { name: 'pausa', cat: 'C', shortcut: '⏸', usage: '/pausa [on|off]', desc: 'Pausa global de emergencia (poller_governance Web↔Terminal)' },
 
   // Categoría D — Lectura de uso y logs bajo demanda
-  { name: 'uso', cat: 'D', usage: '/uso (alias /usage)', desc: 'Telemetría de consumo: suscripciones ($0 API) vs API por uso' },
-  { name: 'logs', cat: 'D', requiresArg: true, usage: '/logs <run_id>', desc: 'Tail de logs bajo demanda desde OutputRing local' },
-  { name: 'limpiar', cat: 'D', usage: '/limpiar (alias /clear)', desc: 'Limpiar historial visible de la pantalla' },
-  { name: 'salir', cat: 'D', usage: '/salir', desc: 'Cerrar esta sesión de terminal limpiamente' },
-  { name: 'help', cat: 'D', usage: '/help', desc: 'Mostrar todos los comandos disponibles por categoría A–D' },
+  { name: 'uso', cat: 'D', shortcut: '$', usage: '/uso (alias /usage)', desc: 'Telemetría de consumo: suscripciones ($0 API) vs API por uso' },
+  { name: 'logs', cat: 'D', shortcut: '^O', requiresArg: true, usage: '/logs <run_id>', desc: 'Tail de logs bajo demanda desde OutputRing local' },
+  { name: 'limpiar', cat: 'D', shortcut: '⌫', usage: '/limpiar (alias /clear)', desc: 'Limpiar historial visible de la pantalla' },
+  { name: 'salir', cat: 'D', shortcut: '^C', usage: '/salir', desc: 'Cerrar esta sesión de terminal limpiamente' },
+  { name: 'help', cat: 'D', shortcut: '?', usage: '/help', desc: 'Mostrar todos los comandos disponibles por categoría A–D' },
 ]);
 
 const SLASH_ALIASES = Object.freeze({
@@ -97,10 +97,10 @@ export function rankSlashCompletions(rawText, { skills = [], limit = 8 } = {}) {
   if (!s.startsWith('/') || /\s/.test(s) || s.slice(1).includes('/')) return [];
   const q = s.slice(1).toLowerCase();
   const entries = [
-    ...SLASH_COMMAND_CATALOG.map((c) => ({ name: `/${c.name}`, label: c.name, desc: c.desc, kind: 'command', requiresArg: Boolean(c.requiresArg) })),
+    ...SLASH_COMMAND_CATALOG.map((c) => ({ name: `/${c.name}`, label: c.name, desc: c.desc, shortcut: c.shortcut || c.cat || '', kind: 'command', requiresArg: Boolean(c.requiresArg) })),
     ...skills
       .filter((sk) => sk && sk.user_invocable !== false)
-      .map((sk) => ({ name: `/${sk.name}`, label: sk.name, desc: sk.description || 'skill local', kind: 'skill', requiresArg: false })),
+      .map((sk) => ({ name: `/${sk.name}`, label: sk.name, desc: sk.description || 'skill local', shortcut: 'sk', kind: 'skill', requiresArg: false })),
   ];
   const prefix = [];
   const substr = [];
@@ -657,13 +657,13 @@ export class TerminalSessionController {
         skill,
         skillMd,
         items: [
-          { id: `install:project:${slug}`, label: 'Instalar en este proyecto', meta: `.agents/skills/${slug}` },
-          { id: `install:user:${slug}`, label: 'Instalar para mi usuario', meta: `~/.inagate/skills/${slug}` },
-          ...(companyId ? [{ id: `install:company:${slug}`, label: `Instalar para empresa (${coLabel})`, meta: 'compartida en el Bridge' }] : []),
+          { id: `install:project:${slug}`, label: 'Instalar en proyecto (solo este repo)', meta: `.agents/skills/${slug}` },
+          { id: `install:user:${slug}`, label: 'Instalar en usuario (todos tus repos)', meta: `~/.inagate/skills/${slug}` },
+          ...(companyId ? [{ id: `install:company:${slug}`, label: `Instalar en empresa (equipo ${coLabel})`, meta: 'compartida en el Bridge' }] : []),
           { id: `view_md:${slug}`, label: 'Ver SKILL.md', meta: skillMd ? `${skillMd.length} chars` : 'sin vista previa' },
           { id: 'back_search', label: 'Volver a la tienda', meta: '/find-skills' },
         ],
-        text: `${skill.name || slug} v${ver} — ${skill.description || 'Sin descripción'}\nElegí alcance de instalación (↑/↓ Enter):`,
+        text: `${skill.name || slug} v${ver} — ${skill.description || 'Sin descripción'}\nAlcances: proyecto = solo este repo · usuario = todos tus proyectos · empresa = compartida en el Bridge.\nElegí alcance de instalación (↑/↓ Enter):`,
       };
     }
 
@@ -1320,10 +1320,35 @@ export class TerminalSessionController {
       case 'pausa': {
         const arg = String(args[0] || '').toLowerCase();
         const current = Boolean(this.gateway?.globalPaused);
+        if (!arg) {
+          return {
+            ok: true,
+            kind: 'pausa_menu',
+            picker: 'pausa_menu',
+            pickerTitle: `Pausa global (${current ? 'ACTIVA · despacho detenido' : 'inactiva · operando normal'})`,
+            paused: current,
+            items: [
+              current
+                ? { id: 'off', label: 'Reanudar operación (quitar pausa)', meta: 'vuelve a despachar tareas en Web y Terminal' }
+                : { id: 'on', label: 'Activar pausa global de emergencia', meta: 'frena tareas nuevas y agentes ya' },
+              { id: 'explain', label: '¿Qué pausa exactamente?', meta: 'qué frena y qué NO borra' },
+            ],
+            text: current
+              ? 'Pausa global ACTIVA: no se despachan tareas nuevas ni ejecuciones en Web/Terminal. Tus datos y chats siguen intactos. Reanudá con /pausa off.'
+              : 'Pausa global (inactiva): frena de inmediato el despacho de tareas nuevas y agentes en Web y Terminal sin borrar datos ni cerrar sesión.',
+          };
+        }
         const next = arg === 'on' ? true : (arg === 'off' ? false : !current);
         if (this.gateway?.setGlobalPaused) this.gateway.setGlobalPaused(next);
         if (this.bridgeClient?.sendPause) this.bridgeClient.sendPause(next);
-        return { ok: true, kind: 'gateway_paused', paused: next, text: next ? '⏸ Pausa global ACTIVADA (Web↔Terminal).' : '▶ Pausa global DESACTIVADA.' };
+        return {
+          ok: true,
+          kind: 'gateway_paused',
+          paused: next,
+          text: next
+            ? 'Pausa global ACTIVADA (Web y Terminal): no se despachan tareas nuevas. Tus datos siguen intactos. Reanudá con /pausa off.'
+            : 'Pausa global DESACTIVADA: se reanuda el despacho normal en Web y Terminal.',
+        };
       }
 
       case 'canal': {
@@ -1383,7 +1408,7 @@ export class TerminalSessionController {
             kind: 'skill_import_staged',
             requires_approval: true,
             proposal,
-            text: `G1–G5 OK · ${summary}\nDescripción: ${sk.description}\nPermisos: ${sk.permissions_requested.join(', ') || 'solo markdown'}\nConfirmá con /skills aprobar ${proposal.id} [project|user|company]`,
+            text: `G1–G5 OK · ${summary}\nDescripción: ${sk.description}\nPermisos: ${sk.permissions_requested.join(', ') || 'solo markdown'}\nAlcances: project = solo este repo (.inagate/skills) · user = todos tus repos (~/.inagate/skills) · company = equipo en el Bridge.\nConfirmá con /skills aprobar ${proposal.id} [project|user|company]`,
           };
         }
         if (sub === 'aprobar' && args[1]) {
@@ -1417,12 +1442,16 @@ export class TerminalSessionController {
         const q = sub === 'buscar' ? args.slice(1).join(' ').toLowerCase() : '';
         const filtered = q ? catalog.filter((s) => s.name.toLowerCase().includes(q) || (s.description || '').toLowerCase().includes(q)) : catalog;
         const lines = filtered.map((s) => `• /${s.name} [${s.source}] — ${s.description}`);
+        const scopesHint = 'Alcances: proyecto = solo este repo (.agents/skills) · usuario = todos tus repos (~/.inagate/skills) · empresa = compartida con el equipo (Bridge).';
+        const actionsHint = 'Tienda: /find-skills · Instalar: /skills instalar <slug> [project|user|company] · Importar local: /skills import <ruta>';
         return {
           ok: true,
           kind: 'skills_list',
           query: q,
           skills: filtered,
-          text: lines.length ? lines.join('\n') : `Catálogo de skills (${filtered.length}). Usá /skills import <carpeta> o /skills instalar <slug>.`,
+          text: lines.length
+            ? `${lines.join('\n')}\n${scopesHint}\n${actionsHint}`
+            : `Catálogo de skills (${filtered.length}).\n${scopesHint}\n${actionsHint}`,
         };
       }
 

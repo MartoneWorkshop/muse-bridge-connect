@@ -102,13 +102,13 @@ try {
       stdin.write('\x0e');
       await wait(40);
       frame = lastFrame();
-      assert.match(frame, /❯\s+model-09/, `Ctrl+N debe enfocar model-09: ${frame}`);
+      assert.match(frame, /[❯▸]\s+model-09/, `Ctrl+N debe enfocar model-09: ${frame}`);
 
       // Filtrar reduce lista y hace clamp sin romper cursor
       stdin.write('12');
       await wait(40);
       frame = lastFrame();
-      assert.match(frame, /❯\s+model-12/, `Filtro debe hacer clamp a model-12: ${frame}`);
+      assert.match(frame, /[❯▸]\s+model-12/, `Filtro debe hacer clamp a model-12: ${frame}`);
     } finally {
       unmount();
     }
@@ -365,6 +365,102 @@ try {
 
     // SHA-256 inválido bloqueado
     await assert.rejects(() => sm.installStoreArchive(buf, { expectedSha256: '0000', slug: 'revisor-sql', scope: 'user' }));
+  });
+
+  // 7. `/pausa` guiado + `/skills` explica alcances proyecto/usuario/empresa
+  await test('T10-7: /pausa abre menú claro y /skills explica alcances proyecto/usuario/empresa', async () => {
+    const gw = new LocalGatewayServer({ host: '127.0.0.1', port: 0, notifications: new NotificationManager({ level: 'silent' }) });
+    const ctrl = new TerminalSessionController({ workspace: {}, gateway: gw });
+    const pMenu = await ctrl.executeInput('/pausa');
+    assert.equal(pMenu.picker, 'pausa_menu');
+    assert.ok(pMenu.items.some((i) => i.id === 'on'));
+    assert.ok(pMenu.items.some((i) => i.id === 'explain'));
+    assert.match(pMenu.text, /frena/i);
+    assert.equal((await ctrl.executeInput('/pausa on')).paused, true);
+    const pMenuActive = await ctrl.executeInput('/pausa');
+    assert.ok(pMenuActive.items.some((i) => i.id === 'off'));
+    assert.equal((await ctrl.executeInput('/pausa off')).paused, false);
+
+    const skList = await ctrl.executeInput('/skills');
+    assert.match(skList.text, /proyecto/i);
+    assert.match(skList.text, /usuario/i);
+    assert.match(skList.text, /empresa/i);
+  });
+
+  // 8. Regresión Windows ConPTY: `/cuentas conectar auto` en 80 columnas sin cascada de prompts `❯`/`›`
+  await test('T10-8: /cuentas conectar auto en 80 cols nunca excede cols-1 ni repite prompt en cascada', async () => {
+    const { EventEmitter } = await import('node:events');
+    const { render: inkRender } = await import('ink');
+    const stripAnsi = (s) => String(s || '').replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+    const pool = new AccountPool({
+      stateFile: path.join(tmpRoot, 'acc-t10-8.json'),
+      accounts: [{ id: 'a1', provider: 'antigravity', ownerId: 'u1', label: 'salem_worker', priority: 10, isActive: true }],
+    });
+    const gw = new LocalGatewayServer({ host: '127.0.0.1', port: 0, accountPool: pool, notifications: new NotificationManager({ level: 'silent' }) });
+    let connectCalls = 0;
+    gw.getAccountsQuota = async () => ({
+      ok: true,
+      failover_policy: 'auto',
+      accounts: [{ id: 'a1', provider: 'antigravity', label: 'salem_worker', is_active: true, health_status: 'healthy', quota: { ok: true, gemini_5h_pct: 68 } }],
+    });
+    gw.connectAccount = async () => {
+      connectCalls++;
+      // Simular ráfaga de eventos durante `/cuentas conectar auto`
+      for (let i = 0; i < 6; i++) {
+        gw.addLog('info', `sondeando perfil ${i}`);
+        gw.emitEvent('accounts_updated', { step: i });
+        await wait(5);
+      }
+      return { connected: [{ account: { label: 'salem_worker' } }], skipped: [] };
+    };
+    const ws = {
+      user: { id: 'u1', name: 'Martone', role: 'admin' },
+      active_company: { id: 'co_1', name: 'MartoneWorkshop Bridge', is_default: true },
+      trusted_employee: { id: 'e1', name: 'Salem', model_key: 'gemini-4-carbon-low' },
+    };
+    const ctrl = new TerminalSessionController({ workspace: ws, gateway: gw });
+
+    class Stdout80 extends EventEmitter {
+      constructor() { super(); this.columns = 80; this.rows = 24; this.chunks = []; this.isTTY = true; }
+      getColorDepth() { return 24; }
+      hasColors() { return true; }
+      write(str) { this.chunks.push(String(str)); return true; }
+    }
+    class StdinPipe extends EventEmitter {
+      constructor() { super(); this.isTTY = true; this._q = []; }
+      setEncoding() {} setRawMode() {} resume() {} pause() {} ref() {} unref() {}
+      read() { return this._q.length ? this._q.shift() : null; }
+      send(s) { this._q.push(s); this.emit('readable'); }
+    }
+    const out = new Stdout80();
+    const inp = new StdinPipe();
+    const inst = inkRender(
+      React.createElement(FunctionalTerminalApp, { gateway: gw, sessionController: ctrl, noColor: false }),
+      { stdout: out, stdin: inp, patchConsole: false }
+    );
+    try {
+      await wait(60);
+      inp.send('/cuentas');
+      await wait(40);
+      inp.send('\r'); // abre cuentas_menu (item 0 = Conectar cuentas automáticamente)
+      await wait(60);
+      inp.send('\r'); // dispara /cuentas conectar auto + ráfaga de eventos
+      await wait(140);
+      assert.equal(connectCalls, 1);
+
+      // Ningún chunk de render debe dibujar una línea visible de >= 80 chars (evita ConPTY deferred wrap)
+      for (const ch of out.chunks) {
+        for (const ln of stripAnsi(ch).split('\n')) {
+          assert.ok(ln.length <= 79, `línea excede safeCols=79 (${ln.length}): "${ln}"`);
+        }
+      }
+      // En el último redraw dinámico, el prompt `› ` solo debe existir una vez
+      const lastDyn = stripAnsi(out.chunks[out.chunks.length - 1] || '');
+      const promptCount = lastDyn.split('\n').filter((l) => l.startsWith('› ')).length;
+      assert.ok(promptCount <= 1, `prompt repetido (${promptCount}) en último frame:\n${lastDyn}`);
+    } finally {
+      inst.unmount();
+    }
   });
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });

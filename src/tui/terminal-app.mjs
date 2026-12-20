@@ -12,6 +12,9 @@
  *   - Soporte `NO_COLOR`, `80×24`, `Queue + Steer`, `!<cmd>`, autocompletado `/` y `@`, relevos multi-modelo `⇄`.
  */
 
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Box, Static, Text, render, useApp, useInput, useStdout } from 'ink';
 import {
@@ -21,11 +24,106 @@ import {
 } from '../cli/slash-commands.mjs';
 import { formatHandoffLine, shortModelTag } from '../gateway/orchestrator.mjs';
 
+const __tuiDir = path.dirname(fileURLToPath(import.meta.url));
+let APP_VERSION = '2.1.0';
+try {
+  APP_VERSION = String(JSON.parse(fs.readFileSync(path.resolve(__tuiDir, '../../package.json'), 'utf8')).version || APP_VERSION);
+} catch { /* fallback */ }
+
 const h = React.createElement;
 
 const MAX_LIVE_SUBAGENTS = 3; // R-COMPACTO §2.0
 const MAX_PICKER_ROWS = 7; // R-COMPACTO §2.0 (≤ 6-8 filas)
 const MAX_COMPLETION_ROWS = 7;
+
+// Paleta oficial Propuesta Visual A (referencia: propuesta-a-terminal.webp)
+export const PROPUESTA_A_THEME = Object.freeze({
+  void: '#0f0e14',         // lienzo oscuro índigo
+  surface: '#171520',      // tarjeta elevada del menú / pickers
+  surfaceAlt: '#1e1a2b',   // superficie secundaria / chip
+  selectedBg: '#5b21b6',   // fila seleccionada violeta vivo
+  chipLimeBg: '#273614',   // fondo sutil para chip [Enter]/[1/y]
+  violet: '#a78bfa',       // violeta luminoso (comandos, modelo, rama, asistente)
+  violetCore: '#7c3aed',   // barra vertical asistente, mosaico y barra cuota
+  violetMid: '#8b5cf6',    // relleno principal barra cuota / acento
+  violetSoft: '#c4b5fd',   // atajos en fila seleccionada
+  violetBorder: '#4c3f6e', // líneas finas de tarjeta
+  violetRule: '#3b3256',   // separador sutil del composer
+  lime: '#a3e635',         // prompt ›, checks ✓, connected ●, diff +
+  limeBright: '#bef264',   // flecha ▸ seleccionada y punta barra cuota
+  bone: '#f5f1e6',         // texto principal hueso
+  muted: '#b9b1c8',        // descripciones y etiquetas inactivas
+  dim: '#7f7694',          // timestamps, hints, barra vacía
+  danger: '#f87171',       // errores y diff -
+  warn: '#fbbf24',         // pausa, advertencias y cooldown
+});
+
+const T = PROPUESTA_A_THEME;
+
+// Logo real INAGATE pixelizado desde `inagate-logo.png` (10×10 px -> 5 filas × 10 cols half-block)
+// Portal circular violeta con torreta/beacon superior y acentos lima de marca.
+const INAGATE_PORTAL_LOGO_ROWS = Object.freeze([
+  [[null, null], [null, null], [null, null], [null, null], ['#6c48bf', '#432089'], ['#7149c9', '#421a87'], ['#a3e635', null], ['#3b3aaa', null], [null, null], [null, null]],
+  [[null, null], [null, '#4c31a8'], [null, '#533bc9'], ['#6e56fc', '#4736c2'], ['#5e58e2', '#bef264'], ['#5b5ce6', '#4245c7'], ['#745aff', '#4b3aca'], [null, '#563cce'], [null, '#4931b3'], [null, null]],
+  [[null, '#a3e635'], ['#6742dc', '#4f44cc'], ['#3e2daf', '#573dd6'], ['#5f44e6', '#8f5cff'], ['#7550ff', '#3a23b5'], ['#6352ff', '#22259f'], ['#4b46e1', '#706fff'], ['#3e30ae', '#4b3ec8'], ['#6245e1', '#5159e3'], ['#6752e6', '#a3e635']],
+  [['#342894', null], ['#493dc3', '#472aab'], ['#6342ee', '#4932c2'], ['#ab6eff', '#6e4fff'], ['#4829ce', '#9d69ff'], ['#3729c4', '#946fff'], ['#7c6aff', '#705cff'], ['#5e46e6', '#4b36c5'], ['#4c42c8', '#442aad'], ['#35289a', null]],
+  [[null, null], ['#1d0e4c', null], ['#4033a5', null], ['#433ac5', '#371e87'], ['#5343d2', '#a3e635'], ['#5b4bdd', '#2c2780'], ['#4831be', '#331b80'], ['#402aa1', null], ['#1b0e53', null], [null, null]],
+]);
+
+function renderPortalLogoCell([top, bot], key) {
+  if (top && bot) return h(Text, { key, color: top, backgroundColor: bot }, '▀');
+  if (top) return h(Text, { key, color: top }, '▀');
+  if (bot) return h(Text, { key, color: bot }, '▄');
+  return h(Text, { key }, ' ');
+}
+
+function formatClock(isoOrDate = null) {
+  const d = isoOrDate ? new Date(isoOrDate) : new Date();
+  if (!Number.isFinite(d.getTime())) return '';
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+function fitText(str, maxLen) {
+  const s = String(str || '').replace(/\r?\n/g, ' ').trim();
+  if (maxLen <= 0) return '';
+  if (s.length <= maxLen) return s;
+  if (maxLen <= 1) return s.slice(0, maxLen);
+  return `${s.slice(0, maxLen - 1)}…`;
+}
+
+function padRight(str, len) {
+  const s = String(str || '');
+  return s.length >= len ? s.slice(0, len) : `${s}${' '.repeat(len - s.length)}`;
+}
+
+function padLeft(str, len) {
+  const s = String(str || '');
+  return s.length >= len ? s.slice(0, len) : `${' '.repeat(len - s.length)}${s}`;
+}
+
+function renderQuotaBarSegments(pct, width = 8) {
+  const clamped = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
+  const filled = Math.round((clamped / 100) * width);
+  const empty = Math.max(0, width - filled);
+  const vCount = filled > 1 ? filled - 1 : 0;
+  const lCount = filled > 0 ? 1 : 0;
+  return {
+    pct: clamped,
+    violetFill: '━'.repeat(vCount),
+    limeTip: '━'.repeat(lCount),
+    rest: '─'.repeat(empty),
+  };
+}
+
+function extractLocalQuotaPct(report) {
+  const accounts = Array.isArray(report?.accounts) ? report.accounts : [];
+  if (accounts.length === 0) return null;
+  const active = accounts.find((a) => a.is_active) || accounts[0];
+  const q = active?.quota || active || {};
+  const candidates = [q.gemini_5h_pct, q.gemini_weekly_pct, q.remaining_pct, q.claude_gpt_5h_pct];
+  const num = candidates.find((v) => typeof v === 'number' && Number.isFinite(v));
+  return num !== undefined ? Math.max(0, Math.min(100, Math.round(num))) : null;
+}
 
 function formatElapsed(startedAt, finishedAt = null) {
   if (!startedAt) return '00:00';
@@ -83,9 +181,22 @@ export function FunctionalTerminalApp({
 } = {}) {
   const { exit } = useApp();
   const { stdout } = useStdout();
-  const cols = Math.max(40, stdout?.columns || 80);
+  const [termCols, setTermCols] = useState(() => Math.max(40, stdout?.columns || 80));
+  useEffect(() => {
+    if (!stdout || typeof stdout.on !== 'function') return undefined;
+    const onResize = () => setTermCols(Math.max(40, stdout.columns || 80));
+    stdout.on('resize', onResize);
+    return () => {
+      if (typeof stdout.off === 'function') stdout.off('resize', onResize);
+      else if (typeof stdout.removeListener === 'function') stdout.removeListener('resize', onResize);
+    };
+  }, [stdout]);
+  const cols = termCols;
+  // Reservar 1 columna evita deferred-wrap de ConPTY en Windows (cascada de prompts `❯` al re-renderizar)
+  const safeCols = Math.max(30, cols - 1);
 
   const c = (color) => (noColor ? undefined : color);
+  const bg = (color) => (noColor ? undefined : color);
   const initialGate = authRequired ? 'login_required' : (connectRequired ? 'connect_required' : 'none');
 
   const controller = useMemo(
@@ -117,6 +228,7 @@ export function FunctionalTerminalApp({
   const [queueItems, setQueueItems] = useState(() => controller.messageQueue.snapshot());
   const [isBusy, setIsBusy] = useState(false);
   const [updateNotice, setUpdateNotice] = useState(initialUpdateNotice || null);
+  const [localQuotaPct, setLocalQuotaPct] = useState(null);
 
   useEffect(() => {
     if (!updateCheckPromise || typeof updateCheckPromise.then !== 'function') return undefined;
@@ -243,17 +355,34 @@ export function FunctionalTerminalApp({
   const [ctrlCPending, setCtrlCPending] = useState(false);
   const [tick, setTick] = useState(0);
   const [seenHandoffIds] = useState(() => new Set());
+  const busyRef = useRef(false);
+  const staticSeqRef = useRef(0);
+
+  const sanitizeTerminalText = (raw) => String(raw || '')
+    .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '');
 
   const pushStatic = (kind, text, extra = {}) => {
+    staticSeqRef.current += 1;
+    const cleanExtra = { ...extra };
+    if (typeof cleanExtra.body === 'string') cleanExtra.body = sanitizeTerminalText(cleanExtra.body);
     setStaticItems((prev) => [
       ...prev,
-      { id: `st_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, kind, text: String(text || ''), ...extra },
+      {
+        id: `st_${Date.now()}_${staticSeqRef.current}`,
+        kind,
+        text: sanitizeTerminalText(text),
+        ...cleanExtra,
+      },
     ]);
   };
 
-  // Suscripción a eventos del Gateway y relevos multi-modelo `⇄` (1 línea limpia en <Static>)
+  // Suscripción a eventos del Gateway y relevos multi-modelo `⇄` (batch 16ms evita thrash en ConPTY)
   useEffect(() => {
-    const refresh = () => {
+    let flushTimer = null;
+    const flushNow = () => {
+      flushTimer = null;
       const next = gateway.getStateSnapshot();
       setSnap(next);
       for (const hoff of next.handoffs || []) {
@@ -262,6 +391,11 @@ export function FunctionalTerminalApp({
           pushStatic('handoff', formatHandoffLine(hoff));
         }
       }
+    };
+    const refresh = () => {
+      if (flushTimer) return;
+      flushTimer = setTimeout(flushNow, 16);
+      flushTimer.unref?.();
     };
     gateway.events.on('event', refresh);
     gateway.events.on('log', refresh);
@@ -274,6 +408,7 @@ export function FunctionalTerminalApp({
     const onQueueChange = (items) => setQueueItems(items);
     controller.messageQueue.events.on('change', onQueueChange);
     return () => {
+      if (flushTimer) clearTimeout(flushTimer);
       gateway.events.off('event', refresh);
       gateway.events.off('log', refresh);
       if (pool?.events) {
@@ -316,6 +451,8 @@ export function FunctionalTerminalApp({
       const skills = controller.skillManager ? controller.skillManager.listCatalog() : [];
       return rankSlashCompletions(inputText, { skills, limit: 50 }).map((it) => ({
         token: it.name,
+        desc: it.desc || '',
+        shortcut: it.shortcut || '',
         label: `${it.name} — ${it.desc}`,
         requiresArg: Boolean(it.requiresArg),
       }));
@@ -325,7 +462,7 @@ export function FunctionalTerminalApp({
         employees: controller.getAllEmployeesFlat(),
         projectRoot: workspaceContext?.project_root || null,
         limit: 20,
-      }).map((it) => ({ token: it.token, label: `${it.token} (${it.label})`, requiresArg: false }));
+      }).map((it) => ({ token: it.token, desc: it.label || '', shortcut: it.kind === 'employee' ? 'emp' : 'file', label: `${it.token} (${it.label})`, requiresArg: false }));
     }
     return [];
   }, [focusMode, inputText, controller, workspaceContext]);
@@ -338,12 +475,14 @@ export function FunctionalTerminalApp({
 
     // Si está ocupado y es chat normal, encolar client-side (Queue + Steer)
     const isSlash = line.startsWith('/') && !line.split(/\s/)[0].slice(1).includes('/');
-    if (isBusy && !isSlash && !line.startsWith('!')) {
+    if ((isBusy || busyRef.current) && !isSlash && !line.startsWith('!')) {
       controller.messageQueue.enqueue(line);
       return;
     }
+    if (busyRef.current) return;
 
-    pushStatic('user', `❯ ${line}`);
+    pushStatic('user', `❯ ${line}`, { body: line, sender: wsState.user?.name || 'salem', ts: formatClock() });
+    busyRef.current = true;
     setIsBusy(true);
     controller.messageQueue.beginTurn();
     try {
@@ -351,6 +490,10 @@ export function FunctionalTerminalApp({
       setWsState({ ...controller.state });
       setApprovalMode(controller.permissionEngine.approvalMode);
       setSnap(gateway.getStateSnapshot());
+      if (res.report) {
+        const pct = extractLocalQuotaPct(res.report);
+        if (pct !== null) setLocalQuotaPct(pct);
+      }
 
       if (res.kind === 'exit_requested') {
         pushStatic('info', res.text);
@@ -370,7 +513,7 @@ export function FunctionalTerminalApp({
       }
 
       if (res.kind === 'open_picker' || (res.picker && Array.isArray(res.items) && res.items.length > 0)) {
-        if (['cuentas_menu', 'store_detail', 'admin_users', 'plan_menu'].includes(res.picker) && res.text) {
+        if (['cuentas_menu', 'store_detail', 'admin_users', 'plan_menu', 'pausa_menu'].includes(res.picker) && res.text) {
           pushStatic('info', res.text);
         }
         setPicker({
@@ -386,7 +529,11 @@ export function FunctionalTerminalApp({
       }
 
       if (res.message?.text) {
-        pushStatic(res.message.fallback ? 'warn' : 'assistant', `◆ ${res.message.sender}: ${res.message.text}`);
+        pushStatic(
+          res.message.fallback ? 'warn' : 'assistant',
+          `◆ ${res.message.sender}: ${res.message.text}`,
+          { sender: res.message.sender, body: res.message.text, ts: formatClock(res.message.ts) }
+        );
       } else if (res.text) {
         pushStatic(res.ok === false ? 'error' : 'info', res.text);
       }
@@ -394,6 +541,7 @@ export function FunctionalTerminalApp({
       pushStatic('error', `✗ ${err?.message || String(err)}`);
     } finally {
       controller.messageQueue.endTurn();
+      busyRef.current = false;
       setIsBusy(false);
       // Auto-flush FIFO al quedar libre
       const nextQueued = controller.messageQueue.popNextForIdle();
@@ -667,6 +815,12 @@ export function FunctionalTerminalApp({
           } else if (chosen.id === 'explain') {
             pushStatic('info', 'Modo Plan bloquea ediciones de archivos y comandos shell para que el empleado analice y arme un plan paso a paso antes de cambiar nada. Activá con /plan on y salí con /plan off.');
           }
+        } else if (kind === 'pausa_menu') {
+          if (chosen.id === 'on') executeLine('/pausa on').catch(() => {});
+          else if (chosen.id === 'off') executeLine('/pausa off').catch(() => {});
+          else if (chosen.id === 'explain') {
+            pushStatic('info', 'Pausa global detiene el despacho de tareas nuevas y agentes en Web y Terminal al instante (útil ante una corrida inesperada). No borra mensajes, archivos ni cuentas; volvés con /pausa off.');
+          }
         } else if (kind === 'admin_menu') {
           executeLine(`/admin ${chosen.id}`).catch(() => {});
         } else if (kind === 'admin_users') {
@@ -829,23 +983,107 @@ export function FunctionalTerminalApp({
     }
   });
 
-  // Datos compactos para statusline de 1 línea
+  // Datos compactos para cabecera y statusline Propuesta Visual A
   const conn = snap.connection || {};
   const accounts = snap.accounts || [];
   const activeCo = wsState.active_company;
   const trusted = wsState.trusted_employee;
   const companyLabel = activeCo ? `${activeCo.name}${activeCo.is_default ? '★' : ''}` : (conn.company || 'INAGATE');
+  const trustedName = trusted?.name || 'sin-confianza';
+  const trustedModel = trusted?.model_key || 'default';
   const trustedTag = trusted
     ? `${trusted.name}(${shortModelTag(trusted.model_key)}/${trusted.model_key || 'def'})`
     : '⚠sin-confianza';
   const dirLabel = workspaceContext?.display_path || '.';
-  const branchTag = workspaceContext?.git_branch ? `[${workspaceContext.git_branch}]` : '';
-  const wsStatus = snap.paused ? '⏸PAUSA' : `●${(conn.status || 'local') === 'connected' ? 'WS' : (conn.status || 'local')}`;
+  const branchName = workspaceContext?.git_branch || '';
+  const branchTag = branchName ? `[${branchName}]` : '';
+  const connKind = snap.paused ? 'paused' : ((conn.status || 'local') === 'connected' ? 'connected' : 'local');
+  const wsStatus = snap.paused ? '▪PAUSA' : `●${connKind === 'connected' ? 'WS' : (conn.status || 'local')}`;
   const billTag = billingSummaryTag(accounts);
   const isBangInput = inputText.startsWith('!') && !inputText.startsWith('!!');
-  const ruleLine = '─'.repeat(Math.min(cols, 120));
+  const isSlashInput = inputText.startsWith('/') && !inputText.slice(1).includes('/');
+  const ruleLine = '─'.repeat(Math.min(safeCols, 160));
+  const useRichColor = !noColor && safeCols >= 72;
+  const cardMarginL = !noColor && safeCols >= 72 ? 2 : 0;
+  const cardWidth = Math.min(Math.max(safeCols - cardMarginL - 2, 32), 92);
 
   const inspectedSub = inspectedSubId ? (snap.subagents || []).find((s) => s.id === inspectedSubId) : null;
+
+  const renderBrandHeader = (item) => {
+    if (!useRichColor) {
+      return h(Text, { color: c(T.violet), dimColor: noColor ? true : false, wrap: 'truncate-end' }, item.text);
+    }
+    const initials = String(trustedName || 'S').slice(0, 1).toUpperCase();
+    const statusLabel = connKind === 'paused' ? 'pausado' : (connKind === 'connected' ? 'connected' : (conn.status || 'local'));
+    const statusColor = connKind === 'paused' ? T.warn : (connKind === 'connected' ? T.lime : T.muted);
+    const empBadge = trusted ? `✓ confiable` : '⚠ sin-confianza';
+    const empColor = trusted ? T.lime : T.warn;
+    return h(
+      Box,
+      { flexDirection: 'column', width: safeCols },
+      h(
+        Box,
+        { flexDirection: 'row', justifyContent: 'space-between', width: safeCols },
+        h(
+          Box,
+          { flexDirection: 'row', alignItems: 'center', gap: 2 },
+          h(
+            Box,
+            { flexDirection: 'column' },
+            INAGATE_PORTAL_LOGO_ROWS.map((row, ry) =>
+              h(Text, { key: `logo_${ry}` }, row.map((pair, cx) => renderPortalLogoCell(pair, `l_${ry}_${cx}`)))
+            )
+          ),
+          h(
+            Box,
+            { flexDirection: 'column' },
+            h(Text, null, h(Text, { color: T.bone, bold: true }, 'INAGATE'), h(Text, { color: T.dim }, '  ·  '), h(Text, { color: T.violet, bold: true }, companyLabel)),
+            h(Text, { color: T.dim }, 'GOVERNED AI · TERMINAL'),
+            h(Text, null, h(Text, { color: T.muted }, dirLabel), branchName ? h(Text, { color: T.violet }, `  ↳ ${branchName}`) : null)
+          )
+        ),
+        h(
+          Box,
+          { flexDirection: 'row', alignItems: 'center', gap: 2 },
+          h(
+            Box,
+            { flexDirection: 'column' },
+            h(Text, null, h(Text, { backgroundColor: T.surfaceAlt, color: T.violet, bold: true }, ` ${initials} `), h(Text, { color: T.bone, bold: true }, ` ${trustedName}`)),
+            h(Text, { color: empColor }, `    ${empBadge}`),
+            h(Text, { color: T.dim }, '    /company · /empleados')
+          ),
+          cols >= 94
+            ? h(
+              Box,
+              { flexDirection: 'column' },
+              h(Text, { color: T.dim }, 'model'),
+              h(Text, null, h(Text, { color: T.violet }, '● '), h(Text, { color: T.bone, bold: true }, fitText(trustedModel, 24)), h(Text, { color: T.dim }, ' ▾')),
+              h(Text, { color: T.dim }, '/model · Shift+Tab')
+            )
+            : null,
+          h(
+            Box,
+            { flexDirection: 'column', alignItems: 'flex-end' },
+            h(Text, null, h(Text, { color: T.dim }, `v${APP_VERSION} `), h(Text, { color: T.muted }, 'agy-style')),
+            h(Text, null, h(Text, { color: statusColor }, `● ${statusLabel}`)),
+            h(Text, { color: T.violet }, '/help')
+          )
+        )
+      ),
+      h(Text, { color: T.violetRule, wrap: 'truncate-end' }, ruleLine)
+    );
+  };
+
+  const renderStyledAssistantLine = (line, idx) => {
+    const t = line.trimStart();
+    if (/^✓/.test(t)) return h(Text, { key: `al_${idx}`, wrap: 'wrap' }, h(Text, { color: T.violetRule }, '▌  '), h(Text, { color: T.lime }, t));
+    if (/^◐/.test(t)) return h(Text, { key: `al_${idx}`, wrap: 'wrap' }, h(Text, { color: T.violetRule }, '▌  '), h(Text, { color: T.violet }, t));
+    if (/^◆/.test(t)) return h(Text, { key: `al_${idx}`, wrap: 'wrap' }, h(Text, { color: T.violetRule }, '▌  '), h(Text, { color: T.violet }, t));
+    if (/^diff\s+/.test(t)) return h(Text, { key: `al_${idx}`, wrap: 'wrap' }, h(Text, { color: T.violetCore }, '▌  '), h(Text, { color: T.violet, bold: true }, 'diff '), h(Text, { color: T.bone }, t.slice(5)));
+    if (/^\+[^+]/.test(t)) return h(Text, { key: `al_${idx}`, wrap: 'wrap' }, h(Text, { color: T.violetRule }, '▌  '), h(Text, { color: T.lime }, t));
+    if (/^-[^-]/.test(t)) return h(Text, { key: `al_${idx}`, wrap: 'wrap' }, h(Text, { color: T.violetRule }, '▌  '), h(Text, { color: T.danger }, t));
+    return h(Text, { key: `al_${idx}`, wrap: 'wrap' }, h(Text, { color: T.violetRule }, '▌  '), h(Text, { color: T.bone }, line));
+  };
 
   if (gateMode !== 'none') {
     return h(
@@ -853,7 +1091,7 @@ export function FunctionalTerminalApp({
       { flexDirection: 'column', width: '100%' },
       h(
         Text,
-        { color: c('cyan'), bold: true, wrap: 'truncate-end' },
+        { color: c(T.violet), bold: true, wrap: 'truncate-end' },
         gateMode === 'connect_required' || gateMode === 'connecting'
           ? `◆ INAGATE v2 · Conexión requerida (${activeBridgeUrl})`
           : `◆ INAGATE v2 · Login requerido (${activeBridgeUrl})`
@@ -862,52 +1100,124 @@ export function FunctionalTerminalApp({
         ? h(
           Box,
           { flexDirection: 'column' },
-          h(Text, { color: c('yellow'), wrap: 'wrap' }, loginPrompt.message || 'Abrí la URL e ingresá este código para conectar:'),
-          h(Text, { color: c('cyan'), bold: true, wrap: 'truncate-end' }, `  URL:    ${loginPrompt.url}`),
-          h(Text, { color: c('green'), bold: true, wrap: 'truncate-end' }, `  CÓDIGO: ${loginPrompt.code}`),
-          h(Text, { dimColor: true }, 'Esperando aprobación y conexión al Bridge… [Ctrl+C] Cancelar')
+          h(Text, { color: c(T.warn), wrap: 'wrap' }, loginPrompt.message || 'Abrí la URL e ingresá este código para conectar:'),
+          h(Text, { color: c(T.violet), bold: true, wrap: 'truncate-end' }, `  URL:    ${loginPrompt.url}`),
+          h(Text, { color: c(T.limeBright), bold: true, wrap: 'truncate-end' }, `  CÓDIGO: ${loginPrompt.code}`),
+          h(Text, { color: c(T.dim), dimColor: noColor }, 'Esperando aprobación y conexión al Bridge… [Ctrl+C] Cancelar')
         )
         : null,
       gateMode === 'logging_in' && !loginPrompt
-        ? h(Text, { dimColor: true }, `Iniciando flujo de login en ${activeBridgeUrl}…`)
+        ? h(Text, { color: c(T.muted), dimColor: noColor }, `Iniciando flujo de login en ${activeBridgeUrl}…`)
         : null,
       gateMode === 'connecting'
-        ? h(Text, { dimColor: true }, `Conectando y cargando empresas desde ${activeBridgeUrl}…`)
+        ? h(Text, { color: c(T.muted), dimColor: noColor }, `Conectando y cargando empresas desde ${activeBridgeUrl}…`)
         : null,
       gateError
-        ? h(Text, { color: c('red'), wrap: 'wrap' }, `✗ ${gateError}`)
+        ? h(Text, { color: c(T.danger), wrap: 'wrap' }, `✗ ${gateError}`)
         : null,
       gateMode === 'login_required'
-        ? h(Text, { color: c('green') }, '[Enter] Iniciar login · [Ctrl+C] Salir')
+        ? h(Text, { color: c(T.lime) }, '[Enter] Iniciar login · [Ctrl+C] Salir')
         : null,
       gateMode === 'connect_required'
-        ? h(Text, { color: c('yellow') }, '[Enter] Reintentar conexión · [l] Iniciar login · [Ctrl+C] Salir')
+        ? h(Text, { color: c(T.warn) }, '[Enter] Reintentar conexión · [l] Iniciar login · [Ctrl+C] Salir')
         : null
     );
   }
 
+  const renderPropuestaACard = ({ headerLeft, headerRight, rows, emptyText }) => {
+    const innerW = Math.max(30, Math.min(cardWidth, safeCols - cardMarginL));
+    const maxHeaderAvail = Math.max(4, innerW - 3);
+    const safeLeft = fitText(headerLeft, Math.min(headerLeft.length, Math.max(8, Math.floor(maxHeaderAvail * 0.55))));
+    const safeRight = fitText(headerRight, Math.max(0, maxHeaderAvail - safeLeft.length));
+    const padHeader = Math.max(1, innerW - safeLeft.length - safeRight.length - 2);
+    return h(
+      Box,
+      { flexDirection: 'column', marginLeft: cardMarginL, width: innerW },
+      !noColor ? h(Text, { color: T.violetBorder, wrap: 'truncate-end' }, '─'.repeat(innerW)) : null,
+      h(
+        Text,
+        { backgroundColor: bg(T.surface), wrap: 'truncate-end' },
+        h(Text, { color: c(T.muted), bold: true }, ` ${safeLeft}`),
+        h(Text, { color: c(T.dim) }, ' '.repeat(padHeader)),
+        safeRight ? h(Text, { color: c(T.dim) }, `${safeRight} `) : null
+      ),
+      rows.length === 0
+        ? h(Text, { backgroundColor: bg(T.surface), color: c(T.dim), wrap: 'truncate-end' }, padRight(`  ${emptyText || '(sin coincidencias)'}`, innerW))
+        : rows.map((row) => {
+          const sel = Boolean(row.selected);
+          const rowBg = sel ? bg(T.selectedBg) : bg(T.surface);
+          const prefix = sel ? '▸ ' : (row.bullet ? '• ' : '  ');
+          const badgeRaw = String(row.badge || '').trim();
+          const badgeColW = badgeRaw ? Math.min(badgeRaw.length, 8) : 0;
+          const badgeTotal = badgeColW > 0 ? badgeColW + 1 : 0;
+          const availMid = Math.max(6, innerW - 2 - 1 - badgeTotal - 1);
+          const tokenColW = Math.min(row.tokenWidth || 15, Math.max(6, Math.floor(availMid * 0.5)));
+          const descMax = Math.max(0, availMid - tokenColW);
+          const tok = padRight(fitText(row.token, tokenColW), tokenColW);
+          const desc = descMax > 0 ? padRight(fitText(row.desc || '', descMax), descMax) : '';
+          const right = badgeColW > 0 ? padLeft(fitText(badgeRaw, badgeColW), badgeColW) : '';
+          return h(
+            Text,
+            { key: row.key, backgroundColor: rowBg, wrap: 'truncate-end' },
+            h(Text, { color: sel ? c(T.limeBright) : c(row.bullet ? T.violetCore : T.dim), bold: sel }, prefix),
+            h(Text, { color: sel ? c(T.bone) : c(T.violet), bold: true }, tok),
+            descMax > 0 ? h(Text, { color: sel ? c(T.bone) : c(T.muted) }, ` ${desc}`) : null,
+            badgeColW > 0 ? h(Text, { color: sel ? c(T.violetSoft) : c(T.dim) }, ` ${right}`) : null,
+            h(Text, null, ' ')
+          );
+        }),
+      !noColor ? h(Text, { color: T.violetBorder, wrap: 'truncate-end' }, '─'.repeat(innerW)) : null
+    );
+  };
+
   return h(
     Box,
-    { flexDirection: 'column', width: '100%' },
+    { flexDirection: 'column', width: safeCols },
 
-    // 1. STREAM <Static> — historial completo sin cajas ni truncamiento (scrollback nativo)
+    // 1. STREAM <Static> — historial completo con estética Propuesta Visual A (scrollback nativo)
     h(Static, { items: staticItems }, (item) => {
+      if (item.kind === 'header') {
+        return h(Box, { key: item.id, flexDirection: 'column' }, renderBrandHeader(item));
+      }
+      if (item.kind === 'user' && !noColor && item.body) {
+        return h(
+          Box,
+          { key: item.id, flexDirection: 'column', marginTop: 1 },
+          h(Text, { wrap: 'truncate-end' }, h(Text, { color: T.lime, bold: true }, `› ${item.sender || 'salem'}`), item.ts ? h(Text, { color: T.dim }, `  ${item.ts}`) : null),
+          h(Text, { color: T.bone, wrap: 'wrap' }, `  ${item.body}`)
+        );
+      }
+      if (item.kind === 'assistant' && !noColor && item.body) {
+        const bodyLines = String(item.body).split(/\r?\n/);
+        return h(
+          Box,
+          { key: item.id, flexDirection: 'column', marginTop: 1 },
+          h(
+            Text,
+            { wrap: 'truncate-end' },
+            h(Text, { color: T.violetCore }, '▌ '),
+            h(Text, { color: T.violet }, '◆ '),
+            h(Text, { color: T.violet, bold: true }, item.sender || trustedName),
+            item.ts ? h(Text, { color: T.dim }, `  ${item.ts}`) : null
+          ),
+          bodyLines.map((ln, idx) => renderStyledAssistantLine(ln, idx))
+        );
+      }
       const colorMap = {
-        header: c('cyan'),
-        user: c('cyan'),
-        assistant: undefined,
-        handoff: c('magenta'),
-        warn: c('yellow'),
-        error: c('red'),
-        info: undefined,
+        user: c(T.lime),
+        assistant: c(T.bone),
+        handoff: c(T.violet),
+        warn: c(T.warn),
+        error: c(T.danger),
+        info: c(T.muted),
       };
       return h(
         Box,
         { key: item.id, flexDirection: 'column' },
         h(Text, {
           color: colorMap[item.kind],
-          dimColor: item.kind === 'header' || item.kind === 'info',
-          wrap: item.kind === 'header' ? 'truncate-end' : 'wrap',
+          dimColor: noColor && item.kind === 'info',
+          wrap: 'wrap',
         }, item.text)
       );
     }),
@@ -928,15 +1238,16 @@ export function FunctionalTerminalApp({
             Text,
             {
               key: s.id,
-              color: focused ? c('cyan') : (s.status === 'waiting_approval' ? c('yellow') : c('blue')),
+              color: focused ? c(T.limeBright) : (s.status === 'waiting_approval' ? c(T.warn) : c(T.violet)),
+              backgroundColor: focused ? bg(T.selectedBg) : undefined,
               bold: focused,
               wrap: 'truncate-end',
             },
-            `${focused ? '❯ ' : ''}${subagentGlyph(s.status)} ${s.name}${mTag} · ${s.step || s.status}${wt} · ${el}`
+            `${focused ? '▸ ' : '  '}${subagentGlyph(s.status)} ${s.name}${mTag} · ${s.step || s.status}${wt} · ${el}`
           );
         }),
         activeSubagents.length > MAX_LIVE_SUBAGENTS
-          ? h(Text, { dimColor: true }, `  +${activeSubagents.length - MAX_LIVE_SUBAGENTS} en curso (Ctrl+S enfocar)`)
+          ? h(Text, { color: c(T.dim), dimColor: noColor }, `  +${activeSubagents.length - MAX_LIVE_SUBAGENTS} en curso (Ctrl+S enfocar)`)
           : null
       )
       : null,
@@ -948,10 +1259,10 @@ export function FunctionalTerminalApp({
         { flexDirection: 'column' },
         h(
           Text,
-          { color: c('cyan'), bold: true, wrap: 'truncate-end' },
+          { color: c(T.violet), bold: true, wrap: 'truncate-end' },
           `▸ Subagente ${inspectedSub.name} [${inspectedSub.status}] · tarea=${inspectedSub.task_id || '-'} · ←/Esc volver · /logs ${inspectedSub.task_id || inspectedSub.id}`
         ),
-        h(Text, { dimColor: true, wrap: 'truncate-end' }, `  Paso: ${inspectedSub.step || '-'} · worktree=${inspectedSub.worktree || 'inherit'}`)
+        h(Text, { color: c(T.dim), dimColor: noColor, wrap: 'truncate-end' }, `  Paso: ${inspectedSub.step || '-'} · worktree=${inspectedSub.worktree || 'inherit'}`)
       )
       : null,
 
@@ -960,14 +1271,14 @@ export function FunctionalTerminalApp({
       ? h(
         Box,
         { flexDirection: 'column' },
-        h(Text, { color: c('magenta'), bold: true }, `▸ Diagnóstico / Eventos recientes (${(snap.logs || []).length}) — Esc cerrar`),
+        h(Text, { color: c(T.violet), bold: true }, `▸ Diagnóstico / Eventos recientes (${(snap.logs || []).length}) — Esc cerrar`),
         (snap.logs || []).slice(-5).map((l) =>
-          h(Text, { key: l.id, dimColor: true, wrap: 'truncate-end' }, `  [${l.level}] ${l.message}`)
+          h(Text, { key: l.id, color: c(T.muted), dimColor: noColor, wrap: 'truncate-end' }, `  [${l.level}] ${l.message}`)
         )
       )
       : null,
 
-    // 2d. Aprobación pendiente (0 líneas si no hay; 1 línea alerta o tarjeta compacta al pulsar Ctrl+G)
+    // 2d. Aprobación pendiente (0 líneas si no hay; 1 línea alerta o tarjeta estilo Propuesta A al pulsar Ctrl+G)
     topApproval
       ? (focusMode === 'approval'
         ? h(
@@ -975,8 +1286,8 @@ export function FunctionalTerminalApp({
           { flexDirection: 'column' },
           h(
             Text,
-            { color: c('yellow'), bold: true, wrap: 'truncate-end' },
-            `⚡ [${topApproval.id}]${topApproval.subagent_title ? ` [Subagente: ${topApproval.subagent_title}]` : ''} ${topApproval.employee}: ${topApproval.summary}`
+            { color: c(T.warn), bold: true, wrap: 'truncate-end' },
+            `${!noColor ? '▌ ' : ''}⚡ [${topApproval.id}]${topApproval.subagent_title ? ` [Subagente: ${topApproval.subagent_title}]` : ''} ${topApproval.employee}: ${topApproval.summary}`
           ),
           topApproval.diff_preview
             ? (approvalExpanded ? topApproval.diff_preview.fullLines : topApproval.diff_preview.lines).slice(0, approvalExpanded ? 60 : 18).map((dl, idx) =>
@@ -984,107 +1295,162 @@ export function FunctionalTerminalApp({
                 Text,
                 {
                   key: `dl_${idx}`,
-                  color: dl.kind === 'add' ? c('green') : (dl.kind === 'del' ? c('red') : (dl.kind === 'hunk' ? c('cyan') : undefined)),
-                  dimColor: dl.kind === 'ctx',
+                  color: dl.kind === 'add' ? c(T.lime) : (dl.kind === 'del' ? c(T.danger) : (dl.kind === 'hunk' ? c(T.violet) : c(T.dim))),
+                  dimColor: noColor && dl.kind === 'ctx',
                   wrap: 'truncate-end',
                 },
-                dl.text
+                `${!noColor ? '▌ ' : ''}${dl.text}`
               )
             )
             : null,
           h(
             Text,
-            { color: c('yellow') },
-            `  [1/y] Sí · [2] Sí sesión (${topApproval.policy_name || topApproval.action}) · [3/n] No${topApproval.diff_preview?.truncated ? ' · [e] Expandir' : ''} · Esc`
+            { wrap: 'truncate-end' },
+            h(Text, { backgroundColor: bg(T.chipLimeBg), color: c(T.limeBright), bold: true }, noColor ? '  [1/y] Sí' : ' [1/y] Sí '),
+            h(Text, { color: c(T.dim) }, ` · [2] Sí sesión (${topApproval.policy_name || topApproval.action}) · `),
+            h(Text, { color: c(T.danger) }, '[3/n] No'),
+            topApproval.diff_preview?.truncated ? h(Text, { color: c(T.muted) }, ' · [e] Expandir') : null,
+            h(Text, { color: c(T.dim) }, ' · Esc')
           )
         )
         : h(
           Text,
-          { color: c('yellow'), wrap: 'truncate-end' },
+          { color: c(T.warn), wrap: 'truncate-end' },
           `⚡ Aprobación (${pendingApprovals.length})${topApproval.subagent_title ? ` [${topApproval.subagent_title}]` : ''}: ${topApproval.employee} · ${topApproval.summary} [Ctrl+G revisar]`
         ))
       : null,
 
     // 2e. Aviso discreto de actualización disponible (0 líneas si no hay)
     updateNotice
-      ? h(Text, { color: c('yellow'), wrap: 'truncate-end' }, `↑ ${updateNotice}`)
+      ? h(Text, { color: c(T.lime), wrap: 'truncate-end' }, `↑ ${updateNotice}`)
       : null,
 
     // 2e2. Indicador mientras el empleado responde en vivo (0 líneas en reposo)
     isBusy
-      ? h(Text, { color: c('cyan'), dimColor: true, wrap: 'truncate-end' }, `⏳ ${trusted?.name || 'INAGATE'} pensando… [Esc cancelar]`)
+      ? h(Text, { color: c(T.violet), wrap: 'truncate-end' }, `◐ ${trustedName} pensando… [Esc cancelar]`)
       : null,
 
     // 2f. Cola client-side editable (0 líneas si vacía)
     queueItems.length > 0
-      ? h(Text, { color: c('cyan'), dimColor: true, wrap: 'truncate-end' }, `⏱ Cola(${queueItems.length}): "${queueItems[0].text}" [↑ editar]`)
+      ? h(Text, { color: c(T.violet), dimColor: noColor, wrap: 'truncate-end' }, `⏱ Cola(${queueItems.length}): "${queueItems[0].text}" [↑ editar]`)
       : null,
 
-    // 2g. Picker inline compacto con filtro al teclear y scroll real (0 líneas si cerrado; ≤ 7 filas)
+    // 2g. Picker inline estilo Propuesta Visual A (0 líneas si cerrado; ≤ 7 filas)
     focusMode === 'picker' && picker
       ? (() => {
         const total = filteredPickerItems.length;
         const startIdx = Math.max(0, Math.min(safePickerCursor - Math.floor(MAX_PICKER_ROWS / 2), Math.max(0, total - MAX_PICKER_ROWS)));
         const visible = filteredPickerItems.slice(startIdx, startIdx + MAX_PICKER_ROWS);
         const scrollInfo = total > MAX_PICKER_ROWS ? ` [${startIdx + 1}-${startIdx + visible.length}/${total}]` : '';
-        return h(
-          Box,
-          { flexDirection: 'column' },
-          h(Text, { color: c('magenta'), bold: true, wrap: 'truncate-end' }, `▸ ${picker.title}${picker.filter ? ` [filtro: ${picker.filter}]` : ''}${scrollInfo} (↑/↓ PgUp/Dn Enter Esc)`),
-          visible.length === 0
-            ? h(Text, { dimColor: true }, '  (sin coincidencias)')
-            : visible.map((it, idx) => {
-              const realIdx = startIdx + idx;
-              const selected = realIdx === safePickerCursor;
-              return h(
-                Text,
-                { key: it.id || String(realIdx), color: selected ? c('cyan') : undefined, bold: selected, wrap: 'truncate-end' },
-                `${selected ? '❯ ' : '  '}${it.label || it.summary}${it.meta ? ` (${it.meta})` : ''}`
-              );
-            })
-        );
+        const headerLeft = `${picker.title}${picker.filter ? ` [filtro: ${picker.filter}]` : ''}`;
+        const headerRight = `↑↓ PgUp/Dn · enter elegir · esc cerrar${scrollInfo}`;
+        return renderPropuestaACard({
+          headerLeft: fitText(headerLeft, Math.max(16, cardWidth - headerRight.length - 4)),
+          headerRight,
+          emptyText: '(sin coincidencias)',
+          rows: visible.map((it, idx) => {
+            const realIdx = startIdx + idx;
+            return {
+              key: it.id || String(realIdx),
+              selected: realIdx === safePickerCursor,
+              bullet: realIdx === 0,
+              token: it.label || it.summary,
+              tokenWidth: Math.min(34, Math.max(18, Math.floor(cardWidth * 0.44))),
+              desc: it.meta || '',
+              badge: it.badge || '',
+            };
+          }),
+        });
       })()
       : null,
 
-    // 2g. Autocompletado `/` o `@` en vivo con navegación ↑/↓ + scroll + Enter/Tab estilo agy
+    // 2h. Menú de comandos `/` o `@` estilo Propuesta Visual A (0 líneas si cerrado; ≤ 7 filas)
     completions.length > 0
       ? (() => {
         const total = completions.length;
         const startIdx = Math.max(0, Math.min(safeCompCursor - Math.floor(MAX_COMPLETION_ROWS / 2), Math.max(0, total - MAX_COMPLETION_ROWS)));
         const visible = completions.slice(startIdx, startIdx + MAX_COMPLETION_ROWS);
         const scrollTag = total > MAX_COMPLETION_ROWS ? ` [${startIdx + 1}-${startIdx + visible.length}/${total}]` : '';
-        return h(
-          Box,
-          { flexDirection: 'column' },
-          visible.map((comp, idx) => {
+        return renderPropuestaACard({
+          headerLeft: inputText.startsWith('/') ? 'commands' : 'menciones @',
+          headerRight: `↑/↓ elegir · Tab completar · Enter aceptar${scrollTag}`,
+          rows: visible.map((comp, idx) => {
             const realIdx = startIdx + idx;
-            const selected = realIdx === safeCompCursor;
-            return h(
-              Text,
-              { key: comp.token, color: selected ? c('cyan') : undefined, bold: selected, dimColor: !selected, wrap: 'truncate-end' },
-              `${selected ? '❯ ' : '  '}${comp.label}`
-            );
+            return {
+              key: comp.token,
+              selected: realIdx === safeCompCursor,
+              bullet: comp.token === '/plan' || comp.token === '/cuentas' || comp.token === '/find-skills',
+              token: comp.token,
+              tokenWidth: 14,
+              desc: comp.desc || comp.label,
+              badge: comp.shortcut || '',
+            };
           }),
-          h(Text, { dimColor: true, wrap: 'truncate-end' }, `  ↑/↓ elegir · Tab completar · Enter aceptar${scrollTag}`)
-        );
+        });
       })()
       : null,
 
     // 3. CHROME FIJO EN REPOSO = EXACTAMENTE 3 LÍNEAS (R-COMPACTO §2.0)
-    // Línea 1: separador sutil
-    h(Text, { dimColor: true, wrap: 'truncate-end' }, ruleLine),
-    // Línea 2: composer limpio (verde en modo `!<cmd>`, aviso fallback inline sin ocupar filas extra)
+    // Línea 1: separador sutil violeta
+    h(Text, { color: c(T.violetRule), dimColor: noColor, wrap: 'truncate-end' }, ruleLine),
+    // Línea 2: composer estilo Propuesta A (lima para chat/shell, violeta para `/`)
     h(
       Text,
-      { color: isBangInput ? c('green') : (wsState.fallback_mode ? c('yellow') : c('green')), wrap: 'truncate-end' },
-      `❯ ${inputText}▌${inputText.length === 0 && wsState.fallback_mode ? ' (sin confianza: /mascota)' : ''}`
+      { wrap: 'truncate-end' },
+      h(Text, { color: isBangInput ? c(T.limeBright) : (isSlashInput ? c(T.violet) : (wsState.fallback_mode ? c(T.warn) : c(T.lime))), bold: !noColor }, noColor ? '❯ ' : '› '),
+      h(Text, { color: c(T.bone) }, inputText),
+      h(Text, { color: isSlashInput ? c(T.bone) : c(T.limeBright) }, noColor ? '▌' : '█'),
+      inputText.length === 0 && wsState.fallback_mode
+        ? h(Text, { color: c(T.warn) }, ' (sin confianza: /mascota)')
+        : (inputText.length === 0 && !noColor ? h(Text, { color: T.dim }, ' Escribí un mensaje o / para comandos') : null)
     ),
-    // Línea 3: statusline ultracompacta de 1 línea
-    h(
-      Text,
-      { dimColor: true, wrap: 'truncate-end' },
-      `${companyLabel} · ${trustedTag} · ${dirLabel}${branchTag} · ${approvalMode} · ${wsStatus} · ${billTag}`
-    )
+    // Línea 3: statusline Propuesta Visual A (empresa · carpeta · modo · cuota · estado)
+    noColor
+      ? h(
+        Text,
+        { dimColor: true, wrap: 'truncate-end' },
+        `${companyLabel} · ${trustedTag} · ${dirLabel}${branchTag} · ${approvalMode} · ${wsStatus} · ${billTag}`
+      )
+      : (() => {
+        const modeColor = approvalMode === 'plan' || approvalMode === 'accept-edits' ? T.lime : T.muted;
+        const connColor = connKind === 'paused' ? T.warn : (connKind === 'connected' ? T.lime : T.muted);
+        const quotaBar = localQuotaPct !== null ? renderQuotaBarSegments(localQuotaPct, 8) : null;
+        return h(
+          Box,
+          { flexDirection: 'row', justifyContent: 'space-between', width: safeCols },
+          h(
+            Text,
+            { wrap: 'truncate-end' },
+            cols >= 104 ? h(Text, null, h(Text, { color: T.violet }, '▪'), h(Text, { color: T.lime }, '▪ '), h(Text, { color: T.bone, bold: true }, 'INAGATE'), h(Text, { color: T.violetRule }, '  ')) : null,
+            h(Text, { color: T.violet, bold: true }, companyLabel),
+            h(Text, { color: T.violetRule }, ' · '),
+            h(Text, { color: T.muted }, dirLabel),
+            branchName ? h(Text, { color: T.violet }, ` ↳ ${branchName}`) : null,
+            h(Text, { color: T.violetRule }, ' · '),
+            h(Text, { color: T.dim }, 'modo '),
+            h(Text, { color: modeColor, bold: approvalMode !== 'manual' }, `${approvalMode}`),
+            h(Text, { color: T.violetRule }, ' · '),
+            quotaBar
+              ? h(
+                Text,
+                null,
+                h(Text, { color: T.dim }, 'cuota '),
+                h(Text, { color: T.violetMid }, quotaBar.violetFill),
+                h(Text, { color: T.limeBright }, quotaBar.limeTip),
+                h(Text, { color: T.violetRule }, quotaBar.rest),
+                h(Text, { color: T.bone, bold: true }, ` ${quotaBar.pct}%`),
+                h(Text, { color: T.dim }, ` ${billTag}`)
+              )
+              : h(
+                Text,
+                null,
+                h(Text, { color: T.dim }, 'cuota '),
+                h(Text, { color: billTag.startsWith('api') ? T.warn : T.lime }, billTag)
+              )
+          ),
+          h(Text, { color: connColor, wrap: 'truncate-end' }, ` ${wsStatus}`)
+        );
+      })()
   );
 }
 
