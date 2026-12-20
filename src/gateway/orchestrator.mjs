@@ -22,15 +22,21 @@ export function inferProviderFromModelKey(modelKey) {
   const m = String(modelKey || '').toLowerCase();
   if (m.includes('claude') || m.includes('sonnet') || m.includes('opus') || m.includes('haiku')) return 'anthropic';
   if (m.includes('gpt') || m.includes('codex') || m.startsWith('o1') || m.startsWith('o3') || m.startsWith('o4')) return 'openai';
-  if (m.includes('gemini') || m.includes('muse') || m.includes('carbon') || m.includes('hydrogen') || m.includes('neon')) return 'antigravity';
+  if (m.includes('gemini') || m.includes('carbon') || m.includes('hydrogen') || m.includes('neon')) return 'antigravity';
+  // Modelos `muse-*` corren en el agente Muse personal (MCP remoto), NO en agy: proveedor propio.
+  if (m.includes('muse')) return 'muse';
   return 'antigravity';
+}
+
+export function isMuseModelKey(modelKey) {
+  return inferProviderFromModelKey(modelKey) === 'muse';
 }
 
 export function shortModelTag(modelKey, provider = null) {
   const p = provider || inferProviderFromModelKey(modelKey);
   if (p === 'anthropic') return 'claude';
   if (p === 'openai') return 'gpt';
-  if (p === 'antigravity' || p === 'gemini-api') return 'muse';
+  if (p === 'antigravity' || p === 'gemini-api' || p === 'muse') return 'muse';
   return p || 'llm';
 }
 

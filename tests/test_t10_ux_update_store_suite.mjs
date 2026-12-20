@@ -462,6 +462,73 @@ try {
       inst.unmount();
     }
   });
+
+  // 9. Ruteo Muse: un empleado con modelo `muse-*` NUNCA se ejecuta en agy local
+  await test('T10-9: modelo muse-spark rutea al agente Muse (binding activo), sin binding avisa claro y dormido usa vocero sin --model muse', async () => {
+    const { inferProviderFromModelKey } = await import('../src/gateway/orchestrator.mjs');
+    assert.equal(inferProviderFromModelKey('muse-spark'), 'muse');
+    assert.equal(inferProviderFromModelKey('gemini-4-carbon-low'), 'antigravity');
+
+    const makeCtrl = ({ bindings, turnSeq }) => {
+      const gw = new LocalGatewayServer({
+        host: '127.0.0.1',
+        port: 0,
+        accountPool: new AccountPool({ accounts: [{ id: 'a1', provider: 'antigravity', ownerId: 'u1', label: 'salem_w', priority: 10 }] }),
+        notifications: new NotificationManager({ level: 'silent' }),
+      });
+      const execCalls = [];
+      gw.executeThroughPool = async (req) => { execCalls.push(req); return { text: 'respuesta provisional agy' }; };
+      let polls = 0;
+      const api = {
+        async sendTerminalChat() { return { ok: true, conversation_id: 'c1', employee: { id: 'emp_salem', name: 'Salem' }, history: [] }; },
+        async listMuseBindings() { return { bindings }; },
+        async enqueueMuseTurn() { return { binding_presence: 'awake', turn: { id: 'mturn_r1', status: 'queued' } }; },
+        async getMuseTurn() { return { turn: turnSeq[Math.min(polls++, turnSeq.length - 1)] }; },
+        async recordProvisionalAgyReply(id) { return { turn: { id, status: 'replied', responder_kind: 'agy_provisional', provisional_label: '[VOCERO PROVISIONAL \u00b7 agy \u2014 Muse dormido]', reply_content: 'respuesta provisional agy', clocks: { queue_ms: 1000, agent_ms: 0, total_ms: 1000 } } }; },
+      };
+      const ctrl = new TerminalSessionController({
+        workspace: {
+          user: { id: 'u1', name: 'Martone', role: 'admin' },
+          active_company: { id: 'co_1', name: 'MartoneWorkshop Bridge', is_default: true },
+          trusted_employee: { id: 'emp_salem', name: 'Salem', model_key: 'muse-spark' },
+        },
+        gateway: gw,
+        apiClient: api,
+      });
+      return { ctrl, execCalls };
+    };
+
+    // a) Binding activo + agente responde: cero ejecuci\u00f3n local
+    const a = makeCtrl({
+      bindings: [{ id: 'mtb_1', company_id: 'co_1', status: 'active', agent_label: 'Mi Muse' }],
+      turnSeq: [{ id: 'mturn_r1', status: 'replied', responder_kind: 'muse_agent', reply_content: 'Hola, soy tu Muse real.', clocks: { queue_ms: 800, agent_ms: 1200, total_ms: 2000 } }],
+    });
+    const ra = await a.ctrl.executeInput('\u00bfEst\u00e1s ah\u00ed?');
+    assert.equal(ra.ok, true);
+    assert.match(ra.text, /Hola, soy tu Muse real\./);
+    assert.match(ra.text, /respondido/);
+    assert.equal(a.execCalls.length, 0, 'muse-spark no debe ejecutarse en agy local');
+
+    // b) Sin binding activo: mensaje claro, cero ejecuci\u00f3n local
+    const b = makeCtrl({ bindings: [], turnSeq: [] });
+    const rb = await b.ctrl.executeInput('hola');
+    assert.equal(rb.ok, false);
+    assert.equal(rb.reason, 'muse_no_binding');
+    assert.match(rb.text, /\/muse invitar/);
+    assert.equal(b.execCalls.length, 0);
+
+    // c) Muse dormido: vocero agy provisional rotulado y SIN --model muse-spark
+    const c = makeCtrl({
+      bindings: [{ id: 'mtb_1', company_id: 'co_1', status: 'active', agent_label: 'Mi Muse' }],
+      turnSeq: [{ id: 'mturn_r1', status: 'queued', clocks: { queue_ms: 1500, agent_ms: 0, total_ms: 1500 } }],
+    });
+    c.ctrl.museMaxWaitSec = 1;
+    const rc = await c.ctrl.executeInput('hola dormido');
+    assert.equal(rc.ok, true);
+    assert.match(rc.text, /VOCERO PROVISIONAL/);
+    assert.equal(c.execCalls.length, 1);
+    assert.equal(c.execCalls[0].model, undefined, 'agy no debe recibir --model muse-spark');
+  });
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 }

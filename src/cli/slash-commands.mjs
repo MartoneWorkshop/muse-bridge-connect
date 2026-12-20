@@ -17,7 +17,7 @@ import { PermissionEngine } from './permissions.mjs';
 import { ClientMessageQueue } from './queue-steer.mjs';
 import { listWorkspaceFiles, saveWorkspaceCompanyMemory } from '../workspace/tree.mjs';
 import { formatAccountsCompactReport } from '../gateway/agy-profiles.mjs';
-import { inferProviderFromModelKey } from '../gateway/orchestrator.mjs';
+import { inferProviderFromModelKey, isMuseModelKey } from '../gateway/orchestrator.mjs';
 import { formatTurnClocksLine, PROVISIONAL_AGY_LABEL } from '../muse/waiter.mjs';
 
 export const SLASH_COMMAND_CATALOG = Object.freeze([
@@ -179,6 +179,7 @@ export class TerminalSessionController {
     this.reports = [];
     this.skills = [];
     this.planDraft = null;
+    this.museMaxWaitSec = 20; // espera máxima por respuesta del agente Muse antes del vocero provisional
   }
 
   getAllEmployeesFlat() {
@@ -334,11 +335,13 @@ export class TerminalSessionController {
     }
     try {
       const taskId = `${taskPrefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+      // `muse-*` no existe en agy: si el proveedor elegido no es Muse, no se pasa `--model` (agy usa su default)
+      const execModel = (isMuseModelKey(modelKey) && picked.provider !== 'muse') ? undefined : (modelKey || undefined);
       const res = await this.gateway.executeThroughPool({
         taskId,
         ownerId: picked.ownerId || 'local',
         provider: picked.provider,
-        model: modelKey || undefined,
+        model: execModel,
         effort: employee?.default_effort || undefined,
         prompt,
         cwd: this.workspaceContext?.project_root || process.cwd(),
@@ -482,6 +485,14 @@ export class TerminalSessionController {
         workspaceRoot: this.workspaceContext?.project_root || null,
       });
       replyText = apiRes?.reply || apiRes?.text || null;
+    }
+
+    if (!replyText && isMuseModelKey(effectiveModel)) {
+      // Modelo `muse-*`: lo responde el agente Muse personal vinculado (turno por MCP remoto), jamás agy local.
+      const museRes = await this._routeToMuseAgent(promptWithBang, { companyId });
+      replyText = museRes.text;
+      execOk = museRes.ok;
+      execReason = museRes.reason || null;
     }
 
     if (!replyText) {
@@ -750,19 +761,47 @@ export class TerminalSessionController {
   }
 
   /**
+   * Ruteo de modelos `muse-*`: busca el binding ACTIVO de la empresa y envía el turno al agente Muse.
+   * Sin binding activo devuelve un mensaje claro (no ejecuta nada local).
+   */
+  async _routeToMuseAgent(text, { companyId = null } = {}) {
+    if (!this.apiClient?.listMuseBindings) {
+      return { ok: false, reason: 'muse_api_unavailable', text: 'Este empleado usa un modelo Muse, que responde por tu agente Muse personal, y no hay conexión con el Bridge para consultarlo. Reconectá con /reconectar o cambiá de modelo con /model.' };
+    }
+    let bindings = [];
+    try {
+      const res = await this.apiClient.listMuseBindings({ companyId });
+      bindings = Array.isArray(res?.bindings) ? res.bindings : [];
+    } catch (err) {
+      return { ok: false, reason: 'muse_list_failed', text: `No pude consultar tu agente Muse (${err?.message || err}). Probá de nuevo o cambiá de modelo con /model.` };
+    }
+    const binding = bindings.find((b) => b.status === 'active' && (!companyId || !b.company_id || b.company_id === companyId));
+    if (!binding) {
+      return {
+        ok: false,
+        reason: 'muse_no_binding',
+        text: 'Este empleado usa un modelo Muse y todavía no tenés un agente Muse ACTIVO en esta empresa. Vinculalo con /muse invitar "<nombre>" (3 pasos guiados) o elegí otro modelo con /model.',
+      };
+    }
+    const res = await this.sendMuseTurnWithFallback(text, { binding, maxWaitSec: this.museMaxWaitSec });
+    return { ok: res.ok, reason: res.ok ? null : res.responder_kind, text: res.text };
+  }
+
+  /**
    * Envía un turno al agente Muse de confianza cuando está activo en la empresa;
    * muestra los 3 relojes, evita spinner infinito y cae a vocero provisional `agy` rotulado si Muse está dormido.
    */
-  async sendMuseTurnWithFallback(text, { binding, maxWaitSec = 6, pollIntervalMs = 250 } = {}) {
+  async sendMuseTurnWithFallback(text, { binding, maxWaitSec = this.museMaxWaitSec, pollIntervalMs = 250 } = {}) {
     const companyId = this.state.active_company?.id || binding.company_id;
+    const waitSec = Math.max(1, Number(maxWaitSec) || this.museMaxWaitSec);
     const enq = await this.apiClient.enqueueMuseTurn({
       bindingId: binding.id,
       companyId,
       content: text,
-      maxWaitSec: Math.max(5, Number(maxWaitSec) || 6),
+      maxWaitSec: Math.max(5, waitSec),
     });
     let turn = enq.turn;
-    const deadline = Date.now() + (Math.max(5, Number(maxWaitSec) || 6) * 1000);
+    const deadline = Date.now() + (waitSec * 1000);
     while (turn && !['replied', 'closed', 'expired'].includes(turn.status) && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, pollIntervalMs));
       const polled = await this.apiClient.getMuseTurn(turn.id);

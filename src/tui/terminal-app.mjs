@@ -25,7 +25,7 @@ import {
 import { formatHandoffLine, shortModelTag } from '../gateway/orchestrator.mjs';
 
 const __tuiDir = path.dirname(fileURLToPath(import.meta.url));
-let APP_VERSION = '2.3.0';
+let APP_VERSION = '2.3.1';
 try {
   APP_VERSION = String(JSON.parse(fs.readFileSync(path.resolve(__tuiDir, '../../package.json'), 'utf8')).version || APP_VERSION);
 } catch { /* fallback */ }
