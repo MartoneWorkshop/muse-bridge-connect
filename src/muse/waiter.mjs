@@ -1,0 +1,268 @@
+/**
+ * src/muse/waiter.mjs — Waiter long-poll, Supervisor con backoff y Watchdog para VM del Agente Muse.
+ *
+ * Diseño base Agente Muse de Confianza (Martone, Salem, Claude — 2026-12-20):
+ *   - Sin Muse Code, sin API paga.
+ *   - `MuseWaiter`: long-poll a `/api/muse-trusted/agent/pull` con lease 20–30 s y fencing token creciente.
+ *   - `MuseSupervisor`: reinicio automático con backoff exponencial + jitter (1s → 30s).
+ *   - `MuseWatchdog`: verificación periódica + generador de tarea programada (systemd/cron/Windows).
+ *   - `formatTurnClocksLine`: formatea estados en español y los 3 relojes (`cola`, `agente`, `total`).
+ */
+
+import { EventEmitter } from 'node:events';
+
+export const PROVISIONAL_AGY_LABEL = '[VOCERO PROVISIONAL · agy — Muse dormido]';
+export const TURN_STATUS_ES = Object.freeze({
+  queued: 'en cola',
+  delivered: 'entregado',
+  working: 'trabajando',
+  replied: 'respondido',
+  closed: 'cerrado',
+  expired: 'vencido',
+});
+
+export function formatMsShort(ms) {
+  const s = Math.max(0, Number(ms) || 0) / 1000;
+  return s < 10 ? `${s.toFixed(1)}s` : `${Math.round(s)}s`;
+}
+
+export function formatTurnClocksLine(turn) {
+  if (!turn) return '';
+  const st = TURN_STATUS_ES[turn.status] || turn.status || 'desconocido';
+  const cl = turn.clocks || {};
+  const q = formatMsShort(cl.queue_ms ?? 0);
+  const a = formatMsShort(cl.agent_ms ?? 0);
+  const t = formatMsShort(cl.total_ms ?? 0);
+  const badge = turn.responder_kind === 'agy_provisional'
+    ? ` ${turn.provisional_label || PROVISIONAL_AGY_LABEL}`
+    : '';
+  return `[${st}] cola=${q} · agente=${a} · total=${t}${badge}`;
+}
+
+export function clampLeaseSec(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return 25;
+  return Math.min(30, Math.max(20, Math.round(n)));
+}
+
+export class MuseWaiter {
+  constructor({
+    bridgeUrl,
+    agentToken,
+    leaseOwner = 'muse-vm-waiter',
+    leaseSec = 25,
+    waitMs = 20_000,
+    fetchImpl = globalThis.fetch,
+    onTurn = null,
+  } = {}) {
+    if (!bridgeUrl) throw new Error('bridgeUrl requerido para MuseWaiter.');
+    if (!agentToken) throw new Error('agentToken requerido para MuseWaiter.');
+    this.bridgeUrl = String(bridgeUrl).replace(/\/+$/, '');
+    this.agentToken = String(agentToken);
+    this.leaseOwner = String(leaseOwner || 'muse-vm-waiter');
+    this.leaseSec = clampLeaseSec(leaseSec);
+    this.waitMs = Math.max(0, Math.min(25_000, Number(waitMs) || 0));
+    this.fetchImpl = fetchImpl;
+    this.onTurn = typeof onTurn === 'function' ? onTurn : null;
+    this.events = new EventEmitter();
+    this.lastPollAt = 0;
+    this.turnsHandled = 0;
+  }
+
+  async _post(route, body, { signal } = {}) {
+    const res = await this.fetchImpl(`${this.bridgeUrl}${route}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: `Bearer ${this.agentToken}`,
+      },
+      body: JSON.stringify(body || {}),
+      signal,
+    });
+    const text = await res.text();
+    let json = {};
+    try { json = text ? JSON.parse(text) : {}; } catch { json = { raw: text }; }
+    if (!res.ok) {
+      const err = new Error(json.error || `HTTP ${res.status} en ${route}`);
+      err.status = res.status;
+      err.code = json.code || 'MUSE_HTTP_ERROR';
+      throw err;
+    }
+    return json;
+  }
+
+  async pullOnce({ signal } = {}) {
+    this.lastPollAt = Date.now();
+    const res = await this._post('/api/muse-trusted/agent/pull', {
+      lease_owner: this.leaseOwner,
+      lease_sec: this.leaseSec,
+      wait_ms: this.waitMs,
+    }, { signal });
+    const turn = res?.turn || null;
+    if (!turn) return null;
+
+    const fencingToken = Number(turn.fencing_token);
+    const helpers = {
+      fencingToken,
+      markWorking: () => this._post('/api/muse-trusted/agent/working', { turn_id: turn.id, fencing_token: fencingToken }, { signal }),
+      reply: (content) => this._post('/api/muse-trusted/agent/reply', { turn_id: turn.id, fencing_token: fencingToken, content }, { signal }),
+      proposeDelegation: (proposals) => this._post('/api/muse-trusted/agent/propose-delegation', { turn_id: turn.id, fencing_token: fencingToken, proposals }, { signal }),
+      close: (reason = 'completed') => this._post('/api/muse-trusted/agent/close', { turn_id: turn.id, fencing_token: fencingToken, reason }, { signal }),
+    };
+    this.events.emit('turn', { turn, helpers });
+    if (this.onTurn) {
+      await this.onTurn(turn, helpers);
+      this.turnsHandled += 1;
+    }
+    return turn;
+  }
+}
+
+export class MuseSupervisor {
+  constructor({
+    waiter,
+    baseBackoffMs = 1000,
+    maxBackoffMs = 30_000,
+    jitterRatio = 0.2,
+    sleepFn = (ms, signal) => new Promise((resolve) => {
+      if (signal?.aborted) return resolve();
+      const t = setTimeout(resolve, ms);
+      t.unref?.();
+      signal?.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
+    }),
+    randomFn = Math.random,
+  } = {}) {
+    if (!waiter) throw new Error('waiter requerido para MuseSupervisor.');
+    this.waiter = waiter;
+    this.baseBackoffMs = Math.max(10, Number(baseBackoffMs) || 1000);
+    this.maxBackoffMs = Math.max(this.baseBackoffMs, Number(maxBackoffMs) || 30_000);
+    this.jitterRatio = Math.max(0, Math.min(0.5, Number(jitterRatio) || 0));
+    this.sleepFn = sleepFn;
+    this.randomFn = randomFn;
+    this.events = new EventEmitter();
+    this._running = false;
+    this._ac = null;
+    this._loopPromise = null;
+    this.consecutiveErrors = 0;
+    this.currentBackoffMs = 0;
+    this.lastHealthyAt = 0;
+    this.lastError = null;
+    this.revoked = false;
+    this.restarts = 0;
+  }
+
+  computeNextBackoffMs() {
+    const raw = Math.min(this.maxBackoffMs, this.baseBackoffMs * (2 ** Math.max(0, this.consecutiveErrors - 1)));
+    const jitter = raw * this.jitterRatio * ((this.randomFn() * 2) - 1);
+    return Math.max(this.baseBackoffMs, Math.round(raw + jitter));
+  }
+
+  start() {
+    if (this._running) return this._loopPromise;
+    this._running = true;
+    this.revoked = false;
+    this._ac = new AbortController();
+    const signal = this._ac.signal;
+    this._loopPromise = (async () => {
+      while (this._running && !signal.aborted) {
+        try {
+          await this.waiter.pullOnce({ signal });
+          this.consecutiveErrors = 0;
+          this.currentBackoffMs = 0;
+          this.lastHealthyAt = Date.now();
+          this.lastError = null;
+        } catch (err) {
+          if (signal.aborted || !this._running) break;
+          // Token revocado: detener supervisor inmediatamente (no reintentar contra 401 revocado)
+          if (err?.status === 401 && /revoked|revocado/i.test(`${err.code || ''} ${err.message || ''}`)) {
+            this.revoked = true;
+            this.lastError = err.message;
+            this.events.emit('revoked', err);
+            break;
+          }
+          this.consecutiveErrors += 1;
+          this.currentBackoffMs = this.computeNextBackoffMs();
+          this.lastError = String(err?.message || err);
+          this.events.emit('backoff', { error: this.lastError, backoffMs: this.currentBackoffMs, consecutiveErrors: this.consecutiveErrors });
+          await this.sleepFn(this.currentBackoffMs, signal);
+        }
+      }
+      this._running = false;
+    })();
+    return this._loopPromise;
+  }
+
+  async stop() {
+    this._running = false;
+    this._ac?.abort();
+    if (this._loopPromise) {
+      await this._loopPromise.catch(() => {});
+      this._loopPromise = null;
+    }
+  }
+
+  restart() {
+    this.restarts += 1;
+    return this.stop().then(() => this.start());
+  }
+
+  getHealth() {
+    return {
+      running: this._running,
+      revoked: this.revoked,
+      consecutive_errors: this.consecutiveErrors,
+      current_backoff_ms: this.currentBackoffMs,
+      last_healthy_at: this.lastHealthyAt || null,
+      last_poll_at: this.waiter.lastPollAt || null,
+      turns_handled: this.waiter.turnsHandled,
+      last_error: this.lastError,
+      restarts: this.restarts,
+    };
+  }
+}
+
+export class MuseWatchdog {
+  constructor({ supervisor, stallThresholdMs = 60_000, nowFn = () => Date.now() } = {}) {
+    if (!supervisor) throw new Error('supervisor requerido para MuseWatchdog.');
+    this.supervisor = supervisor;
+    this.stallThresholdMs = Math.max(100, Number(stallThresholdMs) || 60_000);
+    this.nowFn = nowFn;
+    this.checks = 0;
+    this.triggeredRestarts = 0;
+  }
+
+  async runCheck() {
+    this.checks += 1;
+    const h = this.supervisor.getHealth();
+    if (h.revoked) {
+      return { ok: false, action: 'stopped_revoked', health: h };
+    }
+    const lastSeen = h.last_healthy_at || h.last_poll_at || 0;
+    const ageMs = lastSeen ? (this.nowFn() - lastSeen) : this.stallThresholdMs + 1;
+    if (!h.running || ageMs > this.stallThresholdMs) {
+      this.triggeredRestarts += 1;
+      this.supervisor.restart();
+      return { ok: true, action: 'restarted', stale_ms: ageMs, checks: this.checks, triggered_restarts: this.triggeredRestarts };
+    }
+    return { ok: true, action: 'healthy', stale_ms: ageMs, checks: this.checks, triggered_restarts: this.triggeredRestarts };
+  }
+}
+
+export function buildWatchdogScheduleSpec({ platform = process.platform, scriptPath = '/usr/local/bin/inagate-muse-watchdog', intervalSec = 60 } = {}) {
+  const sec = Math.max(30, Number(intervalSec) || 60);
+  if (platform === 'win32') {
+    const mins = Math.max(1, Math.round(sec / 60));
+    return {
+      platform: 'win32',
+      kind: 'schtasks',
+      command: `schtasks /Create /SC MINUTE /MO ${mins} /TN "INAGATE-Muse-Watchdog" /TR "node ${scriptPath}" /F`,
+    };
+  }
+  return {
+    platform,
+    kind: 'systemd-user-timer',
+    service: `[Unit]\nDescription=INAGATE Muse Trusted Waiter Watchdog\n\n[Service]\nType=oneshot\nExecStart=/usr/bin/env node ${scriptPath}\n`,
+    timer: `[Unit]\nDescription=Run INAGATE Muse Watchdog every ${sec}s\n\n[Timer]\nOnBootSec=30s\nOnUnitActiveSec=${sec}s\n\n[Install]\nWantedBy=timers.target\n`,
+  };
+}

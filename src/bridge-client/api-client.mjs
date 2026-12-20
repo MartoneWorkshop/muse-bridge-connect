@@ -303,4 +303,59 @@ export class BridgeApiClient {
       clearTimeout(timer);
     }
   }
+
+  // --- Agente Muse de Confianza (invitación, doble huella, turnos, vocero provisional) ---
+  async listMuseBindings({ companyId = null } = {}) {
+    return this._request('GET', '/api/muse-trusted/bindings', {
+      query: { company_id: companyId },
+    });
+  }
+
+  async createMuseInvite({ companyId, employeeId = null, agentLabel = 'Mi Agente Muse', roleTitle = 'Agente Muse de Confianza', scope = null, ttlSec = 900 }) {
+    return this._request('POST', '/api/muse-trusted/invites', {
+      body: {
+        company_id: companyId,
+        ...(employeeId ? { employee_id: employeeId } : {}),
+        agent_label: agentLabel,
+        role_title: roleTitle,
+        ...(scope ? { scope } : {}),
+        ttl_sec: ttlSec,
+      },
+    });
+  }
+
+  async confirmMuseBinding(bindingId, agentFingerprint) {
+    return this._request('POST', `/api/muse-trusted/bindings/${encodeURIComponent(bindingId)}/confirm`, {
+      body: { agent_fingerprint: agentFingerprint },
+    });
+  }
+
+  async revokeMuseBinding(bindingId, reason = 'revoked_by_owner') {
+    return this._request('POST', `/api/muse-trusted/bindings/${encodeURIComponent(bindingId)}/revoke`, {
+      body: { reason },
+    });
+  }
+
+  async enqueueMuseTurn({ bindingId, companyId = null, conversationId = null, content, maxWaitSec = 90, metadata = {} }) {
+    return this._request('POST', '/api/muse-trusted/turns', {
+      body: {
+        binding_id: bindingId,
+        ...(companyId ? { company_id: companyId } : {}),
+        ...(conversationId ? { conversation_id: conversationId } : {}),
+        content,
+        max_wait_sec: maxWaitSec,
+        metadata,
+      },
+    });
+  }
+
+  async getMuseTurn(turnId) {
+    return this._request('GET', `/api/muse-trusted/turns/${encodeURIComponent(turnId)}`);
+  }
+
+  async recordProvisionalAgyReply(turnId, { content, reason = 'muse_sleeping' }) {
+    return this._request('POST', `/api/muse-trusted/turns/${encodeURIComponent(turnId)}/provisional-reply`, {
+      body: { content, reason },
+    });
+  }
 }

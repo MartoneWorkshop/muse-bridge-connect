@@ -25,7 +25,7 @@ import {
 import { formatHandoffLine, shortModelTag } from '../gateway/orchestrator.mjs';
 
 const __tuiDir = path.dirname(fileURLToPath(import.meta.url));
-let APP_VERSION = '2.1.0';
+let APP_VERSION = '2.2.0';
 try {
   APP_VERSION = String(JSON.parse(fs.readFileSync(path.resolve(__tuiDir, '../../package.json'), 'utf8')).version || APP_VERSION);
 } catch { /* fallback */ }
@@ -60,14 +60,14 @@ export const PROPUESTA_A_THEME = Object.freeze({
 
 const T = PROPUESTA_A_THEME;
 
-// Logo real INAGATE pixelizado desde `inagate-logo.png` (10×10 px -> 5 filas × 10 cols half-block)
-// Portal circular violeta con torreta/beacon superior y acentos lima de marca.
+// Logo INAGATE real (extraído de dist-verde/assets/verde-app.js SVG `inagate-logo-mask`,
+// referencia visual: logo-inagate-referencia.png): domo/puerta violeta + dos ojos + punto lima.
 const INAGATE_PORTAL_LOGO_ROWS = Object.freeze([
-  [[null, null], [null, null], [null, null], [null, null], ['#6c48bf', '#432089'], ['#7149c9', '#421a87'], ['#a3e635', null], ['#3b3aaa', null], [null, null], [null, null]],
-  [[null, null], [null, '#4c31a8'], [null, '#533bc9'], ['#6e56fc', '#4736c2'], ['#5e58e2', '#bef264'], ['#5b5ce6', '#4245c7'], ['#745aff', '#4b3aca'], [null, '#563cce'], [null, '#4931b3'], [null, null]],
-  [[null, '#a3e635'], ['#6742dc', '#4f44cc'], ['#3e2daf', '#573dd6'], ['#5f44e6', '#8f5cff'], ['#7550ff', '#3a23b5'], ['#6352ff', '#22259f'], ['#4b46e1', '#706fff'], ['#3e30ae', '#4b3ec8'], ['#6245e1', '#5159e3'], ['#6752e6', '#a3e635']],
-  [['#342894', null], ['#493dc3', '#472aab'], ['#6342ee', '#4932c2'], ['#ab6eff', '#6e4fff'], ['#4829ce', '#9d69ff'], ['#3729c4', '#946fff'], ['#7c6aff', '#705cff'], ['#5e46e6', '#4b36c5'], ['#4c42c8', '#442aad'], ['#35289a', null]],
-  [[null, null], ['#1d0e4c', null], ['#4033a5', null], ['#433ac5', '#371e87'], ['#5343d2', '#a3e635'], ['#5b4bdd', '#2c2780'], ['#4831be', '#331b80'], ['#402aa1', null], ['#1b0e53', null], [null, null]],
+  [[null, null], [null, null], [null, '#6d28d9'], ['#6d28d9', '#7c3aed'], ['#6d28d9', '#7c3aed'], ['#6d28d9', '#6d28d9'], ['#6d28d9', '#6d28d9'], [null, '#6d28d9'], [null, null], [null, null]],
+  [[null, null], ['#6d28d9', '#6d28d9'], ['#7c3aed', '#6d28d9'], ['#6d28d9', '#6d28d9'], ['#6d28d9', '#6d28d9'], ['#6d28d9', '#6d28d9'], ['#6d28d9', '#6d28d9'], ['#6d28d9', '#6d28d9'], ['#6d28d9', '#6d28d9'], [null, null]],
+  [['#6d28d9', '#6d28d9'], ['#6d28d9', '#6d28d9'], ['#6d28d9', '#6d28d9'], ['#6d28d9', '#6d28d9'], ['#6d28d9', null], ['#6d28d9', null], ['#6d28d9', '#6d28d9'], ['#6d28d9', '#6d28d9'], ['#6d28d9', '#6d28d9'], ['#6d28d9', '#6d28d9']],
+  [['#6d28d9', '#6d28d9'], ['#6d28d9', null], [null, null], [null, '#7c3aed'], [null, null], [null, null], [null, '#7c3aed'], [null, '#bef264'], ['#6d28d9', '#a3e635'], ['#6d28d9', null]],
+  [[null, null], ['#6d28d9', null], [null, null], [null, null], [null, null], [null, null], [null, null], ['#a3e635', null], ['#a3e635', null], [null, null]],
 ]);
 
 function renderPortalLogoCell([top, bot], key) {
@@ -513,7 +513,7 @@ export function FunctionalTerminalApp({
       }
 
       if (res.kind === 'open_picker' || (res.picker && Array.isArray(res.items) && res.items.length > 0)) {
-        if (['cuentas_menu', 'store_detail', 'admin_users', 'plan_menu', 'pausa_menu'].includes(res.picker) && res.text) {
+        if (['cuentas_menu', 'store_detail', 'admin_users', 'plan_menu', 'pausa_menu', 'muse_menu'].includes(res.picker) && res.text) {
           pushStatic('info', res.text);
         }
         setPicker({
@@ -820,6 +820,21 @@ export function FunctionalTerminalApp({
           else if (chosen.id === 'off') executeLine('/pausa off').catch(() => {});
           else if (chosen.id === 'explain') {
             pushStatic('info', 'Pausa global detiene el despacho de tareas nuevas y agentes en Web y Terminal al instante (útil ante una corrida inesperada). No borra mensajes, archivos ni cuentas; volvés con /pausa off.');
+          }
+        } else if (kind === 'muse_menu') {
+          if (chosen.id === 'invite') {
+            updateInput('/muse invitar "');
+            pushStatic('info', 'Escribí el nombre de tu agente Muse y presioná Enter (ej: /muse invitar "Mi Muse").');
+          } else if (chosen.id === 'status') {
+            executeLine('/muse estado').catch(() => {});
+          } else if (chosen.id === 'confirm') {
+            updateInput('/muse confirmar ');
+            pushStatic('info', 'Escribí: /muse confirmar <binding_id> <HUELLA_DEL_AGENTE>');
+          } else if (chosen.id === 'revoke') {
+            updateInput('/muse revocar ');
+            pushStatic('info', 'Escribí: /muse revocar <binding_id> (mata el token al instante).');
+          } else if (chosen.id === 'explain') {
+            pushStatic('info', 'Conectá tu agente Muse personal sin Muse Code ni API paga: 1) /muse invitar genera código + huella, 2) tu Muse acepta con su huella, 3) /muse confirmar activa el MCP remoto (lease 20–30s, fencing creciente, 3 relojes y vocero provisional agy si está dormido).');
           }
         } else if (kind === 'admin_menu') {
           executeLine(`/admin ${chosen.id}`).catch(() => {});

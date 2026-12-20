@@ -18,6 +18,7 @@ import { ClientMessageQueue } from './queue-steer.mjs';
 import { listWorkspaceFiles, saveWorkspaceCompanyMemory } from '../workspace/tree.mjs';
 import { formatAccountsCompactReport } from '../gateway/agy-profiles.mjs';
 import { inferProviderFromModelKey } from '../gateway/orchestrator.mjs';
+import { formatTurnClocksLine, PROVISIONAL_AGY_LABEL } from '../muse/waiter.mjs';
 
 export const SLASH_COMMAND_CATALOG = Object.freeze([
   // Huecos de primera clase + Mascota
@@ -25,6 +26,7 @@ export const SLASH_COMMAND_CATALOG = Object.freeze([
   { name: 'model', cat: 'A/C', shortcut: 'mod', usage: '/model [modelo [effort] | <modelo> <prompt>]', desc: 'Cambiar modelo del empleado de confianza o correr 1 turno' },
   { name: 'empleados', cat: 'C', shortcut: 'emp', usage: '/empleados [modelo <emp> <modelo> | confianza <emp> | nuevo <nombre>]', desc: 'Ver empleados por departamento, cambiar modelo o designar confianza' },
   { name: 'mascota', cat: 'A', shortcut: '★', usage: '/mascota [empresa "<nombre>" ["empleado"] | help]', desc: 'Mascota Guía (crear empresa y empleado de confianza)' },
+  { name: 'muse', cat: 'A/C', shortcut: 'mus', usage: '/muse [invitar "<nombre>" | confirmar <id> <huella> | estado | revocar <id>]', desc: 'Agente Muse personal de confianza (invitación, huellas, relojes)' },
 
   // Trabajo diario sobre árbol de trabajo (T9)
   { name: 'diff', cat: 'A', shortcut: 'dif', usage: '/diff [turno | git | <archivo>]', desc: 'Ver diffs del turno actual o working tree sin commitear' },
@@ -620,6 +622,175 @@ export class TerminalSessionController {
       pickerTitle: `Cuentas · ${accounts.length} conectada(s) · modo: ${curPolicy === 'ask' ? 'pedir OK' : 'auto'}`,
       items: menuItems,
       accounts,
+    };
+  }
+
+  async _handleMuse(args = []) {
+    const sub = String(args[0] || '').toLowerCase();
+    const companyId = this.state.active_company?.id || null;
+
+    if (!sub) {
+      return {
+        ok: true,
+        kind: 'muse_menu',
+        picker: 'muse_menu',
+        pickerTitle: 'Agente Muse de Confianza',
+        items: [
+          { id: 'invite', label: 'Invitar mi agente Muse personal', meta: 'genera código y huella terminal' },
+          { id: 'status', label: 'Ver estado, presencia y huellas', meta: 'dormido / despierto / trabajando' },
+          { id: 'confirm', label: 'Confirmar doble huella…', meta: '/muse confirmar <id> <huella>' },
+          { id: 'revoke', label: 'Revocar acceso (mata el token)…', meta: '/muse revocar <id>' },
+          { id: 'explain', label: '¿Cómo funciona?', meta: 'sin Muse Code, sin API paga' },
+        ],
+        text: 'Agente Muse de Confianza: conectá tu Muse personal por invitación + doble huella (MCP remoto con lease 20–30s, sin API paga).',
+      };
+    }
+
+    if (sub === 'invitar' || sub === 'invite') {
+      if (!companyId) return { ok: false, kind: 'error', text: 'Seleccioná primero una empresa con /company.' };
+      if (!this.apiClient?.createMuseInvite) return { ok: false, kind: 'error', text: 'API de Bridge no disponible para invitar agente Muse.' };
+      const label = args.slice(1).join(' ').trim() || 'Mi Agente Muse';
+      const out = await this.apiClient.createMuseInvite({ companyId, agentLabel: label });
+      return {
+        ok: true,
+        kind: 'muse_invite_created',
+        binding: out.binding,
+        invite_code: out.invite_code,
+        terminal_fingerprint: out.terminal_fingerprint,
+        text: [
+          `✓ Invitación creada para "${label}" (vence: ${out.expires_at}).`,
+          `  ID binding : ${out.binding.id}`,
+          `  Huella term: ${out.terminal_fingerprint}`,
+          `  Código inv.: ${out.invite_code}  (se muestra UNA sola vez; en el server solo se guarda SHA-256)`,
+          `Cuando tu agente Muse acepte con su huella, confirmá aquí con:`,
+          `  /muse confirmar ${out.binding.id} <HUELLA_DEL_AGENTE>`,
+        ].join('\n'),
+      };
+    }
+
+    if (sub === 'confirmar' || sub === 'confirm') {
+      const bindingId = args[1];
+      const fp = args[2];
+      if (!bindingId || !fp) return { ok: false, kind: 'error', text: 'Uso: /muse confirmar <binding_id> <HUELLA_DEL_AGENTE>' };
+      if (!this.apiClient?.confirmMuseBinding) return { ok: false, kind: 'error', text: 'API de Bridge no disponible.' };
+      const out = await this.apiClient.confirmMuseBinding(bindingId, fp);
+      return {
+        ok: true,
+        kind: 'muse_binding_confirmed',
+        binding: out.binding,
+        // El token `agent_token` se entrega una sola vez al propietario para pegarlo en la VM del agente
+        text: [
+          `✓ Doble confirmación OK — Agente "${out.binding.agent_label}" ACTIVO.`,
+          `  Huella term : ${out.binding.terminal_fingerprint}`,
+          `  Huella agt  : ${out.binding.agent_fingerprint}`,
+          `  Token VM    : ${out.agent_token}  (guardalo en la VM del agente; revocarlo lo mata al instante)`,
+        ].join('\n'),
+      };
+    }
+
+    if (sub === 'revocar' || sub === 'revoke') {
+      const bindingId = args[1];
+      if (!bindingId) return { ok: false, kind: 'error', text: 'Uso: /muse revocar <binding_id>' };
+      if (!this.apiClient?.revokeMuseBinding) return { ok: false, kind: 'error', text: 'API de Bridge no disponible.' };
+      const out = await this.apiClient.revokeMuseBinding(bindingId, args.slice(2).join(' ').trim() || 'revoked_from_terminal');
+      return {
+        ok: true,
+        kind: 'muse_binding_revoked',
+        binding: out.binding,
+        token_killed: out.token_killed,
+        text: `✓ Binding ${bindingId} REVOCADO: token eliminado al instante y turnos pendientes vencidos.`,
+      };
+    }
+
+    if (sub === 'estado' || sub === 'status') {
+      if (!this.apiClient?.listMuseBindings) return { ok: false, kind: 'error', text: 'API de Bridge no disponible.' };
+      const res = await this.apiClient.listMuseBindings({ companyId });
+      const list = Array.isArray(res?.bindings) ? res.bindings : [];
+      if (list.length === 0) {
+        return { ok: true, kind: 'muse_status', bindings: [], text: 'Sin agentes Muse vinculados en esta empresa. Usá /muse invitar "<Nombre>".' };
+      }
+      const presEs = { sleeping: 'dormido', awake: 'despierto', working: 'trabajando', degraded: 'degradado' };
+      const lines = list.map((b) => `• [${b.id}] ${b.agent_label} · estado=${b.status} · presencia=${presEs[b.presence_state] || b.presence_state} · huella=${b.terminal_fingerprint}${b.agent_fingerprint ? `↔${b.agent_fingerprint}` : ''}`);
+      return { ok: true, kind: 'muse_status', bindings: list, text: lines.join('\n') };
+    }
+
+    if (sub === 'turno' || sub === 'turn') {
+      const turnId = args[1];
+      if (!turnId || !this.apiClient?.getMuseTurn) return { ok: false, kind: 'error', text: 'Uso: /muse turno <turn_id>' };
+      const res = await this.apiClient.getMuseTurn(turnId);
+      const t = res?.turn;
+      return {
+        ok: true,
+        kind: 'muse_turn_status',
+        turn: t,
+        text: `${formatTurnClocksLine(t)}${t?.reply_content ? `\n${t.reply_content}` : ''}`,
+      };
+    }
+
+    return { ok: false, kind: 'error', text: 'Uso: /muse [invitar "<nombre>" | confirmar <id> <huella> | estado | turno <id> | revocar <id>]' };
+  }
+
+  /**
+   * Envía un turno al agente Muse de confianza cuando está activo en la empresa;
+   * muestra los 3 relojes, evita spinner infinito y cae a vocero provisional `agy` rotulado si Muse está dormido.
+   */
+  async sendMuseTurnWithFallback(text, { binding, maxWaitSec = 6, pollIntervalMs = 250 } = {}) {
+    const companyId = this.state.active_company?.id || binding.company_id;
+    const enq = await this.apiClient.enqueueMuseTurn({
+      bindingId: binding.id,
+      companyId,
+      content: text,
+      maxWaitSec: Math.max(5, Number(maxWaitSec) || 6),
+    });
+    let turn = enq.turn;
+    const deadline = Date.now() + (Math.max(5, Number(maxWaitSec) || 6) * 1000);
+    while (turn && !['replied', 'closed', 'expired'].includes(turn.status) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, pollIntervalMs));
+      const polled = await this.apiClient.getMuseTurn(turn.id);
+      turn = polled?.turn || turn;
+    }
+    if (turn && turn.reply_content) {
+      return {
+        ok: true,
+        responder_kind: turn.responder_kind || 'muse_agent',
+        turn,
+        clocks_line: formatTurnClocksLine(turn),
+        text: `${formatTurnClocksLine(turn)}\n${turn.reply_content}`,
+      };
+    }
+    // Muse dormido o sin respuesta dentro del presupuesto: vocero provisional `agy` rotulado
+    if (this.gateway?.executeThroughPool) {
+      const fallbackExec = await this._executeEmployeeReply({
+        employee: { name: binding.agent_label, default_effort: 'low' },
+        modelKey: this.state.trusted_employee?.model_key || null,
+        prompt: `${PROVISIONAL_AGY_LABEL} Respondé brevemente en español mientras el agente Muse personal despierta:\n${text}`,
+        taskPrefix: 'muse_prov',
+      });
+      if (fallbackExec.ok) {
+        let savedTurn = turn;
+        if (turn?.id && this.apiClient?.recordProvisionalAgyReply) {
+          const prov = await this.apiClient.recordProvisionalAgyReply(turn.id, {
+            content: fallbackExec.text,
+            reason: enq.binding_presence === 'sleeping' ? 'muse_sleeping' : 'muse_timeout',
+          }).catch(() => null);
+          if (prov?.turn) savedTurn = prov.turn;
+        }
+        return {
+          ok: true,
+          responder_kind: 'agy_provisional',
+          provisional_label: PROVISIONAL_AGY_LABEL,
+          turn: savedTurn,
+          clocks_line: formatTurnClocksLine(savedTurn),
+          text: `${PROVISIONAL_AGY_LABEL} ${formatTurnClocksLine(savedTurn)}\n${fallbackExec.text}`,
+        };
+      }
+    }
+    return {
+      ok: false,
+      responder_kind: 'muse_pending',
+      turn,
+      clocks_line: formatTurnClocksLine(turn),
+      text: `${formatTurnClocksLine(turn)}\nEl agente Muse está dormido o no respondió dentro del límite (sin spinner infinito). Consultá luego con /muse turno ${turn?.id || '-'}.`,
     };
   }
 
@@ -1586,6 +1757,14 @@ export class TerminalSessionController {
           return await this._handleCuentas(args);
         } catch (err) {
           return { ok: false, kind: 'error', text: `✗ /cuentas: ${err?.message || String(err)}` };
+        }
+      }
+
+      case 'muse': {
+        try {
+          return await this._handleMuse(args);
+        } catch (err) {
+          return { ok: false, kind: 'error', text: `✗ /muse: ${err?.message || String(err)}` };
         }
       }
 
