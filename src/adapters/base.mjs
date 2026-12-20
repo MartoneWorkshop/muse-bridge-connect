@@ -238,6 +238,8 @@ export function runManagedSubprocess({
   signal = undefined,
   spawnFn = spawn,
   onChild = null,
+  onStdoutLine = null,
+  onStderrLine = null,
 } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
@@ -287,8 +289,38 @@ export function runManagedSubprocess({
     }, timeoutMs);
     timer.unref?.();
 
-    child.stdout?.on('data', (chunk) => { stdout += chunk.toString('utf8'); });
-    child.stderr?.on('data', (chunk) => { stderr += chunk.toString('utf8'); });
+    let stdoutLineBuf = '';
+    let stderrLineBuf = '';
+    child.stdout?.on('data', (chunk) => {
+      const str = chunk.toString('utf8');
+      stdout += str;
+      if (typeof onStdoutLine === 'function') {
+        stdoutLineBuf += str;
+        let nl;
+        while ((nl = stdoutLineBuf.indexOf('\n')) >= 0) {
+          const line = stdoutLineBuf.slice(0, nl).trim();
+          stdoutLineBuf = stdoutLineBuf.slice(nl + 1);
+          if (line) {
+            try { onStdoutLine(line); } catch { /* ignore listener errors */ }
+          }
+        }
+      }
+    });
+    child.stderr?.on('data', (chunk) => {
+      const str = chunk.toString('utf8');
+      stderr += str;
+      if (typeof onStderrLine === 'function') {
+        stderrLineBuf += str;
+        let nl;
+        while ((nl = stderrLineBuf.indexOf('\n')) >= 0) {
+          const line = stderrLineBuf.slice(0, nl).trim();
+          stderrLineBuf = stderrLineBuf.slice(nl + 1);
+          if (line) {
+            try { onStderrLine(line); } catch { /* ignore listener errors */ }
+          }
+        }
+      }
+    });
 
     child.once('error', (err) => {
       if (settled) return;
@@ -301,6 +333,12 @@ export function runManagedSubprocess({
       if (settled) return;
       settled = true;
       cleanup();
+      if (typeof onStdoutLine === 'function' && stdoutLineBuf.trim()) {
+        try { onStdoutLine(stdoutLineBuf.trim()); } catch { /* ignore */ }
+      }
+      if (typeof onStderrLine === 'function' && stderrLineBuf.trim()) {
+        try { onStderrLine(stderrLineBuf.trim()); } catch { /* ignore */ }
+      }
       if (aborted) {
         reject(new GatewayError(ERROR_CODES.PROVIDER_ABORTED, `Subproceso '${bin}' cancelado.`, { status: 499 }));
         return;

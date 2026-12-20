@@ -264,6 +264,20 @@ export class AttachedGatewayClient {
     return res;
   }
 
+  async executeThroughPool(payload = {}) {
+    const res = await ipcHttpRequest({
+      ipcPath: this.ipcPath,
+      origin: this.origin,
+      controlToken: this.controlToken,
+      method: 'POST',
+      pathname: '/api/execute',
+      body: payload,
+      timeoutMs: 120_000,
+    });
+    await this.refresh().catch(() => {});
+    return res?.result ?? res;
+  }
+
   async detach() {
     if (this._timer) {
       clearInterval(this._timer);

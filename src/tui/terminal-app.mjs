@@ -25,6 +25,7 @@ const h = React.createElement;
 
 const MAX_LIVE_SUBAGENTS = 3; // R-COMPACTO §2.0
 const MAX_PICKER_ROWS = 7; // R-COMPACTO §2.0 (≤ 6-8 filas)
+const MAX_COMPLETION_ROWS = 7;
 
 function formatElapsed(startedAt, finishedAt = null) {
   if (!startedAt) return '00:00';
@@ -77,6 +78,8 @@ export function FunctionalTerminalApp({
   onLogin = null,
   onConnect = null,
   autoStartLogin = true,
+  updateCheckPromise = null,
+  initialUpdateNotice = null,
 } = {}) {
   const { exit } = useApp();
   const { stdout } = useStdout();
@@ -113,6 +116,20 @@ export function FunctionalTerminalApp({
   const [approvalMode, setApprovalMode] = useState(() => controller.permissionEngine.approvalMode);
   const [queueItems, setQueueItems] = useState(() => controller.messageQueue.snapshot());
   const [isBusy, setIsBusy] = useState(false);
+  const [updateNotice, setUpdateNotice] = useState(initialUpdateNotice || null);
+
+  useEffect(() => {
+    if (!updateCheckPromise || typeof updateCheckPromise.then !== 'function') return undefined;
+    let alive = true;
+    updateCheckPromise
+      .then((res) => {
+        if (alive && res?.updateAvailable && res?.notice) {
+          setUpdateNotice(String(res.notice));
+        }
+      })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [updateCheckPromise]);
 
   const [gateMode, setGateMode] = useState(initialGate);
   const [loginPrompt, setLoginPrompt] = useState(null);
@@ -213,7 +230,12 @@ export function FunctionalTerminalApp({
   }, []);
 
   const [inputText, setInputText] = useState('');
+  const [compCursor, setCompCursor] = useState(0);
   const [focusMode, setFocusMode] = useState('composer'); // composer | picker | approval | subagents | subagent_view | overlay
+  const updateInput = (nextVal) => {
+    setInputText(nextVal);
+    setCompCursor(0);
+  };
   const [picker, setPicker] = useState(null); // { kind, title, items, cursor, filter }
   const [subCursor, setSubCursor] = useState(0);
   const [inspectedSubId, setInspectedSubId] = useState(null);
@@ -292,20 +314,23 @@ export function FunctionalTerminalApp({
     if (focusMode !== 'composer' || !inputText) return [];
     if (inputText.startsWith('/')) {
       const skills = controller.skillManager ? controller.skillManager.listCatalog() : [];
-      return rankSlashCompletions(inputText, { skills, limit: 6 }).map((it) => ({
+      return rankSlashCompletions(inputText, { skills, limit: 50 }).map((it) => ({
         token: it.name,
         label: `${it.name} — ${it.desc}`,
+        requiresArg: Boolean(it.requiresArg),
       }));
     }
     if (/(?:^|\s)@[^\s]*$/.test(inputText)) {
       return rankAtCompletions(inputText, {
         employees: controller.getAllEmployeesFlat(),
         projectRoot: workspaceContext?.project_root || null,
-        limit: 6,
-      }).map((it) => ({ token: it.token, label: `${it.token} (${it.label})` }));
+        limit: 20,
+      }).map((it) => ({ token: it.token, label: `${it.token} (${it.label})`, requiresArg: false }));
     }
     return [];
   }, [focusMode, inputText, controller, workspaceContext]);
+
+  const safeCompCursor = completions.length > 0 ? Math.min(compCursor, completions.length - 1) : 0;
 
   const executeLine = async (rawLine) => {
     const line = String(rawLine || '').trim();
@@ -333,8 +358,29 @@ export function FunctionalTerminalApp({
         return;
       }
 
+      if (res.kind === 'clear_stream') {
+        setStaticItems([{ id: `boot_header_${Date.now()}`, kind: 'header', text: formatBootHeader(controller.state) }]);
+        return;
+      }
+
+      if (res.kind === 'prefill_composer') {
+        updateInput(res.prefill || '');
+        if (res.text) pushStatic('info', res.text);
+        return;
+      }
+
       if (res.kind === 'open_picker' || (res.picker && Array.isArray(res.items) && res.items.length > 0)) {
-        setPicker({ kind: res.picker, title: res.text.split('\n')[0], items: res.items, cursor: 0, filter: '' });
+        if (['cuentas_menu', 'store_detail', 'admin_users', 'plan_menu'].includes(res.picker) && res.text) {
+          pushStatic('info', res.text);
+        }
+        setPicker({
+          kind: res.picker,
+          title: res.pickerTitle || res.text.split('\n')[0],
+          items: res.items,
+          cursor: 0,
+          filter: '',
+          meta: res,
+        });
         setFocusMode('picker');
         return;
       }
@@ -369,6 +415,10 @@ export function FunctionalTerminalApp({
       return hay.includes(q);
     });
   }, [picker]);
+
+  const safePickerCursor = filteredPickerItems.length > 0
+    ? Math.max(0, Math.min(picker?.cursor || 0, filteredPickerItems.length - 1))
+    : 0;
 
   useInput((input, key) => {
     const ch = String(input || '');
@@ -409,7 +459,7 @@ export function FunctionalTerminalApp({
         return;
       }
       if (inputText.length > 0) {
-        setInputText('');
+        updateInput('');
         setCtrlCPending(false);
         return;
       }
@@ -446,7 +496,7 @@ export function FunctionalTerminalApp({
     if (key.ctrl && lower === 'k') {
       setFocusMode('composer');
       setPicker(null);
-      setInputText('/buscar ');
+      updateInput('/buscar ');
       return;
     }
 
@@ -515,29 +565,127 @@ export function FunctionalTerminalApp({
       return;
     }
 
-    // --- FOCO EN PICKER INLINE CON FILTRO AL TECLEAR ---
+    // --- FOCO EN PICKER INLINE CON FILTRO AL TECLEAR + ↑/↓ + PageUp/PageDown + Ctrl+N/P ---
     if (focusMode === 'picker' && picker) {
       if (key.escape) {
         setPicker(null);
         setFocusMode('composer');
         return;
       }
-      if (key.upArrow && filteredPickerItems.length > 0) {
-        setPicker((p) => (p ? { ...p, cursor: (p.cursor - 1 + filteredPickerItems.length) % filteredPickerItems.length } : null));
+      const isUp = key.upArrow || (key.ctrl && lower === 'p');
+      const isDown = key.downArrow || (key.ctrl && lower === 'n');
+      if (isUp && filteredPickerItems.length > 0) {
+        setPicker((p) => (p ? { ...p, cursor: (safePickerCursor - 1 + filteredPickerItems.length) % filteredPickerItems.length } : null));
         return;
       }
-      if (key.downArrow && filteredPickerItems.length > 0) {
-        setPicker((p) => (p ? { ...p, cursor: (p.cursor + 1) % filteredPickerItems.length } : null));
+      if (isDown && filteredPickerItems.length > 0) {
+        setPicker((p) => (p ? { ...p, cursor: (safePickerCursor + 1) % filteredPickerItems.length } : null));
+        return;
+      }
+      if (key.pageUp && filteredPickerItems.length > 0) {
+        setPicker((p) => (p ? { ...p, cursor: Math.max(0, safePickerCursor - MAX_PICKER_ROWS) } : null));
+        return;
+      }
+      if (key.pageDown && filteredPickerItems.length > 0) {
+        setPicker((p) => (p ? { ...p, cursor: Math.min(filteredPickerItems.length - 1, safePickerCursor + MAX_PICKER_ROWS) } : null));
         return;
       }
       if (key.return) {
-        const chosen = filteredPickerItems[picker.cursor];
+        const chosen = filteredPickerItems[safePickerCursor];
         const kind = picker.kind;
+        const pickerMeta = picker.meta || {};
         setPicker(null);
         setFocusMode('composer');
         if (!chosen) return;
-        if (kind === 'company') executeLine(`/company ${chosen.id}`).catch(() => {});
-        else if (kind === 'model') executeLine(`/model ${chosen.id}`).catch(() => {});
+        if (kind === 'company') {
+          if (chosen.id === '__create_company__') {
+            updateInput('/company nueva "');
+            pushStatic('info', 'Escribí el nombre de la nueva empresa (ej: /company nueva "Mi Empresa" "Sofía") y presioná Enter.');
+          } else {
+            executeLine(`/company ${chosen.id}`).catch(() => {});
+          }
+        } else if (kind === 'mascota') {
+          if (chosen.id === 'create') {
+            updateInput('/mascota empresa "');
+            pushStatic('info', 'Escribí: /mascota empresa "<NombreEmpresa>" "<NombreEmpleado>" y presioná Enter.');
+          } else if (chosen.id === 'set_trusted') {
+            executeLine('/empleados').catch(() => {});
+          } else {
+            executeLine('/mascota help').catch(() => {});
+          }
+        } else if (kind === 'cuentas_menu') {
+          const accs = Array.isArray(pickerMeta.accounts) ? pickerMeta.accounts : [];
+          if (chosen.id === 'connect_auto') {
+            executeLine('/cuentas conectar auto').catch(() => {});
+          } else if (chosen.id === 'connect_manual') {
+            updateInput('/cuentas conectar ');
+            pushStatic('info', 'Escribí el nombre o ruta del perfil agy (ej: /cuentas conectar mi_perfil) y presioná Enter.');
+          } else if (chosen.id === 'refresh') {
+            executeLine('/cuentas refrescar').catch(() => {});
+          } else if (chosen.id === 'activate') {
+            setPicker({
+              kind: 'cuentas_select',
+              title: 'Elegí la cuenta activa',
+              items: accs.map((a) => ({
+                id: a.label || a.id,
+                label: `${a.is_active ? '★ ' : ''}${a.provider}:${a.label || a.id}`,
+                meta: a.health_status || 'healthy',
+              })),
+              cursor: 0,
+              filter: '',
+            });
+            setFocusMode('picker');
+          } else if (chosen.id === 'remove') {
+            setPicker({
+              kind: 'cuentas_remove',
+              title: 'Elegí la cuenta a quitar del pool',
+              items: accs.map((a) => ({
+                id: a.label || a.id,
+                label: `${a.provider}:${a.label || a.id}`,
+                meta: a.is_active ? 'activa' : (a.health_status || 'ok'),
+              })),
+              cursor: 0,
+              filter: '',
+            });
+            setFocusMode('picker');
+          } else if (chosen.id === 'toggle_policy') {
+            const cur = pickerMeta.report?.failover_policy || 'auto';
+            executeLine(`/cuentas modo ${cur === 'ask' ? 'auto' : 'pedir'}`).catch(() => {});
+          } else if (chosen.id === 'clear_cooldown') {
+            executeLine('/cuentas limpiar').catch(() => {});
+          }
+        } else if (kind === 'cuentas_select') {
+          executeLine(`/cuentas activar ${chosen.id}`).catch(() => {});
+        } else if (kind === 'cuentas_remove') {
+          executeLine(`/cuentas quitar ${chosen.id}`).catch(() => {});
+        } else if (kind === 'plan_menu') {
+          if (chosen.id === 'on') executeLine('/plan on').catch(() => {});
+          else if (chosen.id === 'off') executeLine('/plan off').catch(() => {});
+          else if (chosen.id === 'ask') {
+            updateInput('/plan ');
+            pushStatic('info', 'Escribí tu pregunta después de /plan y presioná Enter.');
+          } else if (chosen.id === 'explain') {
+            pushStatic('info', 'Modo Plan bloquea ediciones de archivos y comandos shell para que el empleado analice y arme un plan paso a paso antes de cambiar nada. Activá con /plan on y salí con /plan off.');
+          }
+        } else if (kind === 'admin_menu') {
+          executeLine(`/admin ${chosen.id}`).catch(() => {});
+        } else if (kind === 'admin_users') {
+          const [action, uid] = String(chosen.id || '').split(':');
+          if (action === 'approve' && uid) executeLine(`/admin aprobar ${uid}`).catch(() => {});
+          else if (action === 'reject' && uid) executeLine(`/admin rechazar ${uid}`).catch(() => {});
+        } else if (kind === 'store_list') {
+          executeLine(`/find-skills ver ${chosen.id}`).catch(() => {});
+        } else if (kind === 'store_detail') {
+          if (chosen.id === 'back_search') {
+            executeLine('/find-skills').catch(() => {});
+          } else if (String(chosen.id).startsWith('view_md:')) {
+            const md = String(pickerMeta.skillMd || '').trim();
+            pushStatic('info', md ? md.slice(0, 4000) : 'Esta skill no incluyó vista previa de SKILL.md.');
+          } else if (String(chosen.id).startsWith('install:')) {
+            const [, scope, slug] = String(chosen.id).split(':');
+            executeLine(`/find-skills instalar ${slug} ${scope}`).catch(() => {});
+          }
+        } else if (kind === 'model') executeLine(`/model ${chosen.id}`).catch(() => {});
         else if (kind === 'approvals') setFocusMode('approval');
         else if (kind === 'employees') executeLine(`/empleados ${chosen.id}`).catch(() => {});
         else if (kind === 'diff') executeLine(`/diff ${chosen.id}`).catch(() => {});
@@ -603,17 +751,37 @@ export function FunctionalTerminalApp({
         pushStatic('warn', `⛔ Cancelado (Esc)${res.cancelledApprovals.length ? ` · aprobaciones cerradas: ${res.cancelledApprovals.length}` : ''}`);
         setIsBusy(false);
       } else if (inputText) {
-        setInputText('');
+        updateInput('');
       }
       return;
     }
 
+    if ((key.downArrow || (key.ctrl && lower === 'n')) && completions.length > 0) {
+      setCompCursor((safeCompCursor + 1) % completions.length);
+      return;
+    }
+
+    if ((key.upArrow || (key.ctrl && lower === 'p')) && completions.length > 0) {
+      setCompCursor((safeCompCursor - 1 + completions.length) % completions.length);
+      return;
+    }
+
+    if (key.pageDown && completions.length > 0) {
+      setCompCursor(Math.min(completions.length - 1, safeCompCursor + MAX_COMPLETION_ROWS));
+      return;
+    }
+
+    if (key.pageUp && completions.length > 0) {
+      setCompCursor(Math.max(0, safeCompCursor - MAX_COMPLETION_ROWS));
+      return;
+    }
+
     if (key.tab && completions.length > 0) {
-      const top = completions[0];
+      const sel = completions[safeCompCursor] || completions[0];
       if (inputText.startsWith('/')) {
-        setInputText(`${top.token} `);
+        updateInput(`${sel.token} `);
       } else {
-        setInputText(inputText.replace(/@[^\s]*$/, `${top.token} `));
+        updateInput(inputText.replace(/@[^\s]*$/, `${sel.token} `));
       }
       return;
     }
@@ -621,26 +789,43 @@ export function FunctionalTerminalApp({
     // Flecha arriba con cola encolada y composer vacío → extrae último mensaje encolado para editar
     if (key.upArrow && inputText.length === 0 && queueItems.length > 0) {
       const pulled = controller.messageQueue.pullForEdit();
-      if (pulled) setInputText(pulled.text);
+      if (pulled) updateInput(pulled.text);
       return;
     }
 
     if (key.return) {
-      const line = inputText.trim();
-      setInputText('');
-      if (line) {
-        executeLine(line).catch((err) => pushStatic('error', `✗ ${err.message}`));
+      const rawTrim = inputText.trim();
+      if (rawTrim.startsWith('/') && !/\s/.test(rawTrim) && !rawTrim.slice(1).includes('/') && completions.length > 0) {
+        const sel = completions[safeCompCursor] || completions[0];
+        const exactTyped = rawTrim.toLowerCase() === sel.token.toLowerCase();
+        if (!exactTyped) {
+          if (sel.requiresArg) {
+            updateInput(`${sel.token} `);
+          } else {
+            updateInput('');
+            executeLine(sel.token).catch((err) => pushStatic('error', `✗ ${err.message}`));
+          }
+          return;
+        }
+        if (sel.requiresArg) {
+          updateInput(`${sel.token} `);
+          return;
+        }
+      }
+      updateInput('');
+      if (rawTrim) {
+        executeLine(rawTrim).catch((err) => pushStatic('error', `✗ ${err.message}`));
       }
       return;
     }
 
     if (key.backspace || key.delete) {
-      setInputText((prev) => prev.slice(0, -1));
+      updateInput(inputText.slice(0, -1));
       return;
     }
 
     if (ch && !key.ctrl && !key.meta) {
-      setInputText((prev) => prev + ch);
+      updateInput(inputText + ch);
     }
   });
 
@@ -820,36 +1005,69 @@ export function FunctionalTerminalApp({
         ))
       : null,
 
-    // 2e. Cola client-side editable (0 líneas si vacía)
+    // 2e. Aviso discreto de actualización disponible (0 líneas si no hay)
+    updateNotice
+      ? h(Text, { color: c('yellow'), wrap: 'truncate-end' }, `↑ ${updateNotice}`)
+      : null,
+
+    // 2e2. Indicador mientras el empleado responde en vivo (0 líneas en reposo)
+    isBusy
+      ? h(Text, { color: c('cyan'), dimColor: true, wrap: 'truncate-end' }, `⏳ ${trusted?.name || 'INAGATE'} pensando… [Esc cancelar]`)
+      : null,
+
+    // 2f. Cola client-side editable (0 líneas si vacía)
     queueItems.length > 0
       ? h(Text, { color: c('cyan'), dimColor: true, wrap: 'truncate-end' }, `⏱ Cola(${queueItems.length}): "${queueItems[0].text}" [↑ editar]`)
       : null,
 
-    // 2f. Picker inline compacto con filtro al teclear (0 líneas si cerrado; ≤ 7 filas)
+    // 2g. Picker inline compacto con filtro al teclear y scroll real (0 líneas si cerrado; ≤ 7 filas)
     focusMode === 'picker' && picker
-      ? h(
-        Box,
-        { flexDirection: 'column' },
-        h(Text, { color: c('magenta'), bold: true, wrap: 'truncate-end' }, `▸ ${picker.title}${picker.filter ? ` [filtro: ${picker.filter}]` : ''} (↑/↓ Enter Esc)`),
-        filteredPickerItems.slice(0, MAX_PICKER_ROWS).map((it, idx) =>
-          h(
-            Text,
-            { key: it.id || String(idx), color: idx === picker.cursor ? c('cyan') : undefined, bold: idx === picker.cursor, wrap: 'truncate-end' },
-            `${idx === picker.cursor ? '❯ ' : '  '}${it.label || it.summary}${it.meta ? ` (${it.meta})` : ''}`
-          )
-        )
-      )
+      ? (() => {
+        const total = filteredPickerItems.length;
+        const startIdx = Math.max(0, Math.min(safePickerCursor - Math.floor(MAX_PICKER_ROWS / 2), Math.max(0, total - MAX_PICKER_ROWS)));
+        const visible = filteredPickerItems.slice(startIdx, startIdx + MAX_PICKER_ROWS);
+        const scrollInfo = total > MAX_PICKER_ROWS ? ` [${startIdx + 1}-${startIdx + visible.length}/${total}]` : '';
+        return h(
+          Box,
+          { flexDirection: 'column' },
+          h(Text, { color: c('magenta'), bold: true, wrap: 'truncate-end' }, `▸ ${picker.title}${picker.filter ? ` [filtro: ${picker.filter}]` : ''}${scrollInfo} (↑/↓ PgUp/Dn Enter Esc)`),
+          visible.length === 0
+            ? h(Text, { dimColor: true }, '  (sin coincidencias)')
+            : visible.map((it, idx) => {
+              const realIdx = startIdx + idx;
+              const selected = realIdx === safePickerCursor;
+              return h(
+                Text,
+                { key: it.id || String(realIdx), color: selected ? c('cyan') : undefined, bold: selected, wrap: 'truncate-end' },
+                `${selected ? '❯ ' : '  '}${it.label || it.summary}${it.meta ? ` (${it.meta})` : ''}`
+              );
+            })
+        );
+      })()
       : null,
 
-    // 2g. Autocompletado `/` o `@` en vivo (0 líneas si vacío)
+    // 2g. Autocompletado `/` o `@` en vivo con navegación ↑/↓ + scroll + Enter/Tab estilo agy
     completions.length > 0
-      ? h(
-        Box,
-        { flexDirection: 'column' },
-        completions.map((comp, idx) =>
-          h(Text, { key: comp.token, color: idx === 0 ? c('cyan') : undefined, dimColor: idx > 0, wrap: 'truncate-end' }, `  ${comp.label}`)
-        )
-      )
+      ? (() => {
+        const total = completions.length;
+        const startIdx = Math.max(0, Math.min(safeCompCursor - Math.floor(MAX_COMPLETION_ROWS / 2), Math.max(0, total - MAX_COMPLETION_ROWS)));
+        const visible = completions.slice(startIdx, startIdx + MAX_COMPLETION_ROWS);
+        const scrollTag = total > MAX_COMPLETION_ROWS ? ` [${startIdx + 1}-${startIdx + visible.length}/${total}]` : '';
+        return h(
+          Box,
+          { flexDirection: 'column' },
+          visible.map((comp, idx) => {
+            const realIdx = startIdx + idx;
+            const selected = realIdx === safeCompCursor;
+            return h(
+              Text,
+              { key: comp.token, color: selected ? c('cyan') : undefined, bold: selected, dimColor: !selected, wrap: 'truncate-end' },
+              `${selected ? '❯ ' : '  '}${comp.label}`
+            );
+          }),
+          h(Text, { dimColor: true, wrap: 'truncate-end' }, `  ↑/↓ elegir · Tab completar · Enter aceptar${scrollTag}`)
+        );
+      })()
       : null,
 
     // 3. CHROME FIJO EN REPOSO = EXACTAMENTE 3 LÍNEAS (R-COMPACTO §2.0)

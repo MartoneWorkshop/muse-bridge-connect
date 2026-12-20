@@ -17,49 +17,44 @@ import { PermissionEngine } from './permissions.mjs';
 import { ClientMessageQueue } from './queue-steer.mjs';
 import { listWorkspaceFiles, saveWorkspaceCompanyMemory } from '../workspace/tree.mjs';
 import { formatAccountsCompactReport } from '../gateway/agy-profiles.mjs';
+import { inferProviderFromModelKey } from '../gateway/orchestrator.mjs';
 
 export const SLASH_COMMAND_CATALOG = Object.freeze([
   // Huecos de primera clase + Mascota
-  { name: 'company', cat: 'A/C', usage: '/company [nombre|id | default|pin [nombre|id]]', desc: 'Cambiar empresa activa (selector estilo /model) o fijar predeterminada' },
+  { name: 'company', cat: 'A/C', usage: '/company [nombre|id | nueva <nombre> [empleado] | default|pin [nombre|id]]', desc: 'Cambiar, crear empresa nueva o fijar predeterminada' },
   { name: 'model', cat: 'A/C', usage: '/model [modelo [effort] | <modelo> <prompt>]', desc: 'Cambiar modelo del empleado de confianza o correr 1 turno' },
   { name: 'empleados', cat: 'C', usage: '/empleados [modelo <emp> <modelo> | confianza <emp> | nuevo <nombre>]', desc: 'Ver empleados por departamento, cambiar modelo o designar confianza' },
-  { name: 'mascota', cat: 'A', usage: '/mascota [empresa <nombre> [empleado] | confianza <nombre> | auditar]', desc: 'Mascota Guía (vía prioritaria para crear empresa y empleado de confianza)' },
+  { name: 'mascota', cat: 'A', usage: '/mascota [empresa "<nombre>" ["empleado"] | help]', desc: 'Mascota Guía (crear empresa y empleado de confianza)' },
 
   // Trabajo diario sobre árbol de trabajo (T9)
   { name: 'diff', cat: 'A', usage: '/diff [turno | git | <archivo>]', desc: 'Ver diffs del turno actual o working tree sin commitear' },
-  { name: 'plan', cat: 'A', usage: '/plan [mensaje | off]', desc: 'Modo planificación solo-lectura determinista' },
+  { name: 'plan', cat: 'A', usage: '/plan [mensaje | off]', desc: 'Menú guiado y modo planificación solo-lectura' },
   { name: 'context', cat: 'D', usage: '/context', desc: 'Desglose de contexto cargado (AGENTS.md, skills, tools, historial)' },
   { name: 'resume', cat: 'A', usage: '/resume [checkpoint_id]', desc: 'Reanudar conversación o checkpoint guardado' },
   { name: 'rewind', cat: 'A', usage: '/rewind [pasos]', desc: 'Rebobinar conversación al checkpoint previo' },
-  { name: 'btw', cat: 'A', usage: '/btw <pregunta>', desc: 'Pregunta lateral efímera sin ensuciar el hilo principal' },
+  { name: 'btw', cat: 'A', requiresArg: true, usage: '/btw <pregunta>', desc: 'Pregunta lateral efímera sin ensuciar el hilo principal' },
 
-  // Categoría A — Chat, canales, pines, búsqueda
+  // Categoría A — Chat, canales y búsqueda
   { name: 'canal', cat: 'A', usage: '/canal [lista | nuevo <nombre> | <canal>]', desc: 'Cambiar o crear canal en la empresa activa' },
-  { name: 'memo', cat: 'A', usage: '/memo <texto>', desc: 'Publicar memo estructurado' },
-  { name: 'pins', cat: 'A', usage: '/pins [fijar <msg_id>]', desc: 'Listar mensajes fijados o fijar un mensaje' },
-  { name: 'buscar', cat: 'A', usage: '/buscar <consulta>', desc: 'Búsqueda global (atajo Ctrl+K)' },
+  { name: 'buscar', cat: 'A', requiresArg: true, usage: '/buscar <consulta>', desc: 'Búsqueda global (atajo Ctrl+K)' },
 
-  // Categoría B — Bandejas unificadas (fusionando redundancias)
+  // Categoría B — Bandejas y Tienda de Skills
   { name: 'aprobar', cat: 'B', usage: '/aprobar [lista | ver <id> | ok <id> | no <id>]', desc: 'Bandeja individual unificada de aprobaciones (Web↔Terminal)' },
-  { name: 'tareas', cat: 'B', usage: '/tareas [activas | todas | detener <id>]', desc: 'Bandeja de tareas y kill-switch individual (<3s)' },
-  { name: 'informes', cat: 'B/D', usage: '/informes [filtro | leer <id> | exportar <id>]', desc: 'Bandeja única de Archiveros y Reportes' },
-  { name: 'skills', cat: 'B/C', usage: '/skills [buscar <q> | instalar <slug> | import <ruta> | reload | publicar]', desc: 'Skills locales (.agents/.inagate) + Tienda + import validado G1–G6' },
-  { name: 'bugs', cat: 'B', usage: '/bugs', desc: 'Bandeja de reportes de bugs' },
-  { name: 'bug', cat: 'B', usage: '/bug <descripción>', desc: 'Reportar bug desde el chat con contexto automático' },
+  { name: 'tareas', cat: 'B', usage: '/tareas [activas | todas | detener <id>]', desc: 'Bandeja real de tareas (Bridge + local) y kill-switch' },
+  { name: 'skills', cat: 'B/C', usage: '/skills [buscar <q> | instalar <slug> [scope] | import <ruta> | reload]', desc: 'Skills locales (.agents/.inagate) + Tienda + import validado G1–G6' },
+  { name: 'find-skills', cat: 'B', usage: '/find-skills [buscar <q> | ver <slug> | instalar <slug> [project|user|company]]', desc: 'Tienda de skills: buscar, ver SKILL.md e instalar por alcance' },
 
   // Categoría C — Cuenta, administración y emergencia
-  { name: 'cuentas', cat: 'C', usage: '/cuentas [refrescar | conectar <perfil|auto> [etiqueta] | activar <cuenta> | modo auto|pedir | quitar <cuenta> | limpiar [cuenta]]', desc: 'Pool de cuentas agy: cuota restante, activa, renovación y switch auto/pedir OK' },
-  { name: 'cuenta', cat: 'C', usage: '/cuenta', desc: 'Ver cuenta activa, dispositivo emparejado y pool' },
+  { name: 'cuentas', cat: 'C', usage: '/cuentas [conectar | refrescar | activar | modo auto|pedir | quitar | limpiar]', desc: 'Menú guiado y pool de cuentas (cuota, switch auto/pedir OK)' },
+  { name: 'cuenta', cat: 'C', usage: '/cuenta', desc: 'Ver usuario actual, rol y resumen del pool de cuentas' },
   { name: 'reconectar', cat: 'C', usage: '/reconectar', desc: 'Reconectar enlace WebSocket v2 al Bridge' },
-  { name: 'admin', cat: 'C', usage: '/admin <usuarios|sesiones|permisos|auditoria>', desc: 'Administración de plataforma (solo rol admin)' },
+  { name: 'admin', cat: 'C', usage: '/admin [usuarios|proyectos|sesiones|permisos|auditoria]', desc: 'Panel real de administración (solo rol admin)' },
   { name: 'pausa', cat: 'C', usage: '/pausa [on|off]', desc: 'Pausa global de emergencia (poller_governance Web↔Terminal)' },
 
-  // Categoría D — Lectura de estado, actividad, cuotas/uso y logs bajo demanda
-  { name: 'estado', cat: 'D', usage: '/estado', desc: 'Estado general, empresa, empleado de confianza y KPIs' },
-  { name: 'actividad', cat: 'D', usage: '/actividad', desc: 'Feed unificado de actividad operativa' },
-  { name: 'cuotas', cat: 'D', usage: '/cuotas', desc: 'Estado saludable/cooldown del pool de cuentas (privado del humano)' },
+  // Categoría D — Lectura de uso y logs bajo demanda
   { name: 'uso', cat: 'D', usage: '/uso (alias /usage)', desc: 'Telemetría de consumo: suscripciones ($0 API) vs API por uso' },
-  { name: 'logs', cat: 'D', usage: '/logs <run_id>', desc: 'Tail de logs bajo demanda desde OutputRing local' },
+  { name: 'logs', cat: 'D', requiresArg: true, usage: '/logs <run_id>', desc: 'Tail de logs bajo demanda desde OutputRing local' },
+  { name: 'limpiar', cat: 'D', usage: '/limpiar (alias /clear)', desc: 'Limpiar historial visible de la pantalla' },
   { name: 'salir', cat: 'D', usage: '/salir', desc: 'Cerrar esta sesión de terminal limpiamente' },
   { name: 'help', cat: 'D', usage: '/help', desc: 'Mostrar todos los comandos disponibles por categoría A–D' },
 ]);
@@ -68,6 +63,7 @@ const SLASH_ALIASES = Object.freeze({
   usage: 'uso',
   exit: 'salir',
   quit: 'salir',
+  clear: 'limpiar',
 });
 
 /**
@@ -101,10 +97,10 @@ export function rankSlashCompletions(rawText, { skills = [], limit = 8 } = {}) {
   if (!s.startsWith('/') || /\s/.test(s) || s.slice(1).includes('/')) return [];
   const q = s.slice(1).toLowerCase();
   const entries = [
-    ...SLASH_COMMAND_CATALOG.map((c) => ({ name: `/${c.name}`, label: c.name, desc: c.desc, kind: 'command' })),
+    ...SLASH_COMMAND_CATALOG.map((c) => ({ name: `/${c.name}`, label: c.name, desc: c.desc, kind: 'command', requiresArg: Boolean(c.requiresArg) })),
     ...skills
       .filter((sk) => sk && sk.user_invocable !== false)
-      .map((sk) => ({ name: `/${sk.name}`, label: sk.name, desc: sk.description || 'skill local', kind: 'skill' })),
+      .map((sk) => ({ name: `/${sk.name}`, label: sk.name, desc: sk.description || 'skill local', kind: 'skill', requiresArg: false })),
   ];
   const prefix = [];
   const substr = [];
@@ -211,6 +207,15 @@ export class TerminalSessionController {
     const activeCompany = authRequired ? null : (ws.active_company || companies.find((c) => c.is_default) || companies[0] || null);
     const trustedEmployee = authRequired ? null : (ws.trusted_employee || null);
     const fallbackMode = authRequired ? false : !trustedEmployee;
+    const rawModels = authRequired ? [] : (Array.isArray(ws.catalog_models) ? ws.catalog_models : []);
+    const seenModels = new Set();
+    const dedupedModels = [];
+    for (const m of rawModels) {
+      const key = String(m?.model_key || '').trim();
+      if (!key || seenModels.has(key)) continue;
+      seenModels.add(key);
+      dedupedModels.push(m);
+    }
     return {
       user: ws.user || { id: 'local', name: 'Usuario', role: 'user', default_company_id: null },
       auth_required: authRequired,
@@ -223,7 +228,7 @@ export class TerminalSessionController {
         ? 'Sin empleado de confianza en esta empresa: operando en modo directo sin delegación. Ejecutá /mascota para crear uno o /empleados confianza <nombre>.'
         : null,
       employees_by_department: authRequired ? [] : (Array.isArray(ws.employees_by_department) ? ws.employees_by_department : []),
-      catalog_models: authRequired ? [] : (Array.isArray(ws.catalog_models) ? ws.catalog_models : []),
+      catalog_models: dedupedModels,
       pending_approvals: authRequired ? [] : (Array.isArray(ws.pending_approvals) ? ws.pending_approvals : []),
     };
   }
@@ -246,8 +251,110 @@ export class TerminalSessionController {
     return null;
   }
 
+  _buildEmployeePrompt({ employee, history = [], userText, runtimeCtx = null, planMode = false }) {
+    const coName = this.state.active_company?.name || 'INAGATE';
+    const lines = [
+      `Sos ${employee?.name || 'Asistente'}, empleado de confianza de la empresa "${coName}" en INAGATE.`,
+    ];
+    if (employee?.role_title) lines.push(`Rol: ${employee.role_title}`);
+    if (employee?.summary) lines.push(`Resumen: ${employee.summary}`);
+    if (employee?.base_context) lines.push(`Contexto base: ${String(employee.base_context).slice(0, 1500)}`);
+    if (employee?.doctrine) lines.push(`Doctrina: ${String(employee.doctrine).slice(0, 1000)}`);
+    if (runtimeCtx) lines.push(runtimeCtx);
+    const agentsText = this.workspaceContext?.instructions?.combined_text;
+    if (agentsText) lines.push(`Instrucciones del repo (AGENTS.md):\n${String(agentsText).slice(0, 2500)}`);
+    if (planMode) {
+      lines.push('MODO PLAN (SOLO LECTURA): No propongas ni ejecutes escrituras ni comandos destructivos. Respondé con análisis y plan claro paso a paso en español.');
+    }
+    lines.push('Respondé en español, de forma directa, útil y concisa.');
+    const recent = (Array.isArray(history) && history.length > 0 ? history : this.messages).slice(-8);
+    if (recent.length > 0) {
+      lines.push('--- Historial reciente ---');
+      for (const m of recent) {
+        const who = m.sender_type === 'employee' || m.role === 'assistant' ? (employee?.name || 'Empleado') : 'Usuario';
+        const body = String(m.content || m.body || m.text || '').slice(0, 800);
+        if (body) lines.push(`${who}: ${body}`);
+      }
+      lines.push('--- Mensaje actual ---');
+    }
+    lines.push(`Usuario: ${userText}`);
+    return lines.join('\n');
+  }
+
+  _pickExecutionProvider(modelKey) {
+    const preferred = inferProviderFromModelKey(modelKey);
+    const ownerId = this.state.user?.id && this.state.user.id !== 'local' ? this.state.user.id : 'local';
+    const pool = this.gateway?.accountPool;
+    if (!pool) {
+      // Cliente adjunto o gateway sin pool local en memoria: delegar al gateway
+      const snapAccounts = this.gateway?.getStateSnapshot?.()?.accounts || [];
+      if (this.gateway?.isAttachedClient) {
+        if (snapAccounts.length === 0) return { provider: null, reason: 'no_accounts' };
+        const hasPref = snapAccounts.some((a) => a.provider === preferred);
+        return { provider: hasPref ? preferred : snapAccounts[0].provider, ownerId };
+      }
+      return { provider: null, reason: 'no_accounts' };
+    }
+    const allAccounts = pool.getSnapshot();
+    if (allAccounts.length === 0) return { provider: null, reason: 'no_accounts' };
+    const prefEligible = pool.getEligibleAccounts({ ownerId, provider: preferred });
+    if (prefEligible.length > 0) return { provider: preferred, ownerId };
+    // Fallback por ownerId='local' si el pool se guardó bajo local
+    const prefLocal = pool.getEligibleAccounts({ ownerId: 'local', provider: preferred });
+    if (prefLocal.length > 0) return { provider: preferred, ownerId: 'local' };
+    // Subscription-First: preferir antigravity si hay cuenta viva, luego cualquier proveedor conectado
+    const order = ['antigravity', ...new Set(allAccounts.map((a) => a.provider))];
+    for (const p of order) {
+      if (pool.getEligibleAccounts({ ownerId, provider: p }).length > 0) return { provider: p, ownerId };
+      if (pool.getEligibleAccounts({ ownerId: 'local', provider: p }).length > 0) return { provider: p, ownerId: 'local' };
+    }
+    return { provider: null, reason: 'all_accounts_exhausted' };
+  }
+
+  async _executeEmployeeReply({ employee, modelKey, prompt, taskPrefix = 'chat' }) {
+    if (!this.gateway?.executeThroughPool) {
+      return { ok: false, reason: 'no_gateway', text: 'Gateway local no disponible para ejecutar la respuesta. Revisá `inagate doctor`.' };
+    }
+    const picked = this._pickExecutionProvider(modelKey);
+    if (!picked.provider) {
+      if (picked.reason === 'all_accounts_exhausted') {
+        return {
+          ok: false,
+          reason: 'all_accounts_exhausted',
+          text: 'Todas tus cuentas conectadas están sin cuota o en cooldown. Abrí /cuentas para revisar renovación o conectar otra cuenta.',
+        };
+      }
+      return {
+        ok: false,
+        reason: 'no_accounts',
+        text: 'No hay ninguna cuenta de modelo conectada todavía para que el empleado responda. Ejecutá /cuentas para conectar una cuenta (por ej. agy) y volvé a escribir.',
+      };
+    }
+    try {
+      const taskId = `${taskPrefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+      const res = await this.gateway.executeThroughPool({
+        taskId,
+        ownerId: picked.ownerId || 'local',
+        provider: picked.provider,
+        model: modelKey || undefined,
+        effort: employee?.default_effort || undefined,
+        prompt,
+        cwd: this.workspaceContext?.project_root || process.cwd(),
+      });
+      const text = String(res?.text || '').trim();
+      if (!text) {
+        return { ok: false, reason: 'empty_reply', text: `El proveedor (${picked.provider}) devolvió una respuesta vacía. Revisá /cuentas o /logs ${taskId}.` };
+      }
+      return { ok: true, provider: picked.provider, text };
+    } catch (err) {
+      return { ok: false, reason: 'exec_error', text: `No se pudo generar la respuesta (${picked.provider}): ${err?.message || String(err)}. Revisá /cuentas.` };
+    }
+  }
+
   /**
    * Envío de chat libre al empleado de confianza (o fallback claro sin delegación si no existe).
+   * Registra turnos en `scope_conversations` (`POST /api/terminal/chat`) y ejecuta respuesta REAL
+   * localmente vía `gateway.executeThroughPool(...)` (Subscription-First).
    */
   async handleChatMessage(text, { modelOverride = null, ephemeralBtw = false } = {}) {
     const clean = String(text || '').trim();
@@ -262,6 +369,7 @@ export class TerminalSessionController {
     if (atEmpMatch) {
       const targetEmp = this.findEmployee(atEmpMatch[1]);
       if (targetEmp) {
+        const directBody = atEmpMatch[2].trim();
         const directMsg = {
           id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           sender: 'Tú',
@@ -271,19 +379,32 @@ export class TerminalSessionController {
           ts: new Date().toISOString(),
         };
         if (!ephemeralBtw) this.messages.push(directMsg);
+        const prompt = this._buildEmployeePrompt({
+          employee: targetEmp,
+          history: [],
+          userText: directBody,
+          runtimeCtx,
+          planMode: this.permissionEngine.isPlanMode(),
+        });
+        const execRes = await this._executeEmployeeReply({
+          employee: targetEmp,
+          modelKey: modelOverride || targetEmp.model_key,
+          prompt,
+          taskPrefix: 'direct',
+        });
         const reply = {
           id: `msg_${Date.now()}_dir`,
           sender: `${targetEmp.name} (directo)`,
           employee_id: targetEmp.id,
-          model_key: targetEmp.model_key,
-          role: 'assistant',
+          model_key: modelOverride || targetEmp.model_key,
+          role: execRes.ok ? 'assistant' : 'system',
           channel: this.activeChannel,
           delegation_allowed: false,
-          text: `[${targetEmp.name} · ${targetEmp.model_key || 'default'}] Recibido directo: "${atEmpMatch[2].slice(0, 100)}"`,
+          text: execRes.text,
           ts: new Date().toISOString(),
         };
         if (!ephemeralBtw) this.messages.push(reply);
-        return { ok: true, kind: 'direct_employee_reply', employee: targetEmp, message: reply, text: reply.text };
+        return { ok: execRes.ok, kind: 'direct_employee_reply', employee: targetEmp, message: reply, text: reply.text };
       }
     }
 
@@ -317,10 +438,40 @@ export class TerminalSessionController {
 
     const trusted = this.state.trusted_employee;
     const effectiveModel = modelOverride || trusted.model_key;
+    const companyId = this.state.active_company?.id;
     let replyText = null;
-    if (this.apiClient?.sendChatTurn) {
+    let conversationId = null;
+    let persona = trusted;
+    let history = [];
+    let execOk = true;
+    let execReason = null;
+
+    if (this.apiClient?.sendTerminalChat && companyId && !ephemeralBtw) {
+      try {
+        const apiRes = await this.apiClient.sendTerminalChat({
+          companyId,
+          employeeId: trusted.id,
+          senderType: 'human',
+          content: promptWithBang,
+          metadata: {
+            channel: this.activeChannel,
+            model_key: effectiveModel,
+            source: 'terminal_t10',
+            runtime_context: runtimeCtx,
+            workspace_root: this.workspaceContext?.project_root || null,
+          },
+        });
+        conversationId = apiRes?.conversation_id || null;
+        if (apiRes?.employee) persona = { ...trusted, ...apiRes.employee };
+        if (Array.isArray(apiRes?.history)) history = apiRes.history;
+        if (apiRes?.reply || apiRes?.text) replyText = apiRes.reply || apiRes.text;
+      } catch (err) {
+        // No bloquear ejecución local si staging todavía está reconectando
+        this.activity.push({ type: 'chat_sync_warn', text: err?.message || String(err), ts: new Date().toISOString() });
+      }
+    } else if (this.apiClient?.sendChatTurn && companyId) {
       const apiRes = await this.apiClient.sendChatTurn({
-        companyId: this.state.active_company?.id,
+        companyId,
         employeeId: trusted.id,
         modelKey: effectiveModel,
         channel: this.activeChannel,
@@ -330,20 +481,64 @@ export class TerminalSessionController {
       });
       replyText = apiRes?.reply || apiRes?.text || null;
     }
-    const planTag = this.permissionEngine.isPlanMode() ? ' [PLAN solo-lectura]' : '';
+
+    if (!replyText) {
+      const fullPrompt = this._buildEmployeePrompt({
+        employee: persona,
+        history,
+        userText: promptWithBang,
+        runtimeCtx,
+        planMode: this.permissionEngine.isPlanMode(),
+      });
+      const execRes = await this._executeEmployeeReply({
+        employee: persona,
+        modelKey: effectiveModel,
+        prompt: fullPrompt,
+        taskPrefix: ephemeralBtw ? 'btw' : 'chat',
+      });
+      replyText = execRes.text;
+      execOk = execRes.ok;
+      execReason = execRes.reason || null;
+    }
+
+    if (execOk && this.apiClient?.sendTerminalChat && companyId && !ephemeralBtw && replyText) {
+      await this.apiClient.sendTerminalChat({
+        companyId,
+        employeeId: trusted.id,
+        senderType: 'employee',
+        content: replyText,
+        metadata: {
+          channel: this.activeChannel,
+          model_key: effectiveModel,
+          conversation_id: conversationId,
+          source: 'terminal_t10',
+        },
+      }).catch(() => {});
+    }
+
     const reply = {
       id: `msg_${Date.now()}_emp`,
       sender: ephemeralBtw ? `${trusted.name} (btw)` : trusted.name,
       employee_id: trusted.id,
       model_key: effectiveModel,
-      role: 'assistant',
+      role: execOk ? 'assistant' : 'system',
+      fallback: !execOk,
+      reason: execReason,
       channel: this.activeChannel,
-      delegation_allowed: !this.permissionEngine.isPlanMode(),
-      text: replyText || `[${trusted.name} · ${effectiveModel || 'modelo default'}${planTag}] En curso sobre "${clean.slice(0, 100)}"`,
+      delegation_allowed: execOk && !this.permissionEngine.isPlanMode(),
+      text: replyText,
       ts: new Date().toISOString(),
     };
     if (!ephemeralBtw) this.messages.push(reply);
-    return { ok: true, kind: ephemeralBtw ? 'btw_reply' : 'chat_reply', delegation_allowed: reply.delegation_allowed, message: reply, text: reply.text };
+    return {
+      ok: execOk,
+      kind: ephemeralBtw ? 'btw_reply' : 'chat_reply',
+      reason: execReason,
+      conversation_id: conversationId,
+      delegation_allowed: reply.delegation_allowed,
+      message: reply,
+      text: reply.text,
+    };
   }
 
   async _handleCuentas(args = []) {
@@ -399,7 +594,248 @@ export class TerminalSessionController {
     }
 
     const { report, text } = await renderReport(sub === 'refrescar' || sub === 'refresh');
-    return { ok: true, kind: 'accounts_report', report, text };
+    if (sub === 'refrescar' || sub === 'refresh') {
+      return { ok: true, kind: 'accounts_report', report, text };
+    }
+    const accounts = Array.isArray(report?.accounts) ? report.accounts : [];
+    const curPolicy = report?.failover_policy || this.gateway.getStateSnapshot().failover_policy || 'auto';
+    const nextPolicy = curPolicy === 'ask' ? 'auto' : 'pedir';
+    const menuItems = [
+      { id: 'connect_auto', label: 'Conectar cuentas automáticamente', meta: 'detecta perfiles agy en este equipo' },
+      { id: 'connect_manual', label: 'Conectar perfil por nombre o ruta…', meta: '/cuentas conectar <perfil>' },
+      { id: 'refresh', label: 'Refrescar cuotas en vivo', meta: `${accounts.length} conectada(s)` },
+      ...(accounts.length > 0 ? [
+        { id: 'activate', label: 'Cambiar cuenta activa…', meta: 'elegir cuál usar por defecto' },
+        { id: 'remove', label: 'Quitar cuenta del pool…', meta: 'no borra el perfil local' },
+      ] : []),
+      { id: 'toggle_policy', label: `Switch al agotarse: cambiar a "${nextPolicy}"`, meta: `actual: ${curPolicy === 'ask' ? 'pedir OK' : 'auto'}` },
+      { id: 'clear_cooldown', label: 'Limpiar cooldowns', meta: 'reintentar cuentas pausadas' },
+    ];
+    return {
+      ok: true,
+      kind: 'accounts_report',
+      report,
+      text,
+      picker: 'cuentas_menu',
+      pickerTitle: `Cuentas · ${accounts.length} conectada(s) · modo: ${curPolicy === 'ask' ? 'pedir OK' : 'auto'}`,
+      items: menuItems,
+      accounts,
+    };
+  }
+
+  async _handleFindSkills(args = []) {
+    const sub = String(args[0] || '').toLowerCase();
+    const companyId = this.state.active_company?.id || null;
+
+    if (sub === 'ver' && args[1]) {
+      const slug = args[1];
+      if (!this.apiClient?.getStoreSkillDetail) {
+        return { ok: false, kind: 'error', text: 'Conectá al Bridge para ver detalles de la tienda de skills.' };
+      }
+      const detailRes = await this.apiClient.getStoreSkillDetail(slug);
+      const skill = detailRes?.skill || detailRes || { slug, name: slug };
+      let skillMd = '';
+      if (this.apiClient?.getStoreSkillFiles) {
+        try {
+          const filesRes = await this.apiClient.getStoreSkillFiles(slug, skill.latest_version || skill.version || null);
+          const files = filesRes?.files || filesRes?.entries || [];
+          const mdFile = Array.isArray(files)
+            ? files.find((f) => String(f.path || f.name || '').toUpperCase().endsWith('SKILL.MD'))
+            : null;
+          skillMd = String(mdFile?.content || filesRes?.skill_md || '');
+        } catch {
+          skillMd = '';
+        }
+      }
+      const ver = skill.latest_version || skill.version || 'latest';
+      const coLabel = this.state.active_company?.name || 'empresa activa';
+      return {
+        ok: true,
+        kind: 'store_detail',
+        picker: 'store_detail',
+        pickerTitle: `Skill: ${skill.name || slug} (${ver})`,
+        skill,
+        skillMd,
+        items: [
+          { id: `install:project:${slug}`, label: 'Instalar en este proyecto', meta: `.agents/skills/${slug}` },
+          { id: `install:user:${slug}`, label: 'Instalar para mi usuario', meta: `~/.inagate/skills/${slug}` },
+          ...(companyId ? [{ id: `install:company:${slug}`, label: `Instalar para empresa (${coLabel})`, meta: 'compartida en el Bridge' }] : []),
+          { id: `view_md:${slug}`, label: 'Ver SKILL.md', meta: skillMd ? `${skillMd.length} chars` : 'sin vista previa' },
+          { id: 'back_search', label: 'Volver a la tienda', meta: '/find-skills' },
+        ],
+        text: `${skill.name || slug} v${ver} — ${skill.description || 'Sin descripción'}\nElegí alcance de instalación (↑/↓ Enter):`,
+      };
+    }
+
+    if (sub === 'instalar' && args[1]) {
+      const slug = args[1];
+      const rawScope = String(args[2] || '').toLowerCase();
+      const scope = ['project', 'user', 'company'].includes(rawScope)
+        ? rawScope
+        : (this.workspaceContext?.is_git_repo ? 'project' : 'user');
+      if (!this.skillManager) {
+        return { ok: false, kind: 'error', text: 'SkillManager local no inicializado.' };
+      }
+      if (!this.apiClient?.downloadStoreSkillArchive) {
+        return { ok: false, kind: 'error', text: 'Cliente del Bridge no disponible para descargar skills de la tienda.' };
+      }
+      const dl = await this.apiClient.downloadStoreSkillArchive(slug);
+      const installed = await this.skillManager.installStoreArchive(dl.buffer, {
+        expectedSha256: dl.sha256 || null,
+        slug,
+        scope,
+        apiClient: this.apiClient,
+        companyId,
+      });
+      return {
+        ok: true,
+        kind: 'skill_installed',
+        slug,
+        version: dl.version || null,
+        ...installed,
+        text: `✓ Skill '${installed.name}' instalada en ${installed.destination} (alcance: ${installed.scope}).`,
+      };
+    }
+
+    // Búsqueda / listado interactivo
+    const q = (sub === 'buscar' || sub === 'search') ? args.slice(1).join(' ').trim() : args.join(' ').trim();
+    if (!this.apiClient?.searchStoreSkills) {
+      return { ok: false, kind: 'error', text: 'Conectá al Bridge para buscar en la tienda de skills.' };
+    }
+    const res = await this.apiClient.searchStoreSkills({ q });
+    const rows = Array.isArray(res?.skills) ? res.skills : (Array.isArray(res?.items) ? res.items : (Array.isArray(res) ? res : []));
+    if (rows.length === 0) {
+      return { ok: true, kind: 'store_empty', skills: [], text: q ? `Sin skills en la tienda para "${q}".` : 'La tienda de skills aún no tiene paquetes publicados.' };
+    }
+    return {
+      ok: true,
+      kind: 'store_list',
+      picker: 'store_list',
+      pickerTitle: q ? `Tienda de skills · "${q}" (${rows.length})` : `Tienda de skills (${rows.length})`,
+      skills: rows,
+      items: rows.map((s) => {
+        const slug = s.slug || s.name;
+        const ver = s.latest_version || s.version || '';
+        return {
+          id: slug,
+          label: `${s.name || slug}${ver ? ` v${ver}` : ''}`,
+          meta: String(s.description || '').slice(0, 60),
+        };
+      }),
+      text: `Tienda de skills (${rows.length}) — elegí una para ver e instalar:`,
+    };
+  }
+
+  async _handleAdmin(args = []) {
+    if (this.state.user.role !== 'admin') {
+      return { ok: false, kind: 'forbidden', text: 'Acceso denegado: /admin requiere rol admin.' };
+    }
+    const sub = String(args[0] || '').toLowerCase();
+    if (!sub) {
+      return {
+        ok: true,
+        kind: 'open_picker',
+        picker: 'admin_menu',
+        items: [
+          { id: 'usuarios', label: 'Usuarios pendientes de aprobación', meta: 'aprobar / rechazar' },
+          { id: 'proyectos', label: 'Proyectos en el Bridge', meta: 'listado global' },
+          { id: 'sesiones', label: 'Sesiones activas', meta: 'dispositivos conectados' },
+          { id: 'permisos', label: 'Matriz de permisos', meta: 'roles y accesos' },
+          { id: 'auditoria', label: 'Auditoría de la empresa activa', meta: this.state.active_company?.name || '-' },
+        ],
+        text: 'Panel Admin — elegí sección (↑/↓ Enter):',
+      };
+    }
+
+    if (sub === 'aprobar' && args[1]) {
+      if (!this.apiClient?.decideAdminPendingUser) return { ok: false, kind: 'error', text: 'API admin no disponible.' };
+      await this.apiClient.decideAdminPendingUser(args[1], true);
+      return { ok: true, kind: 'admin_user_decided', decision: 'approve', user_id: args[1], text: `✓ Usuario ${args[1]} aprobado.` };
+    }
+    if (sub === 'rechazar' && args[1]) {
+      if (!this.apiClient?.decideAdminPendingUser) return { ok: false, kind: 'error', text: 'API admin no disponible.' };
+      await this.apiClient.decideAdminPendingUser(args[1], false);
+      return { ok: true, kind: 'admin_user_decided', decision: 'reject', user_id: args[1], text: `✕ Usuario ${args[1]} rechazado.` };
+    }
+
+    if (sub === 'usuarios') {
+      if (!this.apiClient?.getAdminPendingUsers) return { ok: true, kind: 'admin_view', section: 'usuarios', text: 'Panel admin [usuarios] (sin cliente Bridge conectado).' };
+      const res = await this.apiClient.getAdminPendingUsers();
+      const users = Array.isArray(res?.users) ? res.users : (Array.isArray(res?.pending) ? res.pending : []);
+      if (users.length === 0) return { ok: true, kind: 'admin_view', section: 'usuarios', users, text: 'Admin · Usuarios pendientes: 0.' };
+      return {
+        ok: true,
+        kind: 'admin_view',
+        section: 'usuarios',
+        picker: 'admin_users',
+        pickerTitle: `Usuarios pendientes (${users.length})`,
+        users,
+        items: users.flatMap((u) => {
+          const uid = u.id || u.user_id;
+          const label = u.name || u.email || uid;
+          return [
+            { id: `approve:${uid}`, label: `✓ Aprobar: ${label}`, meta: u.email || uid },
+            { id: `reject:${uid}`, label: `✕ Rechazar: ${label}`, meta: u.email || uid },
+          ];
+        }),
+        text: `Usuarios pendientes (${users.length}):\n${users.map((u) => `• ${u.id}: ${u.name || u.email || '-'}`).join('\n')}`,
+      };
+    }
+
+    if (sub === 'proyectos') {
+      if (!this.apiClient?.getAdminProjects) return { ok: true, kind: 'admin_view', section: 'proyectos', text: 'Panel admin [proyectos] (sin cliente Bridge).' };
+      const res = await this.apiClient.getAdminProjects();
+      const list = Array.isArray(res?.projects) ? res.projects : (Array.isArray(res) ? res : []);
+      return {
+        ok: true,
+        kind: 'admin_view',
+        section: 'proyectos',
+        projects: list,
+        text: list.length ? `Proyectos (${list.length}):\n${list.slice(0, 20).map((p) => `• ${p.name || p.id} (${p.status || 'activo'})`).join('\n')}` : 'Admin · Sin proyectos registrados.',
+      };
+    }
+
+    if (sub === 'sesiones') {
+      if (!this.apiClient?.getAdminSessions) return { ok: true, kind: 'admin_view', section: 'sesiones', text: 'Panel admin [sesiones] (sin cliente Bridge).' };
+      const res = await this.apiClient.getAdminSessions();
+      const list = Array.isArray(res?.sessions) ? res.sessions : (Array.isArray(res) ? res : []);
+      return {
+        ok: true,
+        kind: 'admin_view',
+        section: 'sesiones',
+        sessions: list,
+        text: list.length ? `Sesiones (${list.length}):\n${list.slice(0, 20).map((s) => `• ${s.agent_id || s.user_id || s.id} · ${s.device_label || s.platform || 'web'} (${s.status || 'ok'})`).join('\n')}` : 'Admin · Sin sesiones activas.',
+      };
+    }
+
+    if (sub === 'permisos') {
+      if (!this.apiClient?.getAdminPermissionsMatrix) return { ok: true, kind: 'admin_view', section: 'permisos', text: 'Panel admin [permisos] (sin cliente Bridge).' };
+      const res = await this.apiClient.getAdminPermissionsMatrix();
+      const entries = Object.entries(res?.matrix || res?.roles || res || {}).slice(0, 12);
+      return {
+        ok: true,
+        kind: 'admin_view',
+        section: 'permisos',
+        data: res,
+        text: entries.length ? `Matriz de permisos:\n${entries.map(([k, v]) => `• ${k}: ${typeof v === 'object' ? JSON.stringify(v).slice(0, 120) : v}`).join('\n')}` : 'Admin · Matriz de permisos vacía.',
+      };
+    }
+
+    if (sub === 'auditoria') {
+      const cid = this.state.active_company?.id;
+      if (!this.apiClient?.getCompanyAudit || !cid) return { ok: true, kind: 'admin_view', section: 'auditoria', text: 'Panel admin [auditoria] (sin empresa activa o cliente Bridge).' };
+      const res = await this.apiClient.getCompanyAudit(cid);
+      const events = Array.isArray(res?.events) ? res.events : (Array.isArray(res?.audit) ? res.audit : (Array.isArray(res) ? res : []));
+      return {
+        ok: true,
+        kind: 'admin_view',
+        section: 'auditoria',
+        events,
+        text: events.length ? `Auditoría (${events.length}):\n${events.slice(0, 15).map((e) => `• [${e.created_at || e.ts || '-'}] ${e.action || e.event_type || e.type || 'ev'}: ${e.summary || e.actor || ''}`).join('\n')}` : `Auditoría de ${this.state.active_company?.name || cid}: sin eventos.`,
+      };
+    }
+
+    return { ok: false, kind: 'error', text: 'Sección inválida. Usá: /admin <usuarios|proyectos|sesiones|permisos|auditoria>' };
   }
 
   /**
@@ -451,9 +887,16 @@ export class TerminalSessionController {
     switch (command) {
       case 'help':
       case '?': {
-        const lines = SLASH_COMMAND_CATALOG.map((c) => `[${c.cat}] ${c.usage} — ${c.desc}`);
+        const lines = [
+          'Comandos disponibles (escribí / y usá ↑/↓ + Tab/Enter):',
+          ...SLASH_COMMAND_CATALOG.map((c) => `  [${c.cat}] ${c.usage} — ${c.desc}`),
+          'Atajos: ↑/↓ navegar · Tab/Enter autocompletar · Shift+Tab modo · Ctrl+G aprobar · Ctrl+K buscar · Ctrl+S subagentes · Ctrl+O logs',
+        ];
         return { ok: true, kind: 'help', lines, text: lines.join('\n') };
       }
+
+      case 'limpiar':
+        return { ok: true, kind: 'clear_stream', text: 'Pantalla limpiada.' };
 
       case 'company': {
         if (args.length === 0) {
@@ -461,15 +904,86 @@ export class TerminalSessionController {
             ok: true,
             kind: 'open_picker',
             picker: 'company',
-            items: this.state.companies.map((c) => ({
-              id: c.id,
-              label: `${c.name}${c.is_default ? ' ★' : ''}${c.id === this.state.active_company?.id ? ' (activa)' : ''}`,
-              meta: c.trusted_employee_name ? `Confianza: ${c.trusted_employee_name}` : 'Sin empleado de confianza',
-            })),
-            text: 'Seleccioná empresa (↑/↓ Enter):',
+            items: [
+              ...this.state.companies.map((c) => ({
+                id: c.id,
+                label: `${c.name}${c.is_default ? ' ★' : ''}${c.id === this.state.active_company?.id ? ' (activa)' : ''}`,
+                meta: c.trusted_employee_name ? `Confianza: ${c.trusted_employee_name}` : 'Sin empleado de confianza',
+              })),
+              {
+                id: '__create_company__',
+                label: '+ Crear empresa nueva…',
+                meta: '/company nueva "<Nombre>"',
+                action: 'create_company',
+              },
+            ],
+            text: 'Seleccioná empresa o creá una nueva (↑/↓ Enter):',
           };
         }
-        if (args[0].toLowerCase() === 'default' || args[0].toLowerCase() === 'pin') {
+        const subCo = args[0].toLowerCase();
+        if (subCo === '__create_company__') {
+          return {
+            ok: true,
+            kind: 'prefill_composer',
+            prefill: '/company nueva "',
+            text: 'Escribí el nombre de la nueva empresa: /company nueva "<Nombre>" [empleado] [modelo]',
+          };
+        }
+        if (subCo === 'nueva' || subCo === 'crear' || subCo === 'new' || subCo === 'create') {
+          const companyName = args[1] ? String(args[1]).trim() : '';
+          if (!companyName) {
+            return {
+              ok: true,
+              kind: 'prefill_composer',
+              prefill: '/company nueva "',
+              text: 'Indicá el nombre: /company nueva "<Nombre>" ["EmpleadoConfianza"] [modelo]',
+            };
+          }
+          const empName = args[2] || 'Asistente de Confianza';
+          const modelKey = args[3] || this.state.catalog_models[0]?.model_key || null;
+          let created = {
+            company: { id: `co_${Date.now()}`, name: companyName, is_default: true },
+            trusted_employee: { id: `emp_${Date.now()}`, name: empName, model_key: modelKey, is_trusted: true },
+          };
+          if (this.apiClient?.createCompany) {
+            created = await this.apiClient.createCompany({ name: companyName, trustedEmployeeName: empName, modelKey });
+          } else if (this.apiClient?.mascotaOnboard) {
+            created = await this.apiClient.mascotaOnboard({ companyName, trustedEmployeeName: empName, modelKey });
+          }
+          this.bangShell.clearPending();
+          this.permissionEngine.clearSessionApprovals();
+          if (this.apiClient?.loadBootstrap) {
+            const refreshed = await this.apiClient.loadBootstrap(created.company.id);
+            this.updateWorkspace(refreshed);
+          } else if (this.apiClient?.bootstrap) {
+            const refreshed = await this.apiClient.bootstrap({ companyId: created.company.id, cwdHash: this.workspaceContext?.cwd_hash });
+            this.updateWorkspace(refreshed);
+          } else {
+            this.state.companies.push({
+              id: created.company.id,
+              name: created.company.name,
+              is_default: Boolean(created.company.is_default),
+              trusted_employee_id: created.trusted_employee.id,
+              trusted_employee_name: created.trusted_employee.name,
+              trusted_employee_model: created.trusted_employee.model_key,
+            });
+            this.state.active_company = created.company;
+            this.state.trusted_employee = created.trusted_employee;
+            this.state.fallback_mode = false;
+            this.state.delegation_allowed = true;
+            this.state.fallback_notice = null;
+          }
+          if (this.workspaceContext?.project_root) {
+            saveWorkspaceCompanyMemory(this.workspaceContext.project_root, created.company.id, this.inagateHome || undefined);
+          }
+          return {
+            ok: true,
+            kind: 'company_created',
+            ...created,
+            text: `✓ Empresa creada y activa: ${created.company.name} · Confianza: ${created.trusted_employee.name} ★`,
+          };
+        }
+        if (subCo === 'default' || subCo === 'pin') {
           const targetArg = args.slice(1).join(' ').trim();
           const target = targetArg
             ? this.state.companies.find((c) => c.id === targetArg || c.name.toLowerCase() === targetArg.toLowerCase())
@@ -617,12 +1131,12 @@ export class TerminalSessionController {
           const modelKey = args[2];
           const effort = args[3] || undefined;
           if (this.apiClient?.setEmployeeModel) {
-            await this.apiClient.setEmployeeModel({
-              companyId: this.state.active_company?.id,
-              employeeId: emp.id,
+            await this.apiClient.setEmployeeModel(
+              this.state.active_company?.id,
+              emp.id,
               modelKey,
-              effort,
-            });
+              effort
+            );
           }
           for (const d of this.state.employees_by_department) {
             for (const row of d.employees || []) {
@@ -641,10 +1155,10 @@ export class TerminalSessionController {
           const emp = this.findEmployee(args.slice(1).join(' '));
           if (!emp) return { ok: false, kind: 'error', text: `Empleado '${args.slice(1).join(' ')}' no encontrado.` };
           if (this.apiClient?.setTrustedEmployee) {
-            await this.apiClient.setTrustedEmployee({
-              companyId: this.state.active_company?.id,
-              employeeId: emp.id,
-            });
+            await this.apiClient.setTrustedEmployee(
+              this.state.active_company?.id,
+              emp.id
+            );
           }
           this.state.trusted_employee = { ...emp, is_trusted: true };
           this.state.fallback_mode = false;
@@ -711,10 +1225,23 @@ export class TerminalSessionController {
             text: `Mascota creó '${created.company.name}' con empleado de confianza prioritario '${created.trusted_employee.name}' ★.`,
           };
         }
+        if (sub === 'help' || sub === 'ayuda') {
+          return {
+            ok: true,
+            kind: 'mascota_prompt',
+            text: 'Mascota Guía INAGATE · Usá `/mascota empresa "<Nombre>" "<EmpleadoConfianza>" [modelo]` para crear empresa priorizando el empleado de confianza.',
+          };
+        }
         return {
           ok: true,
-          kind: 'mascota_prompt',
-          text: 'Mascota Guía INAGATE · Usá `/mascota empresa "<Nombre>" "<EmpleadoConfianza>" [modelo]` para crear empresa priorizando el empleado de confianza.',
+          kind: 'open_picker',
+          picker: 'mascota',
+          items: [
+            { id: 'create', label: '+ Crear empresa nueva con empleado de confianza', meta: '/mascota empresa "<Nombre>" "<Empleado>"' },
+            { id: 'set_trusted', label: 'Designar empleado de confianza en empresa actual', meta: '/empleados' },
+            { id: 'help', label: 'Ver ejemplos de uso de /mascota', meta: 'ayuda rápida' },
+          ],
+          text: 'Mascota Guía INAGATE — elegí acción (↑/↓ Enter):',
         };
       }
 
@@ -740,7 +1267,7 @@ export class TerminalSessionController {
           const decision = (sub === 'ok' || sub === 'aprobar') ? 'approve' : 'deny';
           const targetId = args[1];
           if (this.apiClient?.decideApproval) {
-            await this.apiClient.decideApproval({ id: targetId, decision, channel: 'terminal' });
+            await this.apiClient.decideApproval(targetId, decision, { channel: 'terminal' });
           }
           const decided = this.gateway
             ? this.gateway.decideApproval(targetId, decision, { actor: 'terminal_cmd' })
@@ -759,13 +1286,34 @@ export class TerminalSessionController {
           if (this.gateway?.killTask) await this.gateway.killTask(taskId, 'cancelled by the user');
           return { ok: true, kind: 'task_cancelled', task_id: taskId, text: `Kill-switch enviado para tarea ${taskId} (SIGTERM).` };
         }
-        const tasks = this.gateway ? this.gateway.getStateSnapshot().tasks : [];
-        const filtered = sub === 'todas' ? tasks : tasks.filter((t) => t.status === 'running' || t.status === 'pending');
+        const localTasks = this.gateway ? this.gateway.getStateSnapshot().tasks : [];
+        let remoteTasks = [];
+        if (this.apiClient?.listTasks) {
+          try {
+            const res = await this.apiClient.listTasks({
+              companyId: this.state.active_company?.id || null,
+              status: sub === 'todas' ? null : 'active',
+            });
+            remoteTasks = Array.isArray(res?.tasks) ? res.tasks : (Array.isArray(res) ? res : []);
+          } catch {
+            remoteTasks = [];
+          }
+        }
+        const seenIds = new Set();
+        const merged = [];
+        for (const t of [...localTasks, ...remoteTasks]) {
+          if (!t?.id || seenIds.has(t.id)) continue;
+          seenIds.add(t.id);
+          merged.push(t);
+        }
+        const filtered = sub === 'todas'
+          ? merged
+          : merged.filter((t) => ['running', 'pending', 'in_progress', 'queued', 'active'].includes(String(t.status || '').toLowerCase()));
         return {
           ok: true,
           kind: 'tasks_list',
           tasks: filtered,
-          text: filtered.length ? filtered.map((t) => `[${t.id}] ${t.status} · ${t.title}`).join('\n') : 'Sin tareas en bandeja.',
+          text: filtered.length ? filtered.map((t) => `[${t.id}] ${t.status} · ${t.title || t.summary || '-'}`).join('\n') : 'Sin tareas en bandeja.',
         };
       }
 
@@ -789,20 +1337,6 @@ export class TerminalSessionController {
         return { ok: true, kind: 'channel_switched', channel: this.activeChannel, text: `Cambiado a canal #${this.activeChannel}.` };
       }
 
-      case 'memo': {
-        const body = args.join(' ').trim();
-        if (!body) return { ok: false, kind: 'error', text: 'Uso: /memo <texto>' };
-        return { ok: true, kind: 'memo_sent', text: `Memo registrado en ${this.state.active_company?.name || 'empresa'}: ${body.slice(0, 140)}` };
-      }
-
-      case 'pins': {
-        if (args[0] === 'fijar' && args[1]) {
-          this.pins.push({ id: args[1], ts: new Date().toISOString() });
-          return { ok: true, kind: 'pin_added', id: args[1], text: `Mensaje ${args[1]} fijado.` };
-        }
-        return { ok: true, kind: 'pins_list', pins: this.pins, text: this.pins.length ? this.pins.map((p) => `• ${p.id}`).join('\n') : 'Sin mensajes fijados.' };
-      }
-
       case 'buscar': {
         const q = args.join(' ').trim().toLowerCase();
         if (!q) return { ok: false, kind: 'error', text: 'Uso: /buscar <consulta>' };
@@ -810,11 +1344,12 @@ export class TerminalSessionController {
         return { ok: true, kind: 'search_results', query: q, hits, text: `${hits.length} coincidencia(s) para "${q}".` };
       }
 
-      case 'informes': {
-        const sub = String(args[0] || '').toLowerCase();
-        if (sub === 'exportar' && args[1]) return { ok: true, kind: 'report_exported', id: args[1], text: `Informe ${args[1]} exportado.` };
-        if (sub === 'leer' && args[1]) return { ok: true, kind: 'report_read', id: args[1], text: `Leyendo informe ${args[1]}.` };
-        return { ok: true, kind: 'reports_list', reports: this.reports, text: `Bandeja única de informes (${this.reports.length}).` };
+      case 'find-skills': {
+        try {
+          return await this._handleFindSkills(args);
+        } catch (err) {
+          return { ok: false, kind: 'error', text: `✗ /find-skills: ${err?.message || String(err)}` };
+        }
       }
 
       case 'skills': {
@@ -865,9 +1400,19 @@ export class TerminalSessionController {
           return { ok: true, kind: 'skill_imported', ...committed, text: `Skill '${committed.name}' adoptada en ${committed.destination} (${committed.scope}).` };
         }
         if (sub === 'instalar' && args[1]) {
-          return { ok: true, kind: 'skill_installed', slug: args[1], text: `Skill '${args[1]}' instalada directamente (sin carrito).` };
+          try {
+            return await this._handleFindSkills(['instalar', args[1], args[2] || '']);
+          } catch (err) {
+            return { ok: false, kind: 'error', text: `✗ /skills instalar: ${err?.message || String(err)}` };
+          }
         }
-        if (sub === 'publicar') return { ok: true, kind: 'skill_publish', text: 'Flujo de publicación de skill iniciado.' };
+        if (sub === 'buscar' && this.apiClient?.searchStoreSkills && args[1]) {
+          try {
+            return await this._handleFindSkills(['buscar', ...args.slice(1)]);
+          } catch (err) {
+            return { ok: false, kind: 'error', text: `✗ /skills buscar: ${err?.message || String(err)}` };
+          }
+        }
         const catalog = this.skillManager ? this.skillManager.listCatalog() : this.skills;
         const q = sub === 'buscar' ? args.slice(1).join(' ').toLowerCase() : '';
         const filtered = q ? catalog.filter((s) => s.name.toLowerCase().includes(q) || (s.description || '').toLowerCase().includes(q)) : catalog;
@@ -912,18 +1457,38 @@ export class TerminalSessionController {
         const arg = args.join(' ').trim();
         if (arg.toLowerCase() === 'off') {
           const mode = this.permissionEngine.exitPlanMode();
-          return { ok: true, kind: 'plan_mode_off', approval_mode: mode, text: `Plan mode desactivado → modo '${mode}'.` };
+          return { ok: true, kind: 'plan_mode_off', approval_mode: mode, text: `Modo Plan desactivado → volviste a '${mode}' (se permiten ediciones según permisos).` };
         }
-        this.permissionEngine.enterPlanMode();
+        if (arg.toLowerCase() === 'on') {
+          this.permissionEngine.enterPlanMode();
+          return {
+            ok: true,
+            kind: 'plan_mode_on',
+            approval_mode: 'plan',
+            text: 'Modo Plan ACTIVO (solo lectura: el empleado analiza y arma un plan paso a paso sin editar archivos ni correr comandos). Salí con /plan off.',
+          };
+        }
         if (arg) {
+          this.permissionEngine.enterPlanMode();
           const chatRes = await this.handleChatMessage(arg);
           return { ...chatRes, kind: 'plan_mode_turn', approval_mode: 'plan' };
         }
+        const active = this.permissionEngine.isPlanMode();
         return {
           ok: true,
-          kind: 'plan_mode_on',
-          approval_mode: 'plan',
-          text: 'Modo /plan ACTIVO (solo lectura determinista: escrituras/shell bloqueados). Salí con /plan off.',
+          kind: 'plan_menu',
+          picker: 'plan_menu',
+          pickerTitle: `Modo Plan (${active ? 'ACTIVO · solo lectura' : 'inactivo'})`,
+          items: [
+            active
+              ? { id: 'off', label: 'Salir del modo Plan', meta: 'volver a editar archivos' }
+              : { id: 'on', label: 'Activar modo Plan (solo lectura)', meta: 'analizar antes de cambiar nada' },
+            { id: 'ask', label: 'Hacer una consulta en modo Plan…', meta: 'escribe /plan <tu pregunta>' },
+            { id: 'explain', label: '¿Qué hace el modo Plan?', meta: 'explicación simple' },
+          ],
+          text: active
+            ? 'Modo Plan ACTIVO: solo lectura. El empleado arma el plan sin tocar archivos ni correr comandos.'
+            : 'Modo Plan (solo lectura): bloquea ediciones y shell para pensar el paso a paso antes de ejecutar.',
         };
       }
 
@@ -987,17 +1552,6 @@ export class TerminalSessionController {
       case 'salir':
         return { ok: true, kind: 'exit_requested', text: 'Cerrando sesión de terminal limpiamente…' };
 
-      case 'bugs':
-        return { ok: true, kind: 'bugs_list', bugs: this.bugs, text: `Bandeja de bugs (${this.bugs.length}).` };
-
-      case 'bug': {
-        const desc = args.join(' ').trim();
-        if (!desc) return { ok: false, kind: 'error', text: 'Uso: /bug <descripción>' };
-        const entry = { id: `bug_${Date.now()}`, description: desc, company_id: this.state.active_company?.id || null };
-        this.bugs.push(entry);
-        return { ok: true, kind: 'bug_reported', bug: entry, text: `Bug reportado [${entry.id}]: ${desc}` };
-      }
-
       case 'cuentas': {
         try {
           return await this._handleCuentas(args);
@@ -1023,34 +1577,13 @@ export class TerminalSessionController {
       }
 
       case 'admin': {
-        if (this.state.user.role !== 'admin') {
-          return { ok: false, kind: 'forbidden', text: 'Acceso denegado: /admin requiere rol admin.' };
+        try {
+          return await this._handleAdmin(args);
+        } catch (err) {
+          return { ok: false, kind: 'error', text: `✗ /admin: ${err?.message || String(err)}` };
         }
-        const section = String(args[0] || 'usuarios').toLowerCase();
-        const valid = ['usuarios', 'sesiones', 'permisos', 'auditoria'];
-        if (!valid.includes(section)) {
-          return { ok: false, kind: 'error', text: `Sección inválida. Usá: /admin <${valid.join('|')}>` };
-        }
-        return { ok: true, kind: 'admin_view', section, text: `Panel admin [${section}] cargado (rol admin verificado).` };
       }
 
-      case 'estado': {
-        const snap = this.gateway ? this.gateway.getStateSnapshot() : {};
-        return {
-          ok: true,
-          kind: 'status_summary',
-          company: this.state.active_company?.name || 'sin empresa',
-          trusted_employee: this.state.trusted_employee?.name || 'ninguno (fallback)',
-          model: this.state.trusted_employee?.model_key || 'default',
-          paused: Boolean(this.gateway?.globalPaused),
-          text: `Empresa: ${this.state.active_company?.name || '-'} | Confianza: ${this.state.trusted_employee?.name || 'NINGUNO (fallback)'} | Modelo: ${this.state.trusted_employee?.model_key || 'default'} | Conexión: ${snap.connection?.status || 'local'}`,
-        };
-      }
-
-      case 'actividad':
-        return { ok: true, kind: 'activity_feed', items: this.activity, text: `Actividad reciente (${this.activity.length} eventos).` };
-
-      case 'cuotas':
       case 'uso': {
         const accounts = this.gateway?.accountPool ? this.gateway.accountPool.getSnapshot() : [];
         const totalApi = accounts.reduce((s, a) => s + Number(a.api_cost_usd || 0), 0);

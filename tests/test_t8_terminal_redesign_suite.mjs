@@ -121,8 +121,12 @@ try {
     const gw = new LocalGatewayServer({
       host: '127.0.0.1',
       port: 0,
+      accountPool: new AccountPool({
+        accounts: [{ id: 'acc_t8', provider: 'antigravity', ownerId: 'martone', label: 'salem_t8', priority: 10 }],
+      }),
       notifications: new NotificationManager({ level: 'silent' }),
     });
+    gw.executeThroughPool = async ({ prompt }) => ({ text: `Respuesta real de Salem sobre: ${prompt.slice(-40)}` });
     const ctrl = new TerminalSessionController({
       gateway: gw,
       workspace: {
@@ -214,19 +218,20 @@ try {
     const admOk = await ctrl.executeInput('/admin auditoria');
     assert.equal(admOk.ok, true);
 
-    // Resto de categorías A-D: /canal, /memo, /pins, /buscar, /informes, /skills, /bug, /bugs, /pausa, /estado, /cuotas, /help
+    // Categorías A-D reales tras poda (sin comandos de adorno)
     assert.equal((await ctrl.executeInput('/canal nuevo dev')).ok, true);
-    assert.equal((await ctrl.executeInput('/memo cierre semanal')).ok, true);
-    assert.equal((await ctrl.executeInput('/pins fijar msg_1')).ok, true);
     assert.equal((await ctrl.executeInput('/buscar sprint')).ok, true);
-    assert.equal((await ctrl.executeInput('/informes')).ok, true);
-    assert.equal((await ctrl.executeInput('/skills instalar auditoria-sql')).ok, true);
-    assert.equal((await ctrl.executeInput('/bug falla en filtro')).ok, true);
-    assert.equal((await ctrl.executeInput('/bugs')).bugs.length, 1);
     assert.equal((await ctrl.executeInput('/pausa on')).paused, true);
-    assert.equal((await ctrl.executeInput('/estado')).ok, true);
-    assert.equal((await ctrl.executeInput('/cuotas')).ok, true);
+    assert.equal((await ctrl.executeInput('/uso')).ok, true);
     assert.equal((await ctrl.executeInput('/help')).ok, true);
+    assert.equal((await ctrl.executeInput('/estado')).kind, 'unknown_command');
+    assert.equal((await ctrl.executeInput('/cuotas')).kind, 'unknown_command');
+    assert.equal((await ctrl.executeInput('/memo cierre semanal')).kind, 'unknown_command');
+    assert.equal((await ctrl.executeInput('/pins')).kind, 'unknown_command');
+    assert.equal((await ctrl.executeInput('/informes')).kind, 'unknown_command');
+    assert.equal((await ctrl.executeInput('/bugs')).kind, 'unknown_command');
+    assert.equal((await ctrl.executeInput('/bug falla')).kind, 'unknown_command');
+    assert.equal((await ctrl.executeInput('/actividad')).kind, 'unknown_command');
   });
 
   // 5. TUI Ink rediseñada estilo `agy` (trabajo en vivo sin logs + pickers + interrupción)

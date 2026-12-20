@@ -13,6 +13,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -464,7 +465,7 @@ export class SkillManager {
   /**
    * Paso 2 (G6 — solo tras aprobación humana explícita): copia al destino elegido y recarga catálogo.
    */
-  async commitApprovedImport(importId, { scope = 'project', apiClient = null, companyId = null } = {}) {
+  async commitApprovedImport(importId, { scope = 'project', apiClient = null, companyId = null, projectSubdir = '.inagate/skills' } = {}) {
     const proposal = this._pendingImports.get(importId);
     if (!proposal) {
       throw new GatewayError(ERROR_CODES.SKILL_IMPORT_REJECTED, `Propuesta de importación '${importId}' no encontrada.`, { status: 404 });
@@ -493,7 +494,7 @@ export class SkillManager {
     }
 
     const baseDir = chosenScope === 'project'
-      ? path.join(this.projectRoot, '.inagate', 'skills')
+      ? path.join(this.projectRoot, ...String(projectSubdir).split('/'))
       : path.join(this.inagateHome, 'skills');
     const destDir = path.join(baseDir, sk.name);
     fs.mkdirSync(destDir, { recursive: true, mode: 0o700 });
@@ -512,5 +513,107 @@ export class SkillManager {
     this._pendingImports.delete(importId);
     this.reload();
     return { ok: true, scope: chosenScope, name: sk.name, destination: destDir };
+  }
+
+  /**
+   * Instala un paquete `.tar.gz` descargado desde la tienda `/api/store/skills/:slug/download`.
+   * Verifica SHA-256 (si viene), bloquea path traversal, pasa G1–G5 (`stageImport`)
+   * y recién entonces escribe en proyecto (`.agents/skills/<slug>`), usuario (`~/.inagate/skills/<slug>`)
+   * o empresa (`POST /api/companies/:cid/skills/import`).
+   */
+  async installStoreArchive(archiveBuffer, {
+    expectedSha256 = null,
+    slug = null,
+    scope = 'project',
+    apiClient = null,
+    companyId = null,
+  } = {}) {
+    if (!archiveBuffer || !Buffer.isBuffer(archiveBuffer) || archiveBuffer.length === 0) {
+      throw new GatewayError(ERROR_CODES.SKILL_IMPORT_REJECTED, 'Archivo de skill vacío o inválido.', { status: 400 });
+    }
+    if (archiveBuffer.length > MAX_SKILL_PACKAGE_BYTES) {
+      throw new GatewayError(ERROR_CODES.SKILL_IMPORT_REJECTED, `Paquete excede tope de ${MAX_SKILL_PACKAGE_BYTES} bytes.`, { status: 400 });
+    }
+    if (expectedSha256) {
+      const actualSha = crypto.createHash('sha256').update(archiveBuffer).digest('hex').toLowerCase();
+      if (actualSha !== String(expectedSha256).toLowerCase()) {
+        throw new GatewayError(
+          ERROR_CODES.SKILL_IMPORT_REJECTED,
+          `SHA-256 inválido para skill '${slug || 'desconocida'}': esperado=${expectedSha256} obtenido=${actualSha}`,
+          { status: 400 }
+        );
+      }
+    }
+
+    const chosenScope = ['project', 'user', 'company'].includes(scope) ? scope : 'project';
+    if (chosenScope === 'company' && !companyId) {
+      throw new GatewayError(ERROR_CODES.SKILL_IMPORT_REJECTED, 'Seleccioná una empresa antes de instalar con alcance empresa.', { status: 400 });
+    }
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'inagate-store-'));
+    const tgzPath = path.join(tmpRoot, 'skill.tar.gz');
+    const extractDir = path.join(tmpRoot, 'extracted');
+    try {
+      fs.writeFileSync(tgzPath, archiveBuffer);
+      // Bloquear rutas absolutas o traversal (`..`) antes de extraer
+      const listOut = execFileSync('tar', ['-tzf', tgzPath], { encoding: 'utf8' });
+      const entries = listOut.split(/\r?\n/).filter(Boolean);
+      for (const entry of entries) {
+        const norm = entry.replace(/\\/g, '/');
+        if (norm.startsWith('/') || /^[A-Za-z]:/.test(norm) || norm.split('/').includes('..')) {
+          throw new GatewayError(ERROR_CODES.SKILL_IMPORT_REJECTED, `Archivo inseguro en tar.gz: '${entry}'`, { status: 400 });
+        }
+      }
+
+      fs.mkdirSync(extractDir, { recursive: true });
+      execFileSync('tar', ['-xzf', tgzPath, '-C', extractDir], { encoding: 'utf8' });
+
+      // Ubicar SKILL.md (raíz o un nivel de carpeta wrapper)
+      let skillDir = null;
+      if (fs.existsSync(path.join(extractDir, 'SKILL.md'))) {
+        skillDir = extractDir;
+      } else {
+        const topDirs = fs.readdirSync(extractDir, { withFileTypes: true }).filter((d) => d.isDirectory());
+        for (const d of topDirs) {
+          const cand = path.join(extractDir, d.name);
+          if (fs.existsSync(path.join(cand, 'SKILL.md'))) {
+            skillDir = cand;
+            break;
+          }
+        }
+      }
+      if (!skillDir) {
+        throw new GatewayError(ERROR_CODES.SKILL_IMPORT_REJECTED, 'El paquete de tienda no contiene SKILL.md.', { status: 400 });
+      }
+
+      // Determinar nombre canónico para que `must_match` coincida con el slug o frontmatter
+      let targetName = slug ? String(slug).trim() : '';
+      if (!targetName) {
+        const parsed = parseSkillFrontmatter(fs.readFileSync(path.join(skillDir, 'SKILL.md'), 'utf8'));
+        if (parsed.ok && parsed.fields.name) targetName = parsed.fields.name;
+      }
+      if (!targetName || !KEBAB_NAME_RE.test(targetName)) {
+        throw new GatewayError(ERROR_CODES.SKILL_IMPORT_REJECTED, `Nombre de skill inválido: '${targetName}'`, { status: 400 });
+      }
+
+      const stagedSourceDir = path.join(tmpRoot, 'pkg', targetName);
+      if (path.basename(skillDir) !== targetName) {
+        fs.mkdirSync(path.dirname(stagedSourceDir), { recursive: true });
+        fs.cpSync(skillDir, stagedSourceDir, { recursive: true });
+      } else {
+        fs.mkdirSync(path.dirname(stagedSourceDir), { recursive: true });
+        fs.renameSync(skillDir, stagedSourceDir);
+      }
+
+      const proposal = this.stageImport(stagedSourceDir, { defaultScope: chosenScope });
+      return await this.commitApprovedImport(proposal.id, {
+        scope: chosenScope,
+        apiClient,
+        companyId,
+        projectSubdir: '.agents/skills',
+      });
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   }
 }

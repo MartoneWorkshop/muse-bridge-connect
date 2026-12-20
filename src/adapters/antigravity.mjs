@@ -5,6 +5,9 @@
  * scrubbing de entorno (`scrubbedParentEnv`), terminación limpia por process group y cero scraper `tmux`.
  */
 
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   ProviderAdapter,
   classifyProviderError,
@@ -113,15 +116,107 @@ export class AntigravityAdapter extends ProviderAdapter {
         ...(request.attributionEnv || {}),
       });
 
-      const outcome = await runManagedSubprocess({
-        bin: binPath,
-        args,
-        cwd: request.cwd || process.cwd(),
-        env,
-        timeoutMs: request.timeoutMs || self.timeoutMs,
-        signal: controller.signal,
-        ...(self.spawnFn ? { spawnFn: self.spawnFn } : {}),
-      });
+      const onStream = typeof request.onStreamEvent === 'function' ? request.onStreamEvent : null;
+      let conversationId = null;
+      let streamFinalResult = null;
+      let lastTranscriptLineCount = 0;
+      const seenTranscriptSteps = new Set();
+
+      const pollTranscript = () => {
+        if (!conversationId || !onStream) return;
+        const homeDir = env.HOME || request.account?.profileHome || os.homedir();
+        const candidates = [
+          path.join(homeDir, '.gemini', 'antigravity-cli', 'brain', String(conversationId), '.system_generated', 'logs', 'transcript.jsonl'),
+          path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain', String(conversationId), '.system_generated', 'logs', 'transcript.jsonl'),
+        ];
+        const tPath = candidates.find((p) => fs.existsSync(p));
+        if (!tPath) return;
+        try {
+          const lines = fs.readFileSync(tPath, 'utf8').split('\n').filter((l) => l.trim());
+          if (lines.length <= lastTranscriptLineCount) return;
+          for (let i = lastTranscriptLineCount; i < lines.length; i++) {
+            let entry;
+            try { entry = JSON.parse(lines[i]); } catch { continue; }
+            const stepKey = `${entry.step_index ?? i}:${entry.type}`;
+            if (entry.type === 'PLANNER_RESPONSE' && !seenTranscriptSteps.has(stepKey)) {
+              seenTranscriptSteps.add(stepKey);
+              onStream({
+                type: 'thought',
+                conversation_id: conversationId,
+                step_index: entry.step_index ?? i,
+                model: entry.model || model || null,
+                thinking: typeof entry.thinking === 'string' ? entry.thinking : '',
+                tool_calls: Array.isArray(entry.tool_calls) ? entry.tool_calls.map((tc) => tc.name || tc) : [],
+                tokens_in: Number(entry.input_tokens || 0),
+                tokens_out: Number(entry.output_tokens || 0),
+                cache_read_tokens: Number(entry.cache_read_tokens || 0),
+              });
+            } else if (entry.type === 'GENERIC' && entry.exit_code !== undefined) {
+              onStream({
+                type: 'tool_result',
+                conversation_id: conversationId,
+                step_index: entry.step_index ?? i,
+                exit_code: entry.exit_code,
+                excerpt: String(entry.content || '').slice(0, 260),
+              });
+            }
+          }
+          lastTranscriptLineCount = lines.length;
+        } catch {
+          // Non-fatal: transcript polling skips partial writes
+        }
+      };
+
+      const transcriptTimer = onStream ? setInterval(pollTranscript, 350) : null;
+      transcriptTimer?.unref?.();
+
+      let outcome;
+      try {
+        outcome = await runManagedSubprocess({
+          bin: binPath,
+          args,
+          cwd: request.cwd || process.cwd(),
+          env,
+          timeoutMs: request.timeoutMs || self.timeoutMs,
+          signal: controller.signal,
+          ...(self.spawnFn ? { spawnFn: self.spawnFn } : {}),
+          onStdoutLine: (line) => {
+            if (!line.startsWith('{')) return;
+            try {
+              const ev = JSON.parse(line);
+              if (ev.conversation_id && !conversationId) {
+                conversationId = ev.conversation_id;
+              }
+              if (ev.event === 'init' && onStream) {
+                onStream({ type: 'init', conversation_id: conversationId, init: ev.init || {} });
+              } else if (ev.event === 'step_update' && ev.step_update) {
+                const su = ev.step_update;
+                if (su.conversation_id && !conversationId) conversationId = su.conversation_id;
+                if (onStream) {
+                  onStream({
+                    type: 'step_update',
+                    conversation_id: conversationId,
+                    step_index: su.step_index,
+                    state: su.state,
+                    step_type: su.step_type,
+                    text_delta: su.text_delta || '',
+                    usage: su.usage || null,
+                  });
+                }
+                pollTranscript();
+              } else if (ev.event === 'result' && ev.result) {
+                streamFinalResult = ev.result;
+                if (ev.result.conversation_id) conversationId = ev.result.conversation_id;
+                pollTranscript();
+              }
+            } catch {
+              // ignore non-JSON line
+            }
+          },
+        });
+      } finally {
+        if (transcriptTimer) clearInterval(transcriptTimer);
+      }
 
       if (outcome.exitCode !== 0) {
         throw classifyProviderError({
@@ -130,12 +225,15 @@ export class AntigravityAdapter extends ProviderAdapter {
         });
       }
 
-      const parsed = parseAgyJsonUsage(outcome.stdout);
+      const normalizedStdout = streamFinalResult
+        ? JSON.stringify(streamFinalResult)
+        : outcome.stdout;
+      const parsed = parseAgyJsonUsage(normalizedStdout);
       if (parsed.text) {
         yield { type: 'text', text: parsed.text };
       }
       yield { type: 'usage', usage: parsed.usage };
-      yield { type: 'finish', reason: 'completed', rawStdout: outcome.stdout };
+      yield { type: 'finish', reason: 'completed', rawStdout: normalizedStdout };
     }
 
     try {

@@ -45,6 +45,8 @@ import { MultiModelOrchestrator } from '../src/gateway/orchestrator.mjs';
 import { createDefaultRegistry, formatDoctorPlain, runDoctor, serializeBoundedEvent } from '../src/cli/doctor.mjs';
 import { attachPlainReporter } from '../src/cli/plain.mjs';
 import { launchInkTui, launchTerminalTui } from '../src/tui/app.mjs';
+import { startVisorServer } from '../src/visor/server.mjs';
+import { checkForUpdateBackground, runSelfUpdate } from '../src/cli/updater.mjs';
 import { ERROR_CODES, safeErrorMessage } from '../src/errors.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -91,7 +93,9 @@ function printHelp() {
     `  inagate stop\n` +
     `  inagate status [--json]\n` +
     `  inagate login [--bridge-url URL] [--label NAME]\n` +
+    `  inagate update [--check] [--force] [--json]\n` +
     `  inagate doctor [--json] [--bridge-url URL] [--skip-network]\n` +
+    `  inagate visor [--host 127.0.0.1] [--port 3010]\n` +
     `  inagate service install --opt-in [--dry-run]\n` +
     `  inagate --version | --help\n`
   );
@@ -412,6 +416,7 @@ async function cmdStart(flags, { bareInvocation = false } = {}) {
       return;
     }
 
+    const updateCheckPromise = checkForUpdateBackground().catch(() => ({ updateAvailable: false, notice: null }));
     const tui = launchTerminalTui({
       gateway,
       workspace: bootState.ok ? bootState.workspace : { auth_required: true },
@@ -422,6 +427,7 @@ async function cmdStart(flags, { bareInvocation = false } = {}) {
       turnChanges,
       orchestrator,
       initialAttachTaskId: attachTaskId,
+      updateCheckPromise,
       authRequired: !bootState.ok && Boolean(bootState.authRequired),
       connectRequired: !bootState.ok && Boolean(bootState.connectRequired),
       bridgeUrl: bootState.bridgeUrl || apiClient.bridgeUrl,
@@ -451,6 +457,37 @@ async function cmdStatus(flags) {
       ? `INAGATE Gateway: RUNNING (pid=${status.state.pid}, origin=${status.state.origin})\n`
       : `INAGATE Gateway: STOPPED${status.stale ? ' (estado stale detectado)' : ''}\n`);
   }
+}
+
+async function cmdUpdate(flags) {
+  const checkOnly = Boolean(flags.check);
+  const force = Boolean(flags.force);
+  const res = await runSelfUpdate({
+    checkOnly,
+    force,
+    onProgress: (msg) => {
+      if (!flags.json) process.stderr.write(`${msg}\n`);
+    },
+  });
+  if (flags.json) {
+    process.stdout.write(`${serializeBoundedEvent({ type: 'update', ...res })}\n`);
+    return;
+  }
+  if (checkOnly) {
+    if (res.updateAvailable) {
+      process.stdout.write(`Actualización disponible: v${res.latestVersion} (${res.latestSha256?.slice(0, 8) || 'sin-sha'}). Actual: v${res.currentVersion}${res.currentSha256 ? ` (${res.currentSha256.slice(0, 8)})` : ''}.\nEjecutá: inagate update\n`);
+    } else if (res.reason === 'no_local_sha') {
+      process.stdout.write(`Versión local v${res.currentVersion} (sin manifiesto local SHA). Remota: v${res.latestVersion} (${res.latestSha256?.slice(0, 8) || 'ok'}).\nEjecutá: inagate update --force para sincronizar al último build.\n`);
+    } else {
+      process.stdout.write(`INAGATE ya está actualizado (v${res.currentVersion}${res.currentSha256 ? ` · ${res.currentSha256.slice(0, 8)}` : ''}).\n`);
+    }
+    return;
+  }
+  if (!res.updated) {
+    process.stdout.write(`INAGATE ya está en la última versión (v${res.currentVersion}${res.currentSha256 ? ` · ${res.currentSha256.slice(0, 8)}` : ''}).\n`);
+    return;
+  }
+  process.stdout.write(`✓ INAGATE actualizado a v${res.version} (${res.sha256.slice(0, 8)})\n  App: ${res.appDir}\n  Bin: ${res.binPath}\n`);
 }
 
 async function cmdLogin(flags) {
@@ -503,6 +540,19 @@ async function cmdService(positional, flags) {
   process.stdout.write(`Servicio opt-in instalado en ${spec.filePath}\n`);
 }
 
+async function cmdVisor(flags) {
+  const srv = await startVisorServer({
+    host: String(flags.host || process.env.VISOR_HOST || '127.0.0.1'),
+    port: flags.port !== undefined ? Number(flags.port) : Number(process.env.VISOR_PORT || 3010),
+  });
+  process.stdout.write(`INAGATE Visor EN VIVO del Harness (Fase 1 · harness.martoneworkshop.com) en ${srv.origin}\n`);
+  await new Promise((resolve) => {
+    const close = () => srv.stop().finally(resolve);
+    process.once('SIGINT', close);
+    process.once('SIGTERM', close);
+  });
+}
+
 async function main() {
   const { positional, flags } = parseArgs(process.argv.slice(2));
   if (flags.version) {
@@ -536,7 +586,9 @@ async function main() {
     else if (cmd === 'stop') await cmdStop();
     else if (cmd === 'status') await cmdStatus(flags);
     else if (cmd === 'login') await cmdLogin(flags);
+    else if (cmd === 'update') await cmdUpdate(flags);
     else if (cmd === 'doctor') await cmdDoctor(flags);
+    else if (cmd === 'visor') await cmdVisor(flags);
     else if (cmd === 'service') await cmdService(positional, flags);
     else {
       const msg = `Comando desconocido: '${cmd}'`;

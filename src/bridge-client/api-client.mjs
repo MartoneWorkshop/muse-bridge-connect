@@ -119,6 +119,18 @@ export class BridgeApiClient {
     });
   }
 
+  async createCompany({ name, description = '', trustedEmployeeName = 'Asistente de Confianza', modelKey = null, effort = 'low' } = {}) {
+    return this._request('POST', '/api/companies/mascota-onboard', {
+      body: {
+        company_name: name,
+        description,
+        trusted_employee_name: trustedEmployeeName,
+        model_key: modelKey,
+        default_effort: effort,
+      },
+    });
+  }
+
   async listUnifiedApprovals() {
     return this._request('GET', '/api/approvals/unified');
   }
@@ -169,18 +181,126 @@ export class BridgeApiClient {
   }
 
   async sendChatTurn({ companyId, employeeId, channel = 'general', text, runtimeContext = null, workspaceRoot = null }) {
-    return this._request('POST', '/api/messages', {
-      body: {
-        company_id: companyId,
-        employee_id: employeeId,
+    return this.sendTerminalChat({
+      companyId,
+      employeeId,
+      senderType: 'human',
+      content: text,
+      metadata: {
         channel,
-        text,
         source: 'terminal_t9',
-        metadata: {
-          runtime_context: runtimeContext,
-          workspace_root: workspaceRoot,
-        },
+        runtime_context: runtimeContext,
+        workspace_root: workspaceRoot,
       },
     });
+  }
+
+  async sendTerminalChat({ companyId, employeeId = null, senderType = 'human', content, metadata = {}, limit = 16 }) {
+    return this._request('POST', '/api/terminal/chat', {
+      body: {
+        company_id: companyId,
+        ...(employeeId ? { employee_id: employeeId } : {}),
+        sender_type: senderType,
+        content,
+        metadata,
+        limit,
+      },
+    });
+  }
+
+  async getTerminalChatHistory({ companyId, employeeId = null, limit = 16 } = {}) {
+    return this._request('GET', '/api/terminal/chat', {
+      query: { company_id: companyId, employee_id: employeeId, limit },
+    });
+  }
+
+  async listTasks({ status = null, companyId = null } = {}) {
+    return this._request('GET', '/api/tasks', {
+      query: { status, company_id: companyId },
+    });
+  }
+
+  async getAdminPendingUsers() {
+    return this._request('GET', '/api/admin/users/pending');
+  }
+
+  async decideAdminPendingUser(userId, approve = true, reason = '') {
+    const isApprove = approve === true || approve === 'approve';
+    const verb = isApprove ? 'approve' : 'reject';
+    return this._request('POST', `/api/admin/users/${encodeURIComponent(userId)}/${verb}`, {
+      body: reason ? { reason } : {},
+    });
+  }
+
+  async getAdminProjects() {
+    return this._request('GET', '/api/admin/projects');
+  }
+
+  async getAdminSessions() {
+    return this._request('GET', '/api/admin/sessions');
+  }
+
+  async getAdminPermissionsMatrix() {
+    return this._request('GET', '/api/admin/permissions/matrix');
+  }
+
+  async getCompanyAudit(companyId) {
+    return this._request('GET', `/api/companies/${encodeURIComponent(companyId)}/audit`);
+  }
+
+  async searchStoreSkills({ q = '', category = null, source = null, hasScripts = undefined } = {}) {
+    return this._request('GET', '/api/store/skills', {
+      query: { q, category, source, has_scripts: hasScripts },
+    });
+  }
+
+  async getStoreSkillDetail(slug, version = null) {
+    return this._request('GET', `/api/store/skills/${encodeURIComponent(slug)}`, {
+      query: { version },
+    });
+  }
+
+  async getStoreSkillFiles(slug, version = null, filePath = null) {
+    const route = version
+      ? `/api/store/skills/${encodeURIComponent(slug)}/${encodeURIComponent(version)}/files`
+      : `/api/store/skills/${encodeURIComponent(slug)}/files`;
+    return this._request('GET', route, { query: { path: filePath } });
+  }
+
+  async downloadStoreSkillArchive(slug, version = null) {
+    const token = await this.getToken();
+    const route = version
+      ? `/api/store/skills/${encodeURIComponent(slug)}/${encodeURIComponent(version)}/download`
+      : `/api/store/skills/${encodeURIComponent(slug)}/download`;
+    const url = `${this.bridgeUrl}${route}`;
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 30_000);
+    timer.unref?.();
+    try {
+      const res = await this.fetchFn(url, {
+        method: 'GET',
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        signal: ac.signal,
+      });
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        let errJson = {};
+        try { errJson = JSON.parse(errText); } catch { /* ignore */ }
+        throw new GatewayError(
+          res.status === 401 ? ERROR_CODES.GATEWAY_UNAUTHORIZED : ERROR_CODES.PROVIDER_SERVER_ERROR,
+          errJson.error || `Error descargando skill '${slug}' (HTTP ${res.status}).`,
+          { status: res.status }
+        );
+      }
+      const buffer = Buffer.from(await res.arrayBuffer());
+      return {
+        buffer,
+        sha256: res.headers?.get?.('x-package-sha256') || null,
+        version: res.headers?.get?.('x-skill-version') || version || 'latest',
+        size: buffer.length,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
   }
 }

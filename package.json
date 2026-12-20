@@ -22,7 +22,9 @@
   "scripts": {
     "start": "node ./bin/inagate.mjs start",
     "doctor": "node ./bin/inagate.mjs doctor",
-    "test": "node ./tests/test_t7_connect_suite.mjs && node ./tests/test_t8_terminal_redesign_suite.mjs && node ./tests/test_t9_terminal_funcional_suite.mjs && node ./tests/test_t9_cuentas_suite.mjs && node ./tests/test_login_gate_preview_suite.mjs",
+    "visor": "node ./src/visor/cli.mjs",
+    "build:release": "node ./scripts/build-release.mjs",
+    "test": "node ./tests/test_t7_connect_suite.mjs && node ./tests/test_t8_terminal_redesign_suite.mjs && node ./tests/test_t9_terminal_funcional_suite.mjs && node ./tests/test_t9_cuentas_suite.mjs && node ./tests/test_t10_ux_update_store_suite.mjs && node ./tests/test_login_gate_preview_suite.mjs && node ./tests/test_visor_fase1_suite.mjs",
     "test:t7": "node ./tests/test_t7_connect_suite.mjs",
     "test:t8": "node ./tests/test_t8_terminal_redesign_suite.mjs"
   },

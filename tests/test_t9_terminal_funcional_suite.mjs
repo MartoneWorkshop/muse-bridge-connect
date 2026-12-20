@@ -557,6 +557,107 @@ try {
     await gw.stop();
     unmount();
   });
+
+  await test('T9-UX-WIN: / flechas+scroll, /masco+Enter -> /mascota, /company nueva y /limpiar', async () => {
+    const pool = new AccountPool({
+      accounts: [{ id: 'sub1', provider: 'antigravity', ownerId: 'martone', label: 'salemworkerai', billingMode: 'subscription', priority: 10 }],
+    });
+    const gw = new LocalGatewayServer({
+      host: '127.0.0.1',
+      port: 0,
+      accountPool: pool,
+      notifications: new NotificationManager({ level: 'silent' }),
+    });
+    await gw.start();
+    const wsCtx = resolveWorkspaceContext({ cwd: tmpRoot });
+    let createdReq = null;
+    const fakeApi = {
+      async createCompany(opts) {
+        createdReq = opts;
+        return {
+          company: { id: 'co_new_1', name: opts.name, is_default: true },
+          trusted_employee: { id: 'emp_new_1', name: opts.trustedEmployeeName, model_key: 'gemini-4-carbon-low', is_trusted: true },
+        };
+      },
+      async setTrustedEmployee(companyId, empId) {
+        assert.equal(typeof companyId, 'string');
+        assert.equal(typeof empId, 'string');
+        return { ok: true };
+      },
+      async setEmployeeModel(companyId, empId, modelKey) {
+        assert.equal(typeof companyId, 'string');
+        assert.equal(typeof empId, 'string');
+        assert.equal(typeof modelKey, 'string');
+        return { ok: true };
+      },
+    };
+    const workspace = {
+      user: { id: 'martone', name: 'Martone', role: 'admin', default_company_id: 'co_1' },
+      companies: [
+        { id: 'co_1', name: 'MartoneWorkshop Bridge', is_default: true, trusted_employee_id: 'emp_salem', trusted_employee_name: 'Salem', trusted_employee_model: 'muse-spark' },
+      ],
+      active_company: { id: 'co_1', name: 'MartoneWorkshop Bridge', is_default: true, trusted_employee_id: 'emp_salem' },
+      trusted_employee: { id: 'emp_salem', name: 'Salem', model_key: 'muse-spark' },
+      employees_by_department: [{ department_name: 'Core', employees: [{ id: 'emp_salem', name: 'Salem', model_key: 'muse-spark', is_trusted: true }] }],
+      catalog_models: [{ model_key: 'gemini-4-carbon-low' }],
+    };
+
+    const { lastFrame, stdin, unmount } = renderInkTest(
+      React.createElement(FunctionalTerminalApp, {
+        gateway: gw,
+        workspace,
+        workspaceContext: wsCtx,
+        apiClient: fakeApi,
+        noColor: true,
+      })
+    );
+    await new Promise((r) => setTimeout(r, 60));
+
+    // 1. Escribir `/` y navegar con ↓ más allá de la fila 7 (scroll en autocompletado)
+    stdin.write('/');
+    await new Promise((r) => setTimeout(r, 40));
+    assert.ok(lastFrame().includes('↑/↓ elegir · Tab completar · Enter aceptar'));
+    assert.ok(lastFrame().includes('[1-7/'));
+    for (let i = 0; i < 8; i++) {
+      stdin.write('\x1b[B'); // Down arrow
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const scrolledFrame = lastFrame();
+    assert.ok(!scrolledFrame.includes('[1-7/'), 'Scroll debe avanzar ventana tras fila 7');
+    stdin.write('\x1b'); // Esc limpia composer
+    await new Promise((r) => setTimeout(r, 80));
+
+    // 2. `/masco` + Enter acepta sugerencia `/mascota`
+    stdin.write('/masco');
+    await new Promise((r) => setTimeout(r, 40));
+    assert.ok(lastFrame().includes('/mascota'));
+    stdin.write('\r');
+    await new Promise((r) => setTimeout(r, 70));
+    assert.ok(lastFrame().includes('Mascota Guía INAGATE'), 'Enter en /masco debe activar /mascota');
+    stdin.write('\x1b'); // Esc cierra picker mascota
+    await new Promise((r) => setTimeout(r, 80));
+
+    // 3. `/company` picker muestra '+ Crear empresa nueva…' y `/company nueva` crea empresa real
+    stdin.write('/company');
+    await new Promise((r) => setTimeout(r, 40));
+    stdin.write('\r');
+    await new Promise((r) => setTimeout(r, 80));
+    assert.ok(lastFrame().includes('+ Crear empresa nueva…'), `Picker /company no mostró crear:\n${lastFrame()}`);
+    stdin.write('\x1b');
+    await new Promise((r) => setTimeout(r, 80));
+
+    stdin.write('/company nueva "Nova Lab" "Sofía"');
+    await new Promise((r) => setTimeout(r, 40));
+    stdin.write('\r');
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(createdReq?.name, 'Nova Lab');
+    assert.equal(createdReq?.trustedEmployeeName, 'Sofía');
+    assert.ok(lastFrame().includes('Empresa creada y activa: Nova Lab'));
+    assert.ok(lastFrame().includes('Sofía'));
+
+    await gw.stop();
+    unmount();
+  });
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 }
