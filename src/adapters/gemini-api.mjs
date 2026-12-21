@@ -9,11 +9,16 @@
 
 import { GatewayError, ERROR_CODES } from '../errors.mjs';
 import {
+  ABORT_ORIGINS,
   ProviderAdapter,
   buildListingUrl,
   classifyProviderError,
+  createAbortReason,
   enforceAdapterStreamContract,
+  extractAbortInfo,
+  isAbortLikeError,
   readBoundedText,
+  wrapErrorWithTrace,
 } from './base.mjs';
 
 const SUPPORTED_EFFORTS = Object.freeze(['none', 'low', 'medium', 'high']);
@@ -93,11 +98,24 @@ export class GeminiApiAdapter extends ProviderAdapter {
     const taskId = request.taskId || `gem_${Date.now()}`;
     const controller = new AbortController();
     this._activeControllers.set(taskId, controller);
-    const onOuterAbort = () => controller.abort();
-    signal?.addEventListener('abort', onOuterAbort, { once: true });
+    const onOuterAbort = () => {
+      const info = extractAbortInfo(signal, null);
+      controller.abort(createAbortReason(info.abort_origin || ABORT_ORIGINS.CALLER_CANCEL, {
+        message: info.message || 'Ejecución cancelada por señal externa.',
+        timeoutMs: info.timeout_ms,
+        timeoutSource: info.timeout_source,
+        source: info.source || 'external_signal',
+        taskId,
+      }));
+    };
+    if (signal?.aborted) onOuterAbort();
+    else signal?.addEventListener('abort', onOuterAbort, { once: true });
 
     const self = this;
     async function* inner() {
+      if (controller.signal.aborted) {
+        throw controller.signal.reason || new DOMException('This operation was aborted', 'AbortError');
+      }
       const apiKey = self._resolveApiKey(request);
       if (!apiKey) {
         throw new GatewayError(ERROR_CODES.PROVIDER_AUTH_FAILED, 'Falta API key para Gemini API.', { status: 401 });
@@ -159,6 +177,21 @@ export class GeminiApiAdapter extends ProviderAdapter {
 
     try {
       yield* enforceAdapterStreamContract(inner(), { signal: controller.signal });
+    } catch (err) {
+      if (isAbortLikeError(err, controller.signal)) {
+        throw wrapErrorWithTrace(err, {
+          signal: controller.signal,
+          fallbackContext: {
+            component: `adapter:${this.id}`,
+            sourceFile: 'src/adapters/gemini-api.mjs',
+            provider: this.id,
+            model: request.model || 'gemini-2.5-flash',
+            taskId,
+            promptChars: String(request.prompt || '').length,
+          },
+        });
+      }
+      throw err;
     } finally {
       signal?.removeEventListener('abort', onOuterAbort);
       this._activeControllers.delete(taskId);

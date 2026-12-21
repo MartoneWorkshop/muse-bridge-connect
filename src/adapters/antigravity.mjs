@@ -9,11 +9,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  ABORT_ORIGINS,
   ProviderAdapter,
   classifyProviderError,
+  createAbortReason,
   enforceAdapterStreamContract,
+  extractAbortInfo,
+  isAbortLikeError,
   resolveExecutableOnPath,
   runManagedSubprocess,
+  wrapErrorWithTrace,
 } from './base.mjs';
 import { scrubbedParentEnv } from '../gateway/credential-proxy.mjs';
 
@@ -95,8 +100,18 @@ export class AntigravityAdapter extends ProviderAdapter {
     const controller = new AbortController();
     this._activeControllers.set(taskId, controller);
 
-    const onOuterAbort = () => controller.abort();
-    signal?.addEventListener('abort', onOuterAbort, { once: true });
+    const onOuterAbort = () => {
+      const info = extractAbortInfo(signal, null);
+      controller.abort(createAbortReason(info.abort_origin || ABORT_ORIGINS.CALLER_CANCEL, {
+        message: info.message || 'Ejecución cancelada por señal externa.',
+        timeoutMs: info.timeout_ms,
+        timeoutSource: info.timeout_source,
+        source: info.source || 'external_signal',
+        taskId,
+      }));
+    };
+    if (signal?.aborted) onOuterAbort();
+    else signal?.addEventListener('abort', onOuterAbort, { once: true });
 
     const self = this;
     async function* inner() {
@@ -178,6 +193,14 @@ export class AntigravityAdapter extends ProviderAdapter {
           cwd: request.cwd || process.cwd(),
           env,
           timeoutMs: request.timeoutMs || self.timeoutMs,
+          timeoutSource: request.timeoutSource || (request.timeoutMs ? 'request_option' : 'adapter_default'),
+          traceMeta: {
+            provider: self.id,
+            model: model || null,
+            taskId,
+            promptChars: String(request.prompt || '').length,
+            streaming: Boolean(request.outputFormat === 'stream-json'),
+          },
           signal: controller.signal,
           ...(self.spawnFn ? { spawnFn: self.spawnFn } : {}),
           onStdoutLine: (line) => {
@@ -238,6 +261,23 @@ export class AntigravityAdapter extends ProviderAdapter {
 
     try {
       yield* enforceAdapterStreamContract(inner(), { signal: controller.signal });
+    } catch (err) {
+      if (isAbortLikeError(err, controller.signal)) {
+        throw wrapErrorWithTrace(err, {
+          signal: controller.signal,
+          fallbackContext: {
+            component: `adapter:${this.id}`,
+            sourceFile: 'src/adapters/antigravity.mjs',
+            provider: this.id,
+            model: request.model || this.defaultModel || null,
+            taskId,
+            timeoutMs: request.timeoutMs || this.timeoutMs,
+            timeoutSource: request.timeoutSource || (request.timeoutMs ? 'request_option' : 'adapter_default'),
+            promptChars: String(request.prompt || '').length,
+          },
+        });
+      }
+      throw err;
     } finally {
       signal?.removeEventListener('abort', onOuterAbort);
       this._activeControllers.delete(taskId);

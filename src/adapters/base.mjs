@@ -14,6 +14,39 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { GatewayError, ERROR_CODES } from '../errors.mjs';
+import {
+  ABORT_ORIGINS,
+  DEFAULT_ADAPTER_TIMEOUTS,
+  INFERENCE_TRACE_SCHEMA_VERSION,
+  TRACE_PHASES,
+  VALID_ABORT_ORIGINS,
+  buildInferenceTrace,
+  classifyHttpAbortOrigin,
+  createAbortReason,
+  extractAbortInfo,
+  extractSafeHost,
+  isAbortLikeError,
+  redactMotherPromptMarkers,
+  summarizeCollectedEvents,
+  wrapErrorWithTrace,
+} from './trace.mjs';
+
+export {
+  ABORT_ORIGINS,
+  DEFAULT_ADAPTER_TIMEOUTS,
+  INFERENCE_TRACE_SCHEMA_VERSION,
+  TRACE_PHASES,
+  VALID_ABORT_ORIGINS,
+  buildInferenceTrace,
+  classifyHttpAbortOrigin,
+  createAbortReason,
+  extractAbortInfo,
+  extractSafeHost,
+  isAbortLikeError,
+  redactMotherPromptMarkers,
+  summarizeCollectedEvents,
+  wrapErrorWithTrace,
+};
 
 export const MAX_DISCOVERY_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_COOLDOWN_MS = 6 * 3600 * 1000;
@@ -235,15 +268,81 @@ export function runManagedSubprocess({
   env = {},
   stdinText = null,
   timeoutMs = 180_000,
+  timeoutSource = 'adapter_default',
   signal = undefined,
   spawnFn = spawn,
   onChild = null,
   onStdoutLine = null,
   onStderrLine = null,
+  traceMeta = null,
 } = {}) {
   return new Promise((resolve, reject) => {
+    const startedMs = Date.now();
+    const startedAt = new Date(startedMs).toISOString();
+    let ttfbMs = null;
+    let firstTokenMs = null;
+    let chunksReceived = 0;
+    let lastChunkAt = null;
+    let stdout = '';
+    let stderr = '';
+
+    const makeSubprocessFailureTrace = ({ abortOrigin, errorCode, errorMessage, effectiveTimeoutMs = timeoutMs, effectiveTimeoutSource = timeoutSource }) => {
+      const now = Date.now();
+      return buildInferenceTrace({
+        component: traceMeta?.component || `adapter:${traceMeta?.provider || 'subprocess'}`,
+        sourceFile: 'src/adapters/base.mjs',
+        provider: traceMeta?.provider || null,
+        providerHost: traceMeta?.providerHost || null,
+        model: traceMeta?.model || null,
+        taskId: traceMeta?.taskId || null,
+        phase: chunksReceived > 0 ? TRACE_PHASES.STREAMING : TRACE_PHASES.CONNECT,
+        turnIndex: traceMeta?.turnIndex ?? 1,
+        attempt: traceMeta?.attempt ?? 1,
+        startedAt,
+        turnStartedAt: startedAt,
+        elapsedMs: now - startedMs,
+        timeoutMs: effectiveTimeoutMs,
+        timeoutSource: effectiveTimeoutSource,
+        timeouts: {
+          total_ms: timeoutMs,
+          total_source: timeoutSource,
+          first_token_ms: null,
+          first_token_source: null,
+          idle_ms: null,
+          idle_source: null,
+        },
+        streaming: Boolean(traceMeta?.streaming ?? true),
+        ttfbMs,
+        firstTokenMs,
+        chunksReceived,
+        lastChunkAgeMs: lastChunkAt !== null ? Math.max(0, now - lastChunkAt) : null,
+        httpStatus: null,
+        promptChars: traceMeta?.promptChars ?? 0,
+        abortOrigin,
+        errorCode,
+        errorMessage,
+        partialText: stdout,
+        inferenceTurnsStarted: null,
+        inferenceTurnsCompleted: null,
+        usagePartial: { usage_reported: false, estimated_stream_chunks: chunksReceived },
+      });
+    };
+
     if (signal?.aborted) {
-      reject(new GatewayError(ERROR_CODES.PROVIDER_ABORTED, 'Ejecución abortada antes de lanzar subproceso.', { status: 499 }));
+      const info = extractAbortInfo(signal, null);
+      const origin = info.abort_origin || ABORT_ORIGINS.CALLER_CANCEL;
+      const msg = info.message || 'Ejecución abortada antes de lanzar subproceso.';
+      const trace = makeSubprocessFailureTrace({
+        abortOrigin: origin,
+        errorCode: ERROR_CODES.PROVIDER_ABORTED,
+        errorMessage: msg,
+        effectiveTimeoutMs: info.timeout_ms ?? timeoutMs,
+        effectiveTimeoutSource: info.timeout_source || timeoutSource,
+      });
+      reject(new GatewayError(ERROR_CODES.PROVIDER_ABORTED, msg, {
+        status: origin === ABORT_ORIGINS.CALLER_CANCEL ? 499 : 504,
+        detail: { abort_origin: origin, timeout_ms: trace.timeout_ms, timeout_source: trace.timeout_source, failure_trace: trace },
+      }));
       return;
     }
 
@@ -255,10 +354,9 @@ export function runManagedSubprocess({
     });
     if (typeof onChild === 'function') onChild(child);
 
-    let stdout = '';
-    let stderr = '';
     let settled = false;
     let aborted = false;
+    let abortError = null;
 
     const cleanup = () => {
       clearTimeout(timer);
@@ -266,24 +364,55 @@ export function runManagedSubprocess({
     };
 
     const onAbort = () => {
+      if (aborted || settled) return;
       aborted = true;
+      cleanup();
+      const info = extractAbortInfo(signal, null);
+      const origin = info.abort_origin || ABORT_ORIGINS.CALLER_CANCEL;
+      const status = origin === ABORT_ORIGINS.CALLER_CANCEL ? 499 : 504;
+      const msg = info.message || `Subproceso '${bin}' abortado (${origin}).`;
+      const trace = makeSubprocessFailureTrace({
+        abortOrigin: origin,
+        errorCode: ERROR_CODES.PROVIDER_ABORTED,
+        errorMessage: msg,
+        effectiveTimeoutMs: info.timeout_ms ?? timeoutMs,
+        effectiveTimeoutSource: info.timeout_source || timeoutSource,
+      });
+      abortError = new GatewayError(ERROR_CODES.PROVIDER_ABORTED, msg, {
+        status,
+        detail: { abort_origin: origin, timeout_ms: trace.timeout_ms, timeout_source: trace.timeout_source, failure_trace: trace },
+      });
       disposeChildProcessGroup(child).finally(() => {
         if (!settled) {
           settled = true;
-          cleanup();
-          reject(new GatewayError(ERROR_CODES.PROVIDER_ABORTED, `Subproceso '${bin}' abortado.`, { status: 499 }));
+          reject(abortError);
         }
       });
     };
     signal?.addEventListener('abort', onAbort, { once: true });
 
     const timer = setTimeout(() => {
+      if (aborted || settled) return;
       aborted = true;
+      cleanup();
+      const origin = ABORT_ORIGINS.LOCAL_TOTAL_TIMEOUT;
+      const msg = `Timeout local (${timeoutMs}ms, fuente=${timeoutSource}) ejecutando '${bin}'.`;
+      const trace = makeSubprocessFailureTrace({
+        abortOrigin: origin,
+        errorCode: ERROR_CODES.PROVIDER_ABORTED,
+        errorMessage: msg,
+        effectiveTimeoutMs: timeoutMs,
+        effectiveTimeoutSource: timeoutSource,
+      });
+      abortError = new GatewayError(ERROR_CODES.PROVIDER_ABORTED, msg, {
+        status: 504,
+        retryable: true,
+        detail: { abort_origin: origin, timeout_ms: timeoutMs, timeout_source: timeoutSource, failure_trace: trace },
+      });
       disposeChildProcessGroup(child).finally(() => {
         if (!settled) {
           settled = true;
-          cleanup();
-          reject(new GatewayError(ERROR_CODES.PROVIDER_SERVER_ERROR, `Timeout (${timeoutMs}ms) ejecutando '${bin}'.`, { status: 504, retryable: true }));
+          reject(abortError);
         }
       });
     }, timeoutMs);
@@ -292,6 +421,11 @@ export function runManagedSubprocess({
     let stdoutLineBuf = '';
     let stderrLineBuf = '';
     child.stdout?.on('data', (chunk) => {
+      const now = Date.now();
+      if (ttfbMs === null) ttfbMs = now - startedMs;
+      if (firstTokenMs === null) firstTokenMs = now - startedMs;
+      chunksReceived += 1;
+      lastChunkAt = now;
       const str = chunk.toString('utf8');
       stdout += str;
       if (typeof onStdoutLine === 'function') {
@@ -307,6 +441,8 @@ export function runManagedSubprocess({
       }
     });
     child.stderr?.on('data', (chunk) => {
+      const now = Date.now();
+      if (ttfbMs === null) ttfbMs = now - startedMs;
       const str = chunk.toString('utf8');
       stderr += str;
       if (typeof onStderrLine === 'function') {
@@ -326,7 +462,14 @@ export function runManagedSubprocess({
       if (settled) return;
       settled = true;
       cleanup();
-      reject(classifyProviderError({ message: err.message }));
+      const gwErr = classifyProviderError({ message: err.message });
+      const trace = makeSubprocessFailureTrace({
+        abortOrigin: ABORT_ORIGINS.NETWORK,
+        errorCode: gwErr.code,
+        errorMessage: gwErr.message,
+      });
+      gwErr.detail = { ...(gwErr.detail || {}), abort_origin: ABORT_ORIGINS.NETWORK, failure_trace: trace };
+      reject(gwErr);
     });
 
     child.once('close', (code, sig) => {
@@ -340,7 +483,21 @@ export function runManagedSubprocess({
         try { onStderrLine(stderrLineBuf.trim()); } catch { /* ignore */ }
       }
       if (aborted) {
-        reject(new GatewayError(ERROR_CODES.PROVIDER_ABORTED, `Subproceso '${bin}' cancelado.`, { status: 499 }));
+        if (abortError) {
+          reject(abortError);
+          return;
+        }
+        const effectiveOrigin = ABORT_ORIGINS.CALLER_CANCEL;
+        const msg = `Subproceso '${bin}' cancelado (${effectiveOrigin}).`;
+        const trace = makeSubprocessFailureTrace({
+          abortOrigin: effectiveOrigin,
+          errorCode: ERROR_CODES.PROVIDER_ABORTED,
+          errorMessage: msg,
+        });
+        reject(new GatewayError(ERROR_CODES.PROVIDER_ABORTED, msg, {
+          status: 499,
+          detail: { abort_origin: effectiveOrigin, timeout_ms: trace.timeout_ms, timeout_source: trace.timeout_source, failure_trace: trace },
+        }));
         return;
       }
       resolve({ exitCode: code ?? 1, signal: sig || null, stdout, stderr });
@@ -367,7 +524,16 @@ export async function* enforceAdapterStreamContract(iterable, { signal = undefin
   let sawUsage = false;
   for await (const evt of iterable) {
     if (signal?.aborted) {
-      throw new GatewayError(ERROR_CODES.PROVIDER_ABORTED, 'Stream abortado por señal.', { status: 499 });
+      const info = extractAbortInfo(signal, null);
+      const origin = info.abort_origin || ABORT_ORIGINS.CALLER_CANCEL;
+      throw new GatewayError(ERROR_CODES.PROVIDER_ABORTED, info.message || 'Stream abortado por señal.', {
+        status: origin === ABORT_ORIGINS.CALLER_CANCEL ? 499 : 504,
+        detail: {
+          abort_origin: origin,
+          ...(info.timeout_ms ? { timeout_ms: info.timeout_ms } : {}),
+          ...(info.timeout_source ? { timeout_source: info.timeout_source } : {}),
+        },
+      });
     }
     if (finished) {
       throw new GatewayError(
@@ -449,10 +615,14 @@ export class ProviderAdapter {
     throw new GatewayError(ERROR_CODES.UNSUPPORTED_OPTION, `execute() no implementado en '${this.id}'.`, { status: 501 });
   }
 
-  async cancel(taskId) {
+  async cancel(taskId, { reason = 'adapter.cancel' } = {}) {
     const controller = this._activeControllers.get(taskId);
     if (!controller) return false;
-    controller.abort();
+    controller.abort(createAbortReason(ABORT_ORIGINS.CALLER_CANCEL, {
+      message: `Tarea '${taskId}' cancelada explícitamente vía ${this.id}.cancel().`,
+      source: reason,
+      taskId,
+    }));
     this._activeControllers.delete(taskId);
     return true;
   }

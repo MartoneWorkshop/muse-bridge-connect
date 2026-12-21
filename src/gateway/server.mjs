@@ -15,6 +15,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { GatewayError, ERROR_CODES, safeErrorMessage } from '../errors.mjs';
+import { extractSafeHost, redactMotherPromptMarkers, summarizeCollectedEvents, wrapErrorWithTrace } from '../adapters/trace.mjs';
 import { assertSafeLoopbackBind, bindUrlHost } from './net-guard.mjs';
 import { RunOutputStore } from './output-ring.mjs';
 import { NotificationManager } from './notifications.mjs';
@@ -857,7 +858,13 @@ export class LocalGatewayServer {
     } catch (err) {
       const status = err instanceof GatewayError ? err.status : 500;
       const code = err instanceof GatewayError ? err.code : 'INTERNAL_ERROR';
-      return sendJson(res, status, { ok: false, error: safeErrorMessage(err), code });
+      const tracePayload = err instanceof GatewayError && err.detail?.failure_trace
+        ? {
+          abort_origin: err.detail.abort_origin || err.detail.failure_trace.abort_origin || null,
+          failure_trace: err.detail.failure_trace,
+        }
+        : {};
+      return sendJson(res, status, { ok: false, error: redactMotherPromptMarkers(safeErrorMessage(err)), code, ...tracePayload });
     }
   }
 
@@ -910,8 +917,10 @@ export class LocalGatewayServer {
         });
       }
 
+      const execStartedMs = Date.now();
+      const execStartedAt = new Date(execStartedMs).toISOString();
+      const collected = { text: '', usage: null, finishReason: null, events: [], accountId: account?.id || null };
       try {
-        const collected = { text: '', usage: null, finishReason: null, events: [], accountId: account?.id || null };
         for await (const evt of adapter.execute({
           taskId,
           model,
@@ -932,8 +941,27 @@ export class LocalGatewayServer {
         this.finishTask(tracked.id, { status: 'completed', summary: collected.text.slice(0, 120) });
         return collected;
       } catch (err) {
-        this.finishTask(tracked.id, { status: 'failed', summary: safeErrorMessage(err) });
-        throw err;
+        const collectedPartial = summarizeCollectedEvents(collected, { provider, model });
+        const enrichedErr = wrapErrorWithTrace(err, {
+          collectedPartial,
+          signal,
+          fallbackContext: {
+            component: 'gateway:executeThroughPool',
+            sourceFile: 'src/gateway/server.mjs',
+            provider,
+            providerHost: extractSafeHost(extraOptions?.baseUrl || account?.baseUrl || adapter.baseUrl || null),
+            model,
+            taskId,
+            startedAt: execStartedAt,
+            elapsedMs: Date.now() - execStartedMs,
+            timeoutMs: extraOptions?.timeoutMs ?? null,
+            timeoutSource: extraOptions?.timeoutSource ?? null,
+            streaming: extraOptions?.stream !== false,
+            promptChars: String(prompt || '').length,
+          },
+        });
+        this.finishTask(tracked.id, { status: 'failed', summary: safeErrorMessage(enrichedErr) });
+        throw enrichedErr;
       } finally {
         if (proxySession && this.credentialProxy) {
           this.credentialProxy.revokeTaskSession(proxySession.sessionId);

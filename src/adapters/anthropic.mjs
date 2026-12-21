@@ -9,13 +9,18 @@
 
 import { GatewayError, ERROR_CODES } from '../errors.mjs';
 import {
+  ABORT_ORIGINS,
   ProviderAdapter,
   buildListingUrl,
   classifyProviderError,
+  createAbortReason,
   enforceAdapterStreamContract,
+  extractAbortInfo,
+  isAbortLikeError,
   readBoundedText,
   resolveExecutableOnPath,
   runManagedSubprocess,
+  wrapErrorWithTrace,
 } from './base.mjs';
 import { scrubbedParentEnv, sdkEnvironmentOverlay } from '../gateway/credential-proxy.mjs';
 
@@ -161,8 +166,18 @@ export class AnthropicAdapter extends ProviderAdapter {
     const taskId = request.taskId || `ant_${Date.now()}`;
     const controller = new AbortController();
     this._activeControllers.set(taskId, controller);
-    const onOuterAbort = () => controller.abort();
-    signal?.addEventListener('abort', onOuterAbort, { once: true });
+    const onOuterAbort = () => {
+      const info = extractAbortInfo(signal, null);
+      controller.abort(createAbortReason(info.abort_origin || ABORT_ORIGINS.CALLER_CANCEL, {
+        message: info.message || 'Ejecución cancelada por señal externa.',
+        timeoutMs: info.timeout_ms,
+        timeoutSource: info.timeout_source,
+        source: info.source || 'external_signal',
+        taskId,
+      }));
+    };
+    if (signal?.aborted) onOuterAbort();
+    else signal?.addEventListener('abort', onOuterAbort, { once: true });
 
     const self = this;
     const mode = request.mode || request.account?.mode || (this._resolveApiKey(request) ? 'api' : 'cli');
@@ -187,6 +202,14 @@ export class AnthropicAdapter extends ProviderAdapter {
           cwd: request.cwd || process.cwd(),
           env: finalEnv,
           timeoutMs: request.timeoutMs || self.timeoutMs,
+          timeoutSource: request.timeoutSource || (request.timeoutMs ? 'request_option' : 'adapter_default'),
+          traceMeta: {
+            provider: self.id,
+            model: request.model || null,
+            taskId,
+            promptChars: String(request.prompt || '').length,
+            streaming: true,
+          },
           signal: controller.signal,
           ...(self.spawnFn ? { spawnFn: self.spawnFn } : {}),
         });
@@ -267,6 +290,23 @@ export class AnthropicAdapter extends ProviderAdapter {
 
     try {
       yield* enforceAdapterStreamContract(inner(), { signal: controller.signal });
+    } catch (err) {
+      if (isAbortLikeError(err, controller.signal)) {
+        throw wrapErrorWithTrace(err, {
+          signal: controller.signal,
+          fallbackContext: {
+            component: `adapter:${this.id}`,
+            sourceFile: 'src/adapters/anthropic.mjs',
+            provider: this.id,
+            model: request.model || null,
+            taskId,
+            timeoutMs: request.timeoutMs || this.timeoutMs,
+            timeoutSource: request.timeoutSource || (request.timeoutMs ? 'request_option' : 'adapter_default'),
+            promptChars: String(request.prompt || '').length,
+          },
+        });
+      }
+      throw err;
     } finally {
       signal?.removeEventListener('abort', onOuterAbort);
       this._activeControllers.delete(taskId);

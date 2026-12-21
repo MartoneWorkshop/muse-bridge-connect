@@ -8,14 +8,23 @@
  * Implementado bajo gobernanza INAGATE.
  */
 
-import { GatewayError, ERROR_CODES } from '../errors.mjs';
+import { GatewayError, ERROR_CODES, safeErrorMessage } from '../errors.mjs';
 import {
+  ABORT_ORIGINS,
+  DEFAULT_ADAPTER_TIMEOUTS,
   MAX_DISCOVERY_RESPONSE_BYTES,
   ProviderAdapter,
+  TRACE_PHASES,
+  buildInferenceTrace,
   buildListingUrl,
+  classifyHttpAbortOrigin,
   classifyProviderError,
+  createAbortReason,
   enforceAdapterStreamContract,
+  extractAbortInfo,
+  extractSafeHost,
   readBoundedText,
+  redactMotherPromptMarkers,
 } from './base.mjs';
 import {
   LOCAL_AGENT_SYSTEM_PROMPT,
@@ -38,7 +47,52 @@ function extractThinkAndText(rawContent = '', explicitReasoning = '') {
 }
 
 export const RETRYABLE_TUNNEL_STATUS = new Set([502, 503, 504, 524]);
-async function consumeOpenAISseStream(res, { onChunk }) {
+
+export const DEFAULT_OPENAI_COMPAT_TIMEOUTS = Object.freeze({
+  totalMs: Number(process.env.INAGATE_OPENAI_COMPAT_TIMEOUT_MS || DEFAULT_ADAPTER_TIMEOUTS.TOTAL_MS),
+  firstTokenMs: Number(process.env.INAGATE_FIRST_TOKEN_TIMEOUT_MS || DEFAULT_ADAPTER_TIMEOUTS.FIRST_TOKEN_MS),
+  idleMs: Number(process.env.INAGATE_IDLE_TIMEOUT_MS || DEFAULT_ADAPTER_TIMEOUTS.IDLE_MS),
+});
+
+function resolveTimeoutSetting(reqVal, reqSource, ctorVal, envVal, defaultVal) {
+  if (reqVal === null || reqVal === 0) {
+    return { ms: 0, source: reqSource || 'request_disabled' };
+  }
+  if (reqVal !== undefined && Number.isFinite(Number(reqVal)) && Number(reqVal) > 0) {
+    return { ms: Math.max(1, Math.round(Number(reqVal))), source: reqSource || 'request_option' };
+  }
+  if (ctorVal === null || ctorVal === 0) {
+    return { ms: 0, source: 'adapter_disabled' };
+  }
+  if (ctorVal !== undefined && Number.isFinite(Number(ctorVal)) && Number(ctorVal) > 0) {
+    return { ms: Math.max(1, Math.round(Number(ctorVal))), source: 'adapter_config' };
+  }
+  if (envVal && Number.isFinite(Number(envVal)) && Number(envVal) > 0) {
+    return { ms: Math.max(1, Math.round(Number(envVal))), source: 'env' };
+  }
+  return { ms: defaultVal, source: 'adapter_default' };
+}
+
+function abortableDelay(ms, signal) {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason || new DOMException('This operation was aborted', 'AbortError'));
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(t);
+      reject(signal.reason || new DOMException('This operation was aborted', 'AbortError'));
+    };
+    const t = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function consumeOpenAISseStream(res, { onChunk, onRawChunk = null }) {
   const reader = res.body.getReader();
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
@@ -47,6 +101,7 @@ async function consumeOpenAISseStream(res, { onChunk }) {
   let finishReason = 'stop';
   let responseModel = null;
   let usageObj = { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 };
+  let usageReported = false;
   let streamedTokens = 0;
   const toolCallsByIndex = new Map();
 
@@ -63,6 +118,7 @@ async function consumeOpenAISseStream(res, { onChunk }) {
     }
     if (chunk.model) responseModel = chunk.model;
     if (chunk.usage) {
+      usageReported = true;
       usageObj = {
         input_tokens: Number(chunk.usage.prompt_tokens || 0),
         output_tokens: Number(chunk.usage.completion_tokens || 0),
@@ -96,13 +152,20 @@ async function consumeOpenAISseStream(res, { onChunk }) {
       onChunk(deltaOut, {
         ...usageObj,
         output_tokens: usageObj.output_tokens || streamedTokens,
-      }, { isToolDelta: !deltaOut && sawToolDelta });
+      }, {
+        isToolDelta: !deltaOut && sawToolDelta,
+        dText,
+        dReason,
+        usageReported,
+        streamedTokens,
+      });
     }
   };
 
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
+    if (typeof onRawChunk === 'function') onRawChunk(value);
     buffer += decoder.decode(value, { stream: true });
     let nl;
     while ((nl = buffer.indexOf('\n')) >= 0) {
@@ -120,6 +183,8 @@ async function consumeOpenAISseStream(res, { onChunk }) {
     explicitReasoning,
     toolCalls: Array.from(toolCallsByIndex.values()),
     usageObj,
+    usageReported,
+    streamedTokens,
     finishReason,
     responseModel,
   };
@@ -145,6 +210,10 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
     credentialStore = null,
     fetchFn = globalThis.fetch,
     maxDiscoveryBytes = MAX_DISCOVERY_RESPONSE_BYTES,
+    timeoutMs = undefined,
+    firstTokenTimeoutMs = undefined,
+    idleTimeoutMs = undefined,
+    retryDelayMs = 3000,
   } = {}) {
     super({
       id,
@@ -156,6 +225,10 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
     this.credentialStore = credentialStore;
     this.fetchFn = fetchFn;
     this.maxDiscoveryBytes = maxDiscoveryBytes;
+    this.timeoutMs = timeoutMs;
+    this.firstTokenTimeoutMs = firstTokenTimeoutMs;
+    this.idleTimeoutMs = idleTimeoutMs;
+    this.retryDelayMs = Number.isFinite(Number(retryDelayMs)) && Number(retryDelayMs) >= 0 ? Number(retryDelayMs) : 3000;
   }
 
   _resolveApiKey(request = {}) {
@@ -225,17 +298,167 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
     const taskId = request.taskId || `compat_${Date.now()}`;
     const controller = new AbortController();
     this._activeControllers.set(taskId, controller);
-    const onOuterAbort = () => controller.abort();
-    signal?.addEventListener('abort', onOuterAbort, { once: true });
 
-    const totalTimeoutMs = request.timeoutMs ? Math.max(5000, Number(request.timeoutMs)) : 0;
-    const timeoutTimer = totalTimeoutMs > 0
-      ? setTimeout(() => controller.abort(), totalTimeoutMs)
+    const onOuterAbort = () => {
+      const extInfo = extractAbortInfo(signal, null);
+      controller.abort(createAbortReason(extInfo.abort_origin || ABORT_ORIGINS.CALLER_CANCEL, {
+        message: extInfo.message || 'Ejecución cancelada por señal externa del llamador.',
+        timeoutMs: extInfo.timeout_ms,
+        timeoutSource: extInfo.timeout_source,
+        source: extInfo.source || 'external_signal',
+        taskId,
+      }));
+    };
+    if (signal?.aborted) {
+      onOuterAbort();
+    } else {
+      signal?.addEventListener('abort', onOuterAbort, { once: true });
+    }
+
+    const totalCfg = resolveTimeoutSetting(
+      request.timeoutMs,
+      request.timeoutSource,
+      this.timeoutMs,
+      process.env.INAGATE_OPENAI_COMPAT_TIMEOUT_MS,
+      DEFAULT_ADAPTER_TIMEOUTS.TOTAL_MS
+    );
+    const firstTokenCfg = resolveTimeoutSetting(
+      request.firstTokenTimeoutMs,
+      request.firstTokenTimeoutSource,
+      this.firstTokenTimeoutMs,
+      process.env.INAGATE_FIRST_TOKEN_TIMEOUT_MS,
+      DEFAULT_ADAPTER_TIMEOUTS.FIRST_TOKEN_MS
+    );
+    const idleCfg = resolveTimeoutSetting(
+      request.idleTimeoutMs,
+      request.idleTimeoutSource,
+      this.idleTimeoutMs,
+      process.env.INAGATE_IDLE_TIMEOUT_MS,
+      DEFAULT_ADAPTER_TIMEOUTS.IDLE_MS
+    );
+    const wantStream = request.stream !== false;
+    const timeoutsSummary = {
+      total_ms: totalCfg.ms > 0 ? totalCfg.ms : null,
+      total_source: totalCfg.source,
+      first_token_ms: wantStream && firstTokenCfg.ms > 0 ? firstTokenCfg.ms : null,
+      first_token_source: wantStream ? firstTokenCfg.source : 'not_applicable_non_stream',
+      idle_ms: wantStream && idleCfg.ms > 0 ? idleCfg.ms : null,
+      idle_source: wantStream ? idleCfg.source : 'not_applicable_non_stream',
+    };
+
+    const timeoutTimer = totalCfg.ms > 0
+      ? setTimeout(() => {
+        controller.abort(createAbortReason(ABORT_ORIGINS.LOCAL_TOTAL_TIMEOUT, {
+          message: `Timeout total local excedido (${totalCfg.ms}ms, fuente=${totalCfg.source}).`,
+          timeoutMs: totalCfg.ms,
+          timeoutSource: totalCfg.source,
+          source: 'total_timeout_timer',
+          taskId,
+        }));
+      }, totalCfg.ms)
       : null;
-    timeoutTimer?.unref?.();
+
+    const base = String(request.baseUrl || request.account?.baseUrl || this.baseUrl).replace(/\/+$/, '');
+    const providerHost = extractSafeHost(base);
+    const requestedModel = request.model || 'llama3.2';
+    const promptChars = String(request.prompt || '').length;
+    const execStartedMs = Date.now();
+    const execStartedAt = new Date(execStartedMs).toISOString();
+
+    const traceState = {
+      phase: TRACE_PHASES.CONNECT,
+      turnIndex: 0,
+      attempt: 0,
+      turnStartedMs: execStartedMs,
+      turnStartedAt: execStartedAt,
+      ttfbMs: null,
+      firstTokenMs: null,
+      chunksReceived: 0,
+      totalChunksReceived: 0,
+      lastChunkAt: null,
+      httpStatus: null,
+      partialText: '',
+      partialReasoning: '',
+      toolsExecuted: [],
+      attemptsHistory: [],
+      inferenceTurnsStarted: 0,
+      inferenceTurnsCompleted: 0,
+      usageReported: false,
+      totalUsage: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 },
+      inFlightUsage: null,
+      finalModel: requestedModel,
+    };
+
+    const buildCurrentTrace = ({
+      abortOrigin = null,
+      errorCode = null,
+      errorMessage = null,
+      triggerTimeoutMs = null,
+      triggerTimeoutSource = null,
+    } = {}) => {
+      const now = Date.now();
+      let effTimeoutMs = triggerTimeoutMs;
+      let effTimeoutSource = triggerTimeoutSource;
+      if (effTimeoutMs === null) {
+        if (abortOrigin === ABORT_ORIGINS.LOCAL_FIRST_TOKEN_TIMEOUT) {
+          effTimeoutMs = timeoutsSummary.first_token_ms;
+          effTimeoutSource = timeoutsSummary.first_token_source;
+        } else if (abortOrigin === ABORT_ORIGINS.LOCAL_IDLE_TIMEOUT) {
+          effTimeoutMs = timeoutsSummary.idle_ms;
+          effTimeoutSource = timeoutsSummary.idle_source;
+        } else {
+          effTimeoutMs = timeoutsSummary.total_ms;
+          effTimeoutSource = timeoutsSummary.total_source;
+        }
+      }
+      return buildInferenceTrace({
+        component: `adapter:${this.id}`,
+        sourceFile: 'src/adapters/openai-compat.mjs',
+        provider: this.id,
+        providerHost,
+        model: traceState.finalModel || requestedModel,
+        taskId,
+        accountId: request.account?.id || null,
+        phase: traceState.phase,
+        turnIndex: traceState.turnIndex,
+        attempt: traceState.attempt,
+        startedAt: execStartedAt,
+        turnStartedAt: traceState.turnStartedAt,
+        elapsedMs: now - execStartedMs,
+        turnElapsedMs: now - traceState.turnStartedMs,
+        timeoutMs: effTimeoutMs,
+        timeoutSource: effTimeoutSource,
+        timeouts: timeoutsSummary,
+        streaming: wantStream,
+        ttfbMs: traceState.ttfbMs,
+        firstTokenMs: traceState.firstTokenMs,
+        chunksReceived: traceState.chunksReceived,
+        totalChunksReceived: traceState.totalChunksReceived,
+        lastChunkAgeMs: traceState.lastChunkAt !== null ? Math.max(0, now - traceState.lastChunkAt) : null,
+        httpStatus: traceState.httpStatus,
+        promptChars,
+        abortOrigin,
+        errorCode,
+        errorMessage,
+        partialText: traceState.partialText,
+        partialReasoning: traceState.partialReasoning,
+        toolsExecuted: traceState.toolsExecuted,
+        inferenceTurnsStarted: traceState.inferenceTurnsStarted,
+        inferenceTurnsCompleted: traceState.inferenceTurnsCompleted,
+        usagePartial: {
+          input_tokens: traceState.totalUsage.input_tokens + (traceState.inFlightUsage?.input_tokens || 0),
+          output_tokens: traceState.totalUsage.output_tokens + (traceState.inFlightUsage?.output_tokens || 0),
+          cache_read_tokens: traceState.totalUsage.cache_read_tokens + (traceState.inFlightUsage?.cache_read_tokens || 0),
+          cache_write_tokens: traceState.totalUsage.cache_write_tokens + (traceState.inFlightUsage?.cache_write_tokens || 0),
+          usage_reported: Boolean(traceState.usageReported || traceState.inFlightUsage !== null),
+          estimated_stream_chunks: traceState.totalChunksReceived,
+        },
+        attemptsHistory: traceState.attemptsHistory,
+      });
+    };
 
     const self = this;
-    async function invokeSingleTurn({ url, headers, model, messages, effort, wantStream, withTools, stepIndex }) {
+    async function invokeSingleTurn({ url, headers, model, messages, effort, withTools, stepIndex }) {
       const payload = {
         model,
         messages,
@@ -244,15 +467,72 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
         ...(wantStream ? { stream: true, stream_options: { include_usage: true } } : {}),
       };
 
-      const turnStartedAt = Date.now();
+      const turnStartedMs = Date.now();
+      traceState.turnIndex = stepIndex;
+      traceState.attempt = 0;
+      traceState.turnStartedMs = turnStartedMs;
+      traceState.turnStartedAt = new Date(turnStartedMs).toISOString();
+      traceState.phase = TRACE_PHASES.CONNECT;
+      traceState.ttfbMs = null;
+      traceState.firstTokenMs = null;
+      traceState.chunksReceived = 0;
+      traceState.lastChunkAt = null;
+      traceState.httpStatus = null;
+      traceState.partialText = '';
+      traceState.partialReasoning = '';
+      traceState.inFlightUsage = null;
+
       let waitTimer = null;
+      let firstTokenTimer = null;
+      let idleTimer = null;
+
+      const clearTurnTimers = () => {
+        if (waitTimer) { clearInterval(waitTimer); waitTimer = null; }
+        if (firstTokenTimer) { clearTimeout(firstTokenTimer); firstTokenTimer = null; }
+        if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+      };
+
+      const armFirstTokenTimer = () => {
+        if (firstTokenTimer) clearTimeout(firstTokenTimer);
+        if (wantStream && firstTokenCfg.ms > 0) {
+          firstTokenTimer = setTimeout(() => {
+            if (!controller.signal.aborted) {
+              controller.abort(createAbortReason(ABORT_ORIGINS.LOCAL_FIRST_TOKEN_TIMEOUT, {
+                message: `Timeout de primer token excedido (${firstTokenCfg.ms}ms, fuente=${firstTokenCfg.source}) en turno ${stepIndex}.`,
+                timeoutMs: firstTokenCfg.ms,
+                timeoutSource: firstTokenCfg.source,
+                source: 'first_token_timeout_timer',
+                taskId,
+              }));
+            }
+          }, firstTokenCfg.ms);
+        }
+      };
+
+      const resetIdleTimer = () => {
+        if (idleTimer) clearTimeout(idleTimer);
+        if (idleCfg.ms > 0) {
+          idleTimer = setTimeout(() => {
+            if (!controller.signal.aborted) {
+              controller.abort(createAbortReason(ABORT_ORIGINS.LOCAL_IDLE_TIMEOUT, {
+                message: `Timeout de inactividad entre chunks excedido (${idleCfg.ms}ms, fuente=${idleCfg.source}) en turno ${stepIndex} tras ${traceState.chunksReceived} chunks.`,
+                timeoutMs: idleCfg.ms,
+                timeoutSource: idleCfg.source,
+                source: 'idle_timeout_timer',
+                taskId,
+              }));
+            }
+          }, idleCfg.ms);
+        }
+      };
+
       if (typeof request.onStreamEvent === 'function') {
         waitTimer = setInterval(() => {
           try {
             request.onStreamEvent({
               type: 'waiting',
               step_index: stepIndex,
-              wait_ms: Date.now() - turnStartedAt,
+              wait_ms: Date.now() - turnStartedMs,
             });
           } catch {
             // non-fatal progress callback error
@@ -261,124 +541,224 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
         waitTimer.unref?.();
       }
 
-      let res;
-      // Tunel Cloudflare (quick tunnel): 524 = origen sin primer byte en ~100s.
-      // El streaming fluye una vez que Ollama emite; el riesgo es el think
-      // previo al primer token en modelos grandes. Reintento unico con
-      // reasoning_effort=low acorta ese think. 530 no se reintenta aca:
-      // origen muerto, lo corta el circuit-breaker de la banca.
-      for (let attempt = 0; attempt <= 1; attempt++) {
-        const attemptPayload = attempt === 0 ? payload : { ...payload, reasoning_effort: 'low' };
-        try {
-          res = await self.fetchFn(url, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify(attemptPayload),
-            signal: controller.signal,
-          });
-        } catch (fetchErr) {
-          if (attempt === 0 && !controller.signal.aborted) {
-            await new Promise((r) => setTimeout(r, 3000));
-            continue;
-          }
-          throw fetchErr;
-        }
-        if (res.ok || attempt === 1 || !RETRYABLE_TUNNEL_STATUS.has(res.status)) break;
-        await res.text().catch(() => '');
-        await new Promise((r) => setTimeout(r, 3000));
-      }
-      if (waitTimer) {
-        clearInterval(waitTimer);
-        waitTimer = null;
-      }
-      if (!res.ok) {
-        const rawErr = await res.text().catch(() => '');
-        throw classifyProviderError({ status: res.status, message: summarizeHttpErrorBody(res.status, rawErr), headers: res.headers });
-      }
-
-      const contentType = String(res.headers?.get?.('content-type') || '').toLowerCase();
-      let rawContent = '';
-      let explicitReasoning = '';
-      let toolCalls = [];
-      let usageObj = { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 };
-      let finishReason = 'stop';
-      let responseModel = null;
-
-      if (contentType.includes('text/event-stream') && res.body) {
-        let pendingDelta = '';
-        let lastEmitAt = 0;
-        const flushDelta = (uNow = usageObj) => {
-          if (!pendingDelta || typeof request.onStreamEvent !== 'function') return;
-          request.onStreamEvent({
-            type: 'step_update',
-            step_index: stepIndex,
-            text_delta: pendingDelta,
-            usage: uNow,
-          });
-          pendingDelta = '';
-          lastEmitAt = Date.now();
-        };
-        const streamed = await consumeOpenAISseStream(res, {
-          onChunk: (deltaText, uNow, meta) => {
-            if (meta?.isToolDelta && typeof request.onStreamEvent === 'function' && (Date.now() - lastEmitAt) >= 250) {
-              request.onStreamEvent({
-                type: 'step_update',
-                step_index: stepIndex,
-                text_delta: '',
-                tool_delta: true,
-                usage: uNow,
+      try {
+        let res;
+        // Tunel Cloudflare (quick tunnel): 524 = origen sin primer byte en ~100s.
+        // El streaming fluye una vez que Ollama emite; el riesgo es el think
+        // previo al primer token en modelos grandes. Reintento unico con
+        // reasoning_effort=low acorta ese think. 530 no se reintenta aca:
+        // origen muerto, lo corta el circuit-breaker de la banca.
+        for (let attemptIdx = 0; attemptIdx <= 1; attemptIdx++) {
+          traceState.attempt = attemptIdx + 1;
+          traceState.phase = TRACE_PHASES.CONNECT;
+          traceState.httpStatus = null;
+          const attemptStartMs = Date.now();
+          const attemptPayload = attemptIdx === 0 ? payload : { ...payload, reasoning_effort: 'low' };
+          armFirstTokenTimer();
+          try {
+            res = await self.fetchFn(url, {
+              method: 'POST',
+              headers,
+              body: JSON.stringify(attemptPayload),
+              signal: controller.signal,
+            });
+          } catch (fetchErr) {
+            if (firstTokenTimer) { clearTimeout(firstTokenTimer); firstTokenTimer = null; }
+            if (attemptIdx === 0 && !controller.signal.aborted) {
+              traceState.attemptsHistory.push({
+                turn_index: stepIndex,
+                attempt: traceState.attempt,
+                phase: TRACE_PHASES.CONNECT,
+                elapsed_ms: Date.now() - attemptStartMs,
+                http_status: null,
+                ok: false,
+                abort_origin: ABORT_ORIGINS.NETWORK,
               });
-              lastEmitAt = Date.now();
-              return;
+              await abortableDelay(self.retryDelayMs, controller.signal);
+              continue;
             }
-            pendingDelta += deltaText;
-            if (pendingDelta.length >= 8 || deltaText.includes('\n') || (Date.now() - lastEmitAt) >= 60) {
-              flushDelta(uNow);
-            }
-          },
-        });
-        flushDelta(streamed.usageObj);
-        rawContent = streamed.rawContent;
-        explicitReasoning = streamed.explicitReasoning;
-        toolCalls = streamed.toolCalls;
-        usageObj = streamed.usageObj;
-        finishReason = streamed.finishReason;
-        responseModel = streamed.responseModel;
-      } else {
-        const data = await res.json();
-        const choice = data.choices?.[0];
-        rawContent = choice?.message?.content || '';
-        explicitReasoning = choice?.message?.reasoning_content || choice?.message?.reasoning || '';
-        toolCalls = Array.isArray(choice?.message?.tool_calls) ? choice.message.tool_calls : [];
-        const u = data.usage || {};
-        usageObj = {
-          input_tokens: Number(u.prompt_tokens || 0),
-          output_tokens: Number(u.completion_tokens || 0),
-          cache_read_tokens: Number(u.prompt_tokens_details?.cached_tokens || 0),
-          cache_write_tokens: 0,
-        };
-        finishReason = choice?.finish_reason || 'stop';
-        responseModel = data.model || null;
-      }
+            throw fetchErr;
+          }
 
-      const { reasoning, text: extractedText } = extractThinkAndText(rawContent, explicitReasoning);
-      let finalText = extractedText;
-      if (withTools && toolCalls.length === 0 && /<tool_call>/i.test(extractedText)) {
-        const xmlParsed = parseFallbackXmlToolCalls(extractedText);
-        if (xmlParsed.toolCalls.length > 0) {
-          toolCalls = xmlParsed.toolCalls;
-          finalText = xmlParsed.cleanText;
+          traceState.httpStatus = res.status;
+          traceState.ttfbMs = Date.now() - turnStartedMs;
+
+          if (res.ok || attemptIdx === 1 || !RETRYABLE_TUNNEL_STATUS.has(res.status)) break;
+          if (firstTokenTimer) { clearTimeout(firstTokenTimer); firstTokenTimer = null; }
+          const retryRaw = await res.text().catch(() => '');
+          traceState.attemptsHistory.push({
+            turn_index: stepIndex,
+            attempt: traceState.attempt,
+            phase: TRACE_PHASES.CONNECT,
+            elapsed_ms: Date.now() - attemptStartMs,
+            ttfb_ms: traceState.ttfbMs,
+            http_status: res.status,
+            ok: false,
+            abort_origin: classifyHttpAbortOrigin(res.status, retryRaw, providerHost),
+          });
+          await abortableDelay(self.retryDelayMs, controller.signal);
         }
-      }
 
-      return {
-        reasoning,
-        text: finalText,
-        toolCalls,
-        usageObj,
-        finishReason,
-        responseModel,
-      };
+        if (waitTimer) {
+          clearInterval(waitTimer);
+          waitTimer = null;
+        }
+        if (!res.ok) {
+          clearTurnTimers();
+          const rawErr = await res.text().catch(() => '');
+          const httpOrigin = classifyHttpAbortOrigin(res.status, rawErr, providerHost);
+          const gwErr = classifyProviderError({
+            status: res.status,
+            message: summarizeHttpErrorBody(res.status, rawErr),
+            headers: res.headers,
+          });
+          gwErr.detail = {
+            ...(gwErr.detail || {}),
+            http_status: res.status,
+            abort_origin: httpOrigin,
+          };
+          throw gwErr;
+        }
+
+        const contentType = String(res.headers?.get?.('content-type') || '').toLowerCase();
+        let rawContent = '';
+        let explicitReasoning = '';
+        let toolCalls = [];
+        let usageObj = { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 };
+        let usageReported = false;
+        let finishReason = 'stop';
+        let responseModel = null;
+
+        traceState.phase = TRACE_PHASES.FIRST_TOKEN;
+
+        if (contentType.includes('text/event-stream') && res.body) {
+          let pendingDelta = '';
+          let lastEmitAt = 0;
+          const flushDelta = (uNow = usageObj) => {
+            if (!pendingDelta || typeof request.onStreamEvent !== 'function') return;
+            request.onStreamEvent({
+              type: 'step_update',
+              step_index: stepIndex,
+              text_delta: pendingDelta,
+              usage: uNow,
+            });
+            pendingDelta = '';
+            lastEmitAt = Date.now();
+          };
+          const streamed = await consumeOpenAISseStream(res, {
+            onChunk: (deltaText, uNow, meta) => {
+              const now = Date.now();
+              if (traceState.firstTokenMs === null) {
+                traceState.firstTokenMs = now - turnStartedMs;
+                if (firstTokenTimer) { clearTimeout(firstTokenTimer); firstTokenTimer = null; }
+                traceState.phase = TRACE_PHASES.STREAMING;
+              }
+              traceState.chunksReceived += 1;
+              traceState.totalChunksReceived += 1;
+              traceState.lastChunkAt = now;
+              if (meta?.dText) traceState.partialText += meta.dText;
+              if (meta?.dReason) traceState.partialReasoning += meta.dReason;
+              if (meta?.usageReported && uNow) {
+                traceState.inFlightUsage = {
+                  input_tokens: Number(uNow.input_tokens || 0),
+                  output_tokens: Number(uNow.output_tokens || 0),
+                  cache_read_tokens: Number(uNow.cache_read_tokens || 0),
+                  cache_write_tokens: Number(uNow.cache_write_tokens || 0),
+                };
+              }
+              resetIdleTimer();
+
+              if (meta?.isToolDelta && typeof request.onStreamEvent === 'function' && (now - lastEmitAt) >= 250) {
+                request.onStreamEvent({
+                  type: 'step_update',
+                  step_index: stepIndex,
+                  text_delta: '',
+                  tool_delta: true,
+                  usage: uNow,
+                });
+                lastEmitAt = now;
+                return;
+              }
+              pendingDelta += deltaText;
+              if (pendingDelta.length >= 8 || deltaText.includes('\n') || (now - lastEmitAt) >= 60) {
+                flushDelta(uNow);
+              }
+            },
+          });
+          clearTurnTimers();
+          flushDelta(streamed.usageObj);
+          rawContent = streamed.rawContent;
+          explicitReasoning = streamed.explicitReasoning;
+          toolCalls = streamed.toolCalls;
+          usageObj = streamed.usageObj;
+          usageReported = streamed.usageReported;
+          finishReason = streamed.finishReason;
+          responseModel = streamed.responseModel;
+        } else {
+          const data = await res.json();
+          clearTurnTimers();
+          const now = Date.now();
+          if (traceState.firstTokenMs === null) traceState.firstTokenMs = now - turnStartedMs;
+          traceState.chunksReceived = Math.max(traceState.chunksReceived, 1);
+          traceState.totalChunksReceived += 1;
+          traceState.lastChunkAt = now;
+          traceState.phase = TRACE_PHASES.STREAMING;
+
+          const choice = data.choices?.[0];
+          rawContent = choice?.message?.content || '';
+          explicitReasoning = choice?.message?.reasoning_content || choice?.message?.reasoning || '';
+          toolCalls = Array.isArray(choice?.message?.tool_calls) ? choice.message.tool_calls : [];
+          const u = data.usage || null;
+          if (u && (u.prompt_tokens != null || u.completion_tokens != null)) {
+            usageReported = true;
+          }
+          usageObj = {
+            input_tokens: Number(u?.prompt_tokens || 0),
+            output_tokens: Number(u?.completion_tokens || 0),
+            cache_read_tokens: Number(u?.prompt_tokens_details?.cached_tokens || 0),
+            cache_write_tokens: 0,
+          };
+          finishReason = choice?.finish_reason || 'stop';
+          responseModel = data.model || null;
+          traceState.partialText = rawContent;
+          traceState.partialReasoning = explicitReasoning;
+        }
+
+        const { reasoning, text: extractedText } = extractThinkAndText(rawContent, explicitReasoning);
+        let finalText = extractedText;
+        if (withTools && toolCalls.length === 0 && /<tool_call>/i.test(extractedText)) {
+          const xmlParsed = parseFallbackXmlToolCalls(extractedText);
+          if (xmlParsed.toolCalls.length > 0) {
+            toolCalls = xmlParsed.toolCalls;
+            finalText = xmlParsed.cleanText;
+          }
+        }
+
+        traceState.attemptsHistory.push({
+          turn_index: stepIndex,
+          attempt: traceState.attempt,
+          phase: traceState.phase,
+          elapsed_ms: Date.now() - turnStartedMs,
+          ttfb_ms: traceState.ttfbMs,
+          first_token_ms: traceState.firstTokenMs,
+          chunks_received: traceState.chunksReceived,
+          http_status: traceState.httpStatus,
+          ok: true,
+          abort_origin: null,
+        });
+
+        return {
+          reasoning,
+          text: finalText,
+          toolCalls,
+          usageObj,
+          usageReported,
+          finishReason,
+          responseModel,
+        };
+      } finally {
+        clearTurnTimers();
+      }
     }
 
     function compactMessagesWindow(msgs) {
@@ -394,13 +774,11 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
     }
 
     async function* inner() {
-      const base = String(request.baseUrl || request.account?.baseUrl || self.baseUrl).replace(/\/+$/, '');
       const key = self._resolveApiKey(request);
       const url = `${base}/chat/completions`;
       const headers = { 'Content-Type': 'application/json' };
       if (key) headers.Authorization = `Bearer ${key}`;
 
-      const wantStream = request.stream !== false;
       if (wantStream) {
         headers.Accept = 'text/event-stream, application/json';
         headers['Cache-Control'] = 'no-cache';
@@ -421,7 +799,7 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
         { role: 'user', content: userPrompt },
       ];
 
-      const totalUsage = { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 };
+      const totalUsage = traceState.totalUsage;
       const toolHistory = [];
       let executedToolCount = 0;
       let inferenceTurns = 0;
@@ -429,27 +807,32 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
       let lastVerification = { ok: true, issues: [] };
       let finalText = '';
       let finalFinishReason = 'stop';
-      let finalModel = request.model || 'llama3.2';
 
       for (let turn = 1; turn <= maxTurns; turn++) {
+        if (controller.signal.aborted) {
+          throw controller.signal.reason || new DOMException('This operation was aborted', 'AbortError');
+        }
         inferenceTurns += 1;
+        traceState.inferenceTurnsStarted = inferenceTurns;
         const turnRes = await invokeSingleTurn({
           url,
           headers,
-          model: request.model || 'llama3.2',
+          model: requestedModel,
           messages: compactMessagesWindow(messages),
           effort: request.effort || null,
-          wantStream,
           withTools: enableTools,
           stepIndex: turn,
         });
 
+        traceState.inferenceTurnsCompleted += 1;
+        traceState.inFlightUsage = null;
         totalUsage.input_tokens += turnRes.usageObj.input_tokens;
         totalUsage.output_tokens += turnRes.usageObj.output_tokens;
         totalUsage.cache_read_tokens += turnRes.usageObj.cache_read_tokens;
         totalUsage.cache_write_tokens += turnRes.usageObj.cache_write_tokens;
+        if (turnRes.usageReported) traceState.usageReported = true;
         finalFinishReason = turnRes.finishReason;
-        if (turnRes.responseModel) finalModel = turnRes.responseModel;
+        if (turnRes.responseModel) traceState.finalModel = turnRes.responseModel;
 
         const callNames = turnRes.toolCalls.map((tc) => tc.function?.name || 'unknown');
         if (typeof request.onStreamEvent === 'function' && (turnRes.reasoning || turnRes.text || callNames.length > 0)) {
@@ -464,7 +847,14 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
           });
         }
 
+        const turnTrace = buildCurrentTrace();
+        if (typeof request.onStreamEvent === 'function') {
+          request.onStreamEvent({ type: 'inference_trace', step_index: turn, trace: turnTrace });
+        }
+        yield { type: 'inference_trace', trace: turnTrace };
+
         if (enableTools && turnRes.toolCalls.length > 0) {
+          traceState.phase = TRACE_PHASES.TOOL;
           messages.push({
             role: 'assistant',
             content: turnRes.text || '',
@@ -509,11 +899,21 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
               });
             }
 
+            const toolStart = Date.now();
             const result = executeLocalTool(tName, tArgs, {
               cwd: request.cwd,
               sandboxEnv: request.sandboxEnv,
             });
+            const toolDurationMs = Date.now() - toolStart;
             let relPath = result.path || previewPath;
+            traceState.toolsExecuted.push({
+              turn_index: turn,
+              name: tName,
+              ok: Boolean(result.ok),
+              rel_path: relPath || null,
+              exit_code: tName === 'run_command' ? result.exit_code : null,
+              duration_ms: toolDurationMs,
+            });
             if (typeof request.onStreamEvent === 'function') {
               request.onStreamEvent({
                 type: 'tool_result',
@@ -564,6 +964,7 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
         }
 
         finalText = turnRes.text;
+        traceState.phase = TRACE_PHASES.VERIFICATION;
         lastVerification = verifyCandidateClosure({
           cwd: request.cwd,
           prompt: request.prompt,
@@ -598,13 +999,14 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
         break;
       }
 
+      traceState.phase = TRACE_PHASES.CLOSURE;
       if (finalText) yield { type: 'text', text: finalText };
       yield { type: 'usage', usage: totalUsage };
       yield {
         type: 'finish',
         reason: finalFinishReason,
         rawStdout: JSON.stringify({
-          model: request.model || finalModel || null,
+          model: request.model || traceState.finalModel || null,
           response: finalText,
           num_turns: inferenceTurns,
           tool_calls: executedToolCount,
@@ -617,6 +1019,78 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
 
     try {
       yield* enforceAdapterStreamContract(inner(), { signal: controller.signal });
+    } catch (err) {
+      const abortInfo = extractAbortInfo(controller.signal, err);
+      let finalErr;
+      if (abortInfo.is_abort) {
+        const origin = abortInfo.abort_origin || ABORT_ORIGINS.CALLER_CANCEL;
+        const status = origin === ABORT_ORIGINS.CALLER_CANCEL ? 499 : 504;
+        const msg = abortInfo.message || `Operación abortada (${origin}).`;
+        const trace = buildCurrentTrace({
+          abortOrigin: origin,
+          errorCode: ERROR_CODES.PROVIDER_ABORTED,
+          errorMessage: msg,
+          triggerTimeoutMs: abortInfo.timeout_ms,
+          triggerTimeoutSource: abortInfo.timeout_source,
+        });
+        finalErr = new GatewayError(ERROR_CODES.PROVIDER_ABORTED, msg, {
+          status,
+          retryable: false,
+          detail: {
+            abort_origin: origin,
+            http_status: trace.http_status,
+            timeout_ms: trace.timeout_ms,
+            timeout_source: trace.timeout_source,
+            failure_trace: trace,
+          },
+          cause: err,
+        });
+      } else if (err instanceof GatewayError) {
+        const origin = err.detail?.abort_origin
+          || (traceState.httpStatus ? classifyHttpAbortOrigin(traceState.httpStatus, err.message, providerHost) : ABORT_ORIGINS.NETWORK);
+        const trace = buildCurrentTrace({
+          abortOrigin: origin,
+          errorCode: err.code,
+          errorMessage: err.message,
+        });
+        err.detail = {
+          ...(err.detail || {}),
+          abort_origin: origin,
+          http_status: trace.http_status,
+          failure_trace: trace,
+        };
+        finalErr = err;
+      } else {
+        const msg = redactMotherPromptMarkers(safeErrorMessage(err));
+        const trace = buildCurrentTrace({
+          abortOrigin: ABORT_ORIGINS.NETWORK,
+          errorCode: ERROR_CODES.PROVIDER_SERVER_ERROR,
+          errorMessage: msg,
+        });
+        finalErr = new GatewayError(ERROR_CODES.PROVIDER_SERVER_ERROR, msg, {
+          status: 502,
+          retryable: true,
+          detail: {
+            abort_origin: ABORT_ORIGINS.NETWORK,
+            http_status: trace.http_status,
+            failure_trace: trace,
+          },
+          cause: err,
+        });
+      }
+
+      if (typeof request.onStreamEvent === 'function') {
+        try {
+          request.onStreamEvent({
+            type: 'failure_trace',
+            step_index: traceState.turnIndex,
+            trace: finalErr.detail.failure_trace,
+          });
+        } catch {
+          // non-fatal callback error
+        }
+      }
+      throw finalErr;
     } finally {
       if (timeoutTimer) clearTimeout(timeoutTimer);
       signal?.removeEventListener('abort', onOuterAbort);

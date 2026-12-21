@@ -576,7 +576,7 @@ export class LiveVisorHub {
     return this.state.edges.find((e) => e.id === id) || null;
   }
 
-  _recordLeak({ task_id = null, piece_id = 'gateway_local', edge_id = 'e_emp_gw', severity = 'high', kind, title, detail }) {
+  _recordLeak({ task_id = null, piece_id = 'gateway_local', edge_id = 'e_emp_gw', severity = 'high', kind, title, detail, failure_trace = null, error_detail = null }) {
     const key = `${task_id || 'run'}:${kind}:${piece_id}`;
     if (this.state.leaksSeen.has(key)) return;
     this.state.leaksSeen.add(key);
@@ -590,6 +590,8 @@ export class LiveVisorHub {
       kind,
       title,
       detail,
+      ...(failure_trace ? { failure_trace } : {}),
+      ...(error_detail ? { error_detail } : {}),
     };
     this.state.leaks.unshift(leak);
     const p = this._piece(piece_id);
@@ -674,6 +676,7 @@ export class LiveVisorHub {
         started_at: nowIso,
         finished_at: null,
         active_task_id: null,
+        effective_config: evt.effective_config || null,
       };
       this.state.runsById.set(runId, runObj);
       if (!this.state.run) {
@@ -739,6 +742,9 @@ export class LiveVisorHub {
         deterministic: null,
         ep2_verified: null,
         t5_run_substrate: null,
+        error: null,
+        error_detail: null,
+        failure_trace: null,
       };
       this.state.tasks.push(task);
       this.state.tasksById.set(taskKey, task);
@@ -831,6 +837,10 @@ export class LiveVisorHub {
         if (evt.status === 'error' || evt.status === 'blocked') {
           p.failures_count += 1;
           if (evt.detail && !p.where_it_fails.includes(evt.detail)) p.where_it_fails.push(evt.detail);
+          if (task) {
+            if (evt.failure_trace) task.failure_trace = evt.failure_trace;
+            if (evt.error_detail) task.error_detail = evt.error_detail;
+          }
           this._recordLeak({
             task_id: evt.task_id || null,
             piece_id: evt.piece_id || 'gateway_local',
@@ -839,6 +849,8 @@ export class LiveVisorHub {
             kind: evt.status === 'blocked' ? 'governance_blocked' : 'runtime_error',
             title: evt.name ? `Falla ${evt.name} (${evt.task_id || 'run'})` : `Falla en ${evt.piece_id || 'gateway_local'}`,
             detail: evt.detail || evt.badge || evt.status,
+            ...(evt.failure_trace ? { failure_trace: evt.failure_trace } : {}),
+            ...(evt.error_detail ? { error_detail: evt.error_detail } : {}),
           });
         }
         this._pushOp(p.id, `${evt.task_id || 'run'}: ${evt.name || evt.detail || evt.status}`);
@@ -1040,7 +1052,11 @@ export class LiveVisorHub {
       const det = evt.deterministic || { pass: Boolean(evt.pass), checks: [] };
       const failedChecks = (det.checks || []).filter((c) => !c.pass);
       const errStr = String(evt.error || '');
-      const isProviderFailure = Boolean(errStr && /(PROVIDER_|GATEWAY_|TIMEOUT|HTTP\s+5\d\d|ECONNREFUSED|ECONNRESET|AbortError)/i.test(errStr));
+      const isProviderFailure = Boolean(
+        evt.failure_trace?.abort_origin ||
+        evt.error_detail?.abort_origin ||
+        (errStr && /(PROVIDER_|GATEWAY_|TIMEOUT|HTTP\s+5\d\d|ECONNREFUSED|ECONNRESET|AbortError)/i.test(errStr))
+      );
       const isHallucinated = Boolean(
         !evt.pass && !isProviderFailure && (
           det.empty_closure_detected ||
@@ -1054,18 +1070,24 @@ export class LiveVisorHub {
         task.pass = Boolean(evt.pass);
         task.ep2_verified = evt.ep2_verified !== undefined ? Boolean(evt.ep2_verified) : Boolean(evt.pass);
         task.deterministic = det;
-        task.tokens_in = Number(tok.in || task.tokens_in || 0);
-        task.tokens_out = Number(tok.out || task.tokens_out || 0);
-        task.cache_read_tokens = Number(tok.cache_read || task.cache_read_tokens || 0);
-        task.thinking_tokens = Number(tok.thinking || 0);
-        task.cost_usd = costUsd;
+        if (typeof tok.in === 'number' && Number.isFinite(tok.in)) task.tokens_in = tok.in;
+        if (typeof tok.out === 'number' && Number.isFinite(tok.out)) task.tokens_out = tok.out;
+        if (typeof tok.cache_read === 'number' && Number.isFinite(tok.cache_read)) task.cache_read_tokens = tok.cache_read;
+        if (typeof tok.thinking === 'number' && Number.isFinite(tok.thinking)) task.thinking_tokens = tok.thinking;
+        task.cost_usd = Number.isFinite(costUsd) ? costUsd : 0;
         task.elapsed_ms = durMs || task.elapsed_ms;
-        task.tool_calls = Number(eff.tool_call_count_v1 ?? task.tool_calls);
-        task.inference_calls = Number(eff.inference_call_count_v1 ?? task.inference_calls);
+        if (typeof eff.tool_call_count_v1 === 'number' && Number.isFinite(eff.tool_call_count_v1)) {
+          task.tool_calls = eff.tool_call_count_v1;
+        }
+        if (typeof eff.inference_call_count_v1 === 'number' && Number.isFinite(eff.inference_call_count_v1)) {
+          task.inference_calls = eff.inference_call_count_v1;
+        }
         task.t5_run_substrate = evt.t5_run_substrate || null;
         this._recoverStall(task);
         task.stage = evt.pass ? 'passed' : (isHallucinated ? 'hallucinated' : 'failed');
         task.error = evt.error || null;
+        if (evt.error_detail) task.error_detail = evt.error_detail;
+        if (evt.failure_trace) task.failure_trace = evt.failure_trace;
         task.response_excerpt = evt.response_excerpt || '';
 
         if (!evt.pass) {
@@ -1135,6 +1157,8 @@ export class LiveVisorHub {
           kind: 'provider_error',
           title: `Error de motor/túnel en ${evt.task_id}`,
           detail: evt.error,
+          ...(evt.failure_trace ? { failure_trace: evt.failure_trace } : {}),
+          ...(evt.error_detail ? { error_detail: evt.error_detail } : {}),
         });
       }
 
@@ -1389,6 +1413,9 @@ export class LiveVisorHub {
         elapsed_ms: t.elapsed_ms,
         tool_calls: t.tool_calls,
         inference_calls: t.inference_calls,
+        error: t.error || null,
+        error_detail: t.error_detail || null,
+        failure_trace: t.failure_trace || null,
         started_at: t.started_at,
         finished_at: t.finished_at,
       })),
