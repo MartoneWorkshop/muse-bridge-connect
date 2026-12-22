@@ -24,6 +24,10 @@
   box-sizing: border-box;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 html,
 body {
   margin: 0;
@@ -104,12 +108,12 @@ body {
 
 .subtitle {
   margin: 1px 0 0;
-  font-size: 0.76rem;
+  font-size: 0.74rem;
   color: var(--ink-muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 520px;
+  max-width: 360px;
 }
 
 .command-bar {
@@ -132,7 +136,7 @@ body {
 }
 
 .engine-field select {
-  min-width: 245px;
+  min-width: 220px;
 }
 
 .inline-select {
@@ -630,6 +634,14 @@ body {
   margin: 0;
   font-size: 0.86rem;
   font-weight: 600;
+  white-space: nowrap;
+}
+
+.pane-head .mono {
+  font-size: 0.73rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .process-subblock {
@@ -687,17 +699,34 @@ body {
 
 .step-row {
   display: grid;
-  grid-template-columns: 54px 110px minmax(0, 1fr);
-  gap: 8px;
+  grid-template-columns: 50px 92px 106px minmax(0, 1fr);
+  gap: 7px;
   align-items: baseline;
   padding: 4px 7px;
   border-radius: 4px;
   background: var(--bg-elevated);
   border: 1px solid transparent;
   font-family: var(--font-mono);
-  font-size: 0.71rem;
+  font-size: 0.7rem;
   text-align: left;
   color: var(--ink-primary);
+}
+
+.step-piece {
+  font-size: 0.64rem;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: var(--accent-iris-soft);
+  color: var(--ink-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: center;
+}
+
+.step-row.file .step-piece {
+  background: var(--signal-lime-soft);
+  color: var(--signal-lime);
 }
 
 .step-row.clickable {
@@ -1334,6 +1363,7 @@ body {
   padding: 16px 18px;
   width: min(920px, calc(100vw - 28px));
   max-height: calc(100vh - 36px);
+  overflow-y: auto;
 }
 
 .modal-dialog.confirm-dialog {
@@ -1520,6 +1550,7 @@ dialog[open].modal-dialog {
 /* SVG animaciones discretas */
 .svg-node { cursor: pointer; }
 .svg-edge { cursor: pointer; }
+.svg-node.node-hit-pulse rect { filter: drop-shadow(0 0 6px rgba(163, 230, 53, 0.55)); }
 
 .edge-flowing {
   animation: edge-dash 1.2s linear infinite;

@@ -16,7 +16,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { HARNESS_EDGE_DEFS, HARNESS_PIECES } from './data-loader.mjs';
-import { buildListingUrl } from '../adapters/base.mjs';
+import { MAX_LIVE_FILE_CONTENT_CHARS, MAX_LIVE_FILE_DIFF_CHARS } from './diff-utils.mjs';
+import { buildListingUrl, redactMotherPromptMarkers } from '../adapters/base.mjs';
 import { defaultInagateDir, writeFileAtomic } from '../credentials/store.mjs';
 
 export const DEFAULT_STAGING_DIR = process.env.INAGATE_STAGING_DIR || '/home/salem/dev/inagate-bridge-staging';
@@ -302,11 +303,13 @@ export class LiveVisorHub {
   _pushStep(task, step) {
     if (!task) return;
     if (!Array.isArray(task.steps)) task.steps = [];
+    task.step_seq = (task.step_seq || 0) + 1;
     task.steps.push({
-      seq: task.steps.length + 1,
+      seq: task.step_seq,
       ts: new Date().toISOString(),
       elapsed_ms: Math.max(0, Date.now() - (task.started_ms || Date.now())),
       kind: step.kind || 'event',
+      piece_id: step.piece_id || task.current_piece_id || null,
       name: String(step.name || 'step').slice(0, 60),
       target: step.target ? String(step.target).slice(0, 100) : null,
       status: step.status || 'ok',
@@ -914,6 +917,7 @@ export class LiveVisorHub {
       this._setPhase(task, 'thinking', 'active', `Esperando ${task.model_key}`);
       this._pushStep(task, {
         kind: 'prompt',
+        piece_id: 'trusted_employee',
         name: 'task.arrived',
         target: task.task_id,
         status: 'ok',
@@ -1017,6 +1021,7 @@ export class LiveVisorHub {
         }
         this._pushStep(task, {
           kind: evt.packet_kind === 'tool' ? 'tool' : (evt.piece_id === 'governance' ? 'guardrail' : 'event'),
+          piece_id: evt.piece_id || task.current_piece_id || 'gateway_local',
           name: evName || evt.piece_id || 'event',
           target: evt.badge || null,
           status: evt.status || 'ok',
@@ -1087,22 +1092,38 @@ export class LiveVisorHub {
         this._recoverStall(task);
         if (!task.filesMap) task.filesMap = new Map();
         const prev = task.filesMap.get(relPath);
+        let safeContent = evt.binary ? null : (evt.content === null || evt.content === undefined ? null : redactMotherPromptMarkers(String(evt.content)));
+        let safeDiff = evt.binary ? null : (evt.diff === null || evt.diff === undefined ? '' : redactMotherPromptMarkers(String(evt.diff)));
+        let wasTruncated = Boolean(evt.truncated);
+        if (safeContent !== null && safeContent.length > MAX_LIVE_FILE_CONTENT_CHARS) {
+          safeContent = `${safeContent.slice(0, MAX_LIVE_FILE_CONTENT_CHARS)}\n...[contenido truncado a ${MAX_LIVE_FILE_CONTENT_CHARS} chars]`;
+          wasTruncated = true;
+        }
+        if (safeDiff !== null && safeDiff.length > MAX_LIVE_FILE_DIFF_CHARS) {
+          safeDiff = `${safeDiff.slice(0, MAX_LIVE_FILE_DIFF_CHARS)}\n...[diff truncado a ${MAX_LIVE_FILE_DIFF_CHARS} chars]`;
+          wasTruncated = true;
+        }
         fileRec = {
           rel_path: relPath,
           action: evt.action || (prev ? 'edited' : 'created'),
           binary: Boolean(evt.binary),
           bytes: Number(evt.bytes || 0),
           sha256: evt.sha256 || null,
-          content: evt.binary ? null : (evt.content ?? null),
-          diff: evt.binary ? null : (evt.diff ?? ''),
+          content: safeContent,
+          diff: safeDiff,
           lines_added: Number(evt.lines_added || 0),
           lines_removed: Number(evt.lines_removed || 0),
-          truncated: Boolean(evt.truncated),
+          truncated: wasTruncated,
           source: evt.source || 'local_tool',
           updated_at: evt.ts || nowIso,
           revisions: (prev?.revisions || 0) + 1,
         };
         task.filesMap.set(relPath, fileRec);
+        if (task.filesMap.size > 20) {
+          const oldestKey = Array.from(task.filesMap.entries())
+            .sort((a, b) => Date.parse(a[1].updated_at || 0) - Date.parse(b[1].updated_at || 0))[0]?.[0];
+          if (oldestKey && oldestKey !== relPath) task.filesMap.delete(oldestKey);
+        }
         if (task.phase_states?.thinking?.status === 'active') {
           this._setPhase(task, 'thinking', 'done', `${task.inference_calls} inferencias`);
         }
@@ -1114,6 +1135,7 @@ export class LiveVisorHub {
         );
         this._pushStep(task, {
           kind: 'file',
+          piece_id: 'bridge',
           name: fileRec.action === 'created' ? 'write_file' : (fileRec.action === 'deleted' ? 'delete_file' : 'edit_file'),
           target: relPath,
           status: 'ok',
@@ -1384,6 +1406,7 @@ export class LiveVisorHub {
         }
         this._pushStep(task, {
           kind: 'closure',
+          piece_id: 'ep1_verifier',
           name: 'task.completed',
           target: task.task_id,
           status: evt.pass ? 'ok' : 'error',
@@ -1866,6 +1889,19 @@ export class LiveVisorHub {
     }
   }
 
+  _broadcastLog(runId, line) {
+    this.events.emit('live_event', { eventName: 'log', detail: { run_id: runId, line } });
+    if (this._sseClients.size === 0) return;
+    const msg = `event: log\ndata: ${JSON.stringify({ run_id: runId, line, ts: new Date().toISOString() })}\n\n`;
+    for (const res of Array.from(this._sseClients)) {
+      try {
+        res.write(msg);
+      } catch {
+        this._sseClients.delete(res);
+      }
+    }
+  }
+
   _spawnBancaProcess({
     evalScript,
     visorOrigin,
@@ -1937,9 +1973,10 @@ export class LiveVisorHub {
     const pushLog = (line) => {
       const clean = String(line || '').trim();
       if (!clean) return;
-      this.state.process_logs.push(`[${new Date().toISOString().slice(11, 19)}] [${engineLabel || runId}] ${clean}`);
+      const formatted = `[${new Date().toISOString().slice(11, 19)}] [${engineLabel || runId}] ${clean}`;
+      this.state.process_logs.push(formatted);
       if (this.state.process_logs.length > 60) this.state.process_logs.shift();
-      this._broadcast('log', { run_id: runId, line: clean });
+      this._broadcastLog(runId, formatted);
     };
     child.stdout?.on('data', (c) => c.toString('utf8').split('\n').forEach(pushLog));
     child.stderr?.on('data', (c) => c.toString('utf8').split('\n').forEach(pushLog));
@@ -1951,7 +1988,7 @@ export class LiveVisorHub {
       }
       this._activeChildren.delete(runId);
       const runObj = this.state.runsById.get(runId);
-      if (this.state.status === 'running' && (!runObj || !runObj.finished_at)) {
+      if ((this.state.status === 'running' || this.state.status === 'stopping') && (!runObj || !runObj.finished_at)) {
         const lastLogs = this.state.process_logs.slice(-3).join(' | ');
         this.ingestEvent({
           type: 'run.finished',
@@ -2137,19 +2174,26 @@ export class LiveVisorHub {
       const child = entry.child;
       sendSignal(child, 'SIGTERM');
       if (graceMs > 0) {
+        this.state.status = 'stopping';
+        const runObj = this.state.runsById.get(id);
+        if (runObj) runObj.status = 'stopping';
+        if (this.state.run && (!runId || this.state.run.run_id === id)) {
+          this.state.run.status = 'stopping';
+        }
+        this._broadcast('run.stopping', { run_id: id });
         if (entry.killTimer) clearTimeout(entry.killTimer);
         entry.killTimer = setTimeout(() => {
           if (!this._activeChildren.has(id)) return;
           sendSignal(child, 'SIGKILL');
           this._activeChildren.delete(id);
-          this.notifyReportsUpdated({ run_id: id, status: 'stopped' });
+          this.ingestEvent({ type: 'run.finished', run_id: id, status: 'stopped' });
         }, graceMs);
         entry.killTimer.unref?.();
       } else {
         this._activeChildren.delete(id);
+        this.ingestEvent({ type: 'run.finished', run_id: id, status: 'stopped' });
       }
-      this.ingestEvent({ type: 'run.finished', run_id: id, status: 'stopped' });
     }
-    return { ok: true, stopped: true };
+    return { ok: true, stopped: true, status: this.state.status };
   }
 }

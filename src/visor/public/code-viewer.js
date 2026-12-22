@@ -66,6 +66,7 @@ export function createCodeViewer(containerEl, {
   let selectedKey = null;
   let viewMode = defaultMode === 'file' ? 'file' : 'diff';
   let copyFeedbackTimer = null;
+  let lastRenderSig = null;
 
   const root = document.createElement('div');
   root.className = 'code-viewer';
@@ -114,7 +115,18 @@ export function createCodeViewer(containerEl, {
   root.append(toolbar, metaBar, body);
   containerEl.replaceChildren(root);
 
-  const renderContent = () => {
+  const computeSig = () => {
+    const fSig = currentFiles
+      .map((f) => `${fileIdOf(f)}:${f.revisions || 0}:${f.sha256 || ''}:${f.bytes || 0}:${f.action || ''}`)
+      .join('|');
+    return `${viewMode}::${selectedKey || ''}::${fSig}`;
+  };
+
+  const renderContent = (force = false) => {
+    const nextSig = computeSig();
+    if (!force && nextSig === lastRenderSig) return;
+    lastRenderSig = nextSig;
+
     btnDiff.setAttribute('aria-pressed', String(viewMode === 'diff'));
     btnFile.setAttribute('aria-pressed', String(viewMode === 'file'));
     btnDiff.classList.toggle('active', viewMode === 'diff');
@@ -258,11 +270,11 @@ export function createCodeViewer(containerEl, {
 
   btnDiff.addEventListener('click', () => {
     viewMode = 'diff';
-    renderContent();
+    renderContent(true);
   });
   btnFile.addEventListener('click', () => {
     viewMode = 'file';
-    renderContent();
+    renderContent(true);
   });
   btnCopy.addEventListener('click', async () => {
     const activeFile = currentFiles.find((f) => fileIdOf(f) === selectedKey);
@@ -296,7 +308,8 @@ export function createCodeViewer(containerEl, {
     clear() {
       currentFiles = [];
       selectedKey = null;
-      renderContent();
+      lastRenderSig = null;
+      renderContent(true);
     },
   };
 }

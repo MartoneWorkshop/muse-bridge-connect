@@ -732,6 +732,94 @@ await test('V2-11: HTML/CSS Enfoque A elimina cuadros grandes, usa <dialog> + ta
   }
 });
 
+await test('V2-12 (review fixes): R-02/topes en hub file.changed, step_seq monótono >120, log SSE liviano, stop=stopping, symlink interno y grafo visible por defecto', async () => {
+  // #4 R-02 y topes 64KB/32KB en frontera de LiveVisorHub + #5 step_seq monótono >120 + piece_id en steps
+  const hub = new LiveVisorHub({ localModelsFile: path.join(os.tmpdir(), `v2-12-${Date.now()}.json`) });
+  const sseChunks = [];
+  const fakeSse = { write(c) { sseChunks.push(String(c)); }, end() {} };
+  hub.addSseClient(fakeSse);
+  hub.ingestEvent({ type: 'run.started', run_id: 'v2-12', model: 'qwen3:14b', tasks_total: 24 });
+  hub.ingestEvent({ type: 'task.arrived', run_id: 'v2-12', task_id: 'eval-code-01', model_key: 'qwen3:14b', prompt_total_chars: 1200 });
+
+  hub.ingestEvent({
+    type: 'file.changed',
+    run_id: 'v2-12',
+    task_id: 'eval-code-01',
+    rel_path: 'src/big.js',
+    action: 'edited',
+    content: `BLOQUE DE PLATAFORMA EP-1 ${'a'.repeat(70000)}`,
+    diff: `standing_instructions ${'b'.repeat(40000)}`,
+    lines_added: 10,
+    lines_removed: 2,
+  });
+  const fRec = hub.getSnapshot().tasks[0].files[0];
+  assert.ok(!fRec.content.includes('BLOQUE DE PLATAFORMA EP-1'), 'hub debe redactar R-02 en content');
+  assert.ok(!fRec.diff.includes('standing_instructions'), 'hub debe redactar R-02 en diff');
+  assert.ok(fRec.content.length <= MAX_LIVE_FILE_CONTENT_CHARS + 64, 'hub debe acotar content a 64KB');
+  assert.ok(fRec.diff.length <= MAX_LIVE_FILE_DIFF_CHARS + 64, 'hub debe acotar diff a 32KB');
+  assert.equal(fRec.truncated, true);
+
+  // Tope 20 archivos en task.filesMap
+  for (let i = 0; i < 25; i++) {
+    hub.ingestEvent({ type: 'file.changed', run_id: 'v2-12', task_id: 'eval-code-01', rel_path: `src/f${i}.js`, action: 'created', content: `// ${i}`, diff: `+${i}` });
+  }
+  assert.ok(hub.getSnapshot().tasks[0].files.length <= 20, 'filesMap debe acotarse a máx 20 archivos');
+
+  // >125 pasos -> seq monótono sin colisión en 121 y piece_id presente
+  for (let i = 0; i < 125; i++) {
+    hub.ingestEvent({ type: 'component.event', run_id: 'v2-12', task_id: 'eval-code-01', piece_id: 'skills', edge_id: 'e_emp_skills', name: `read_file(${i})`, status: 'ok', detail: `step ${i}` });
+  }
+  const steps = hub.getSnapshot().tasks[0].steps;
+  assert.equal(steps.length, 120);
+  assert.ok(steps[steps.length - 1].seq > steps[steps.length - 2].seq, 'seq debe ser estrictamente monótono tras 120 pasos');
+  assert.equal(steps[steps.length - 1].piece_id, 'skills', 'step debe conservar piece_id del componente golpeado');
+
+  // #3 pushLog emite event: log liviano (no event: snapshot) + #7 stopBancaRun pasa a status='stopping' hasta close
+  const fakeChild = new EventEmitter();
+  fakeChild.pid = null;
+  fakeChild.stdout = new PassThrough();
+  fakeChild.stderr = new PassThrough();
+  fakeChild.kill = () => {};
+  hub.resetState();
+  hub.launchBancaRun({ visorOrigin: 'http://127.0.0.1:3010', engine: 'agy_calibrated', spawnFn: () => fakeChild });
+  sseChunks.length = 0;
+  fakeChild.stdout.write('linea de log de prueba\n');
+  assert.ok(sseChunks.some((c) => c.includes('event: log')), 'pushLog debe emitir event: log liviano');
+  assert.ok(!sseChunks.some((c) => c.includes('event: snapshot')), 'pushLog NO debe emitir snapshot completo');
+
+  hub.stopBancaRun({ graceMs: 120 });
+  assert.equal(hub.getSnapshot().status, 'stopping', 'durante ventana de gracia status debe ser stopping');
+  fakeChild.emit('close', 0);
+  assert.equal(hub.getSnapshot().status, 'stopped', 'al cerrar el proceso pasa a stopped');
+  hub.removeSseClient(fakeSse);
+
+  // #8 isValidRunId rechaza espacios y symlink interno en REPORT.md no se lee
+  assert.equal(isValidRunId(' live-100 '), false, 'isValidRunId no debe aceptar espacios');
+  const symRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'inagate-sym-in-'));
+  const secretFile = path.join(os.tmpdir(), `secret-r02-${Date.now()}.txt`);
+  fs.writeFileSync(secretFile, 'SECRETO_EXTERNO_NO_LEER', 'utf8');
+  try {
+    const runDir = path.join(symRoot, 'live-sym');
+    fs.mkdirSync(runDir, { recursive: true });
+    fs.writeFileSync(path.join(runDir, 'summary.json'), JSON.stringify({ run_id: 'live-sym', total_tasks: 1, total_trials: 1, passed_trials: 1, outcome_pass_rate: 1 }), 'utf8');
+    fs.symlinkSync(secretFile, path.join(runDir, 'REPORT.md'));
+    const det = getReportDetail('live-sym', { resultsDir: symRoot });
+    assert.equal(det.ok, true);
+    assert.ok(!det.report.report_md.includes('SECRETO_EXTERNO_NO_LEER'), 'symlink interno en REPORT.md jamás debe leerse');
+  } finally {
+    fs.rmSync(symRoot, { recursive: true, force: true });
+    try { fs.unlinkSync(secretFile); } catch {}
+  }
+
+  // UI fixes: [hidden] no pisado en styles.css, grafo 11 piezas visible por defecto y selectSig: null
+  const html = fs.readFileSync(new URL('../src/visor/public/index.html', import.meta.url), 'utf8');
+  const css = fs.readFileSync(new URL('../src/visor/public/styles.css', import.meta.url), 'utf8');
+  const appJs = fs.readFileSync(new URL('../src/visor/public/app.js', import.meta.url), 'utf8');
+  assert.ok(css.includes('[hidden]') && css.includes('display: none !important'), 'CSS debe respetar atributo [hidden] sobre display:inline-flex');
+  assert.ok(html.includes('id="graph-collapsible" class="graph-collapsible" aria-label='), 'grafo de 11 piezas debe mostrarse visible por defecto');
+  assert.ok(appJs.includes('selectSig: null'), 'selectSig inicial debe ser null para poblar opción vacía en el primer render');
+});
+
 process.stdout.write(`\nTOTAL SUITE VISOR V2: ${passed + failed} tests | PASS: ${passed} | FAIL: ${failed}\n`);
 if (failed > 0) {
   for (const f of failures) process.stderr.write(`\nFAIL ${f.name}:\n${f.error}\n`);

@@ -26,9 +26,24 @@ const STAGE_LABELS_ES = {
 const STATUS_LABELS_ES = {
   idle: 'En espera',
   running: 'En vivo',
+  stopping: 'Deteniendo…',
   completed: 'Completada',
   error: 'Con error',
   stopped: 'Detenida',
+};
+
+const PIECE_SHORT_LABELS = {
+  terminal: 'Terminal',
+  trusted_employee: 'Empleado',
+  gateway_local: 'Gateway',
+  bridge: 'Bridge',
+  skills: 'Skills',
+  governance: 'Gobernanza',
+  account_pool: 'Pool ctas',
+  memory: 'Memoria',
+  subagents: 'Subagentes',
+  subtree_budget: 'Presupuesto',
+  ep1_verifier: 'EP-1',
 };
 
 const PHASE_STATUS_BADGE = {
@@ -47,14 +62,15 @@ const state = {
   selectedPieceId: 'gateway_local',
   selectedEdgeId: null,
   activeView: 'live', // 'live' | 'reports'
-  graphExpanded: false,
+  graphExpanded: true,
   sse: null,
   graphDom: null,
   seenEdgeSeq: new Map(),
+  seenPieceOps: new Map(),
   activeParticles: 0,
   clockTimer: null,
   thoughtTaskKey: null,
-  selectSig: '',
+  selectSig: null,
   parallelDom: new Map(),
   codeViewer: null,
   reportsView: null,
@@ -468,12 +484,19 @@ function renderGraph(snap) {
     if (!dom) continue;
     const isSel = state.selectedPieceId === p.id;
     const pal = pieceColors(p, isSel);
+    const prevOps = state.seenPieceOps.get(p.id) ?? 0;
+    const curOps = Number(p.ops_count || 0);
+    if (curOps > prevOps && prevOps > 0) {
+      dom.g.classList.add('node-hit-pulse');
+      setTimeout(() => dom.g.classList.remove('node-hit-pulse'), 520);
+    }
+    state.seenPieceOps.set(p.id, curOps);
     dom.rect.setAttribute('fill', pal.fill);
     dom.rect.setAttribute('stroke', pal.stroke);
     dom.rect.setAttribute('stroke-width', isSel || p.leaks_count > 0 || p.failures_count > 0 || p.status === 'active' ? '2.1' : '1.2');
     dom.dot.setAttribute('fill', pal.dot);
-    const consumo = p.tokens_total > 0 ? `${fmtNum(p.tokens_total)} tok` : (p.chars_total > 0 ? `${fmtNum(p.chars_total)}c` : `${p.ops_count} ops`);
-    dom.statsLine.textContent = `fallas:${p.failures_count + p.leaks_count} · trabas:${p.stalls_count} · ${consumo}`;
+    const consumo = p.tokens_total > 0 ? ` · ${fmtNum(p.tokens_total)}t` : (p.chars_total > 0 ? ` · ${fmtNum(p.chars_total)}c` : '');
+    dom.statsLine.textContent = `golpes:${curOps} · fallas:${p.failures_count + p.leaks_count}${consumo}`;
     const statusMsg = p.where_it_fails.length > 0 ? `NO PASA: ${p.where_it_fails[0]}` : p.last_detail;
     dom.bottomLine.setAttribute('fill', pal.met);
     dom.bottomLine.textContent = clip(statusMsg, 27);
@@ -526,20 +549,21 @@ function getFocusedTask(snap) {
 function renderHeader(snap) {
   const st = snap.status;
   const isRunning = st === 'running';
-  els.livePill.className = `live-pill ${st}`;
+  const isStopping = st === 'stopping';
+  els.livePill.className = `live-pill ${isStopping ? 'running' : st}`;
   els.livePill.textContent = isRunning
     ? `En vivo · ${snap.active_task_id || 'tanda 24'}`
     : labelStatus(st);
-  els.tabLiveDot.hidden = !isRunning;
+  els.tabLiveDot.hidden = !(isRunning || isStopping);
 
   const lim = snap.harness_limits || state.config?.harness_limits || { task_timeout_ms: 1800000, task_budget_max_tokens: 100000 };
   const limMin = Math.round(lim.task_timeout_ms / 60000);
   const limTokK = Math.round(lim.task_budget_max_tokens / 1000);
   els.runSubtitle.textContent = snap.run
-    ? `harness.martoneworkshop.com · ${snap.run.run_id} · ${snap.run.model || snap.run.model_policy} · techo ${limMin}m / ${limTokK}k tok`
-    : `harness.martoneworkshop.com · Tanda completa (24 tareas · techo ${limMin}m / ${limTokK}k tok)`;
+    ? `harness.martoneworkshop.com · ${snap.run.run_id} · ${snap.run.model || snap.run.model_policy} · ${limMin}m/${limTokK}k`
+    : `harness.martoneworkshop.com · Tanda completa (24 · ${limMin}m/${limTokK}k)`;
 
-  els.launchBtn.disabled = isRunning;
+  els.launchBtn.disabled = isRunning || isStopping;
   els.stopBtn.hidden = !isRunning;
 }
 
@@ -784,7 +808,7 @@ function renderParallelBoard(snap) {
   );
 }
 
-function renderProcessAndCode(snap, { focusFilePath = null } = {}) {
+function renderProcessAndCode(snap, { focusFilePath = null, updateCode = true } = {}) {
   const task = getFocusedTask(snap);
   if (!task) {
     setTextIfChanged(els.processTaskMeta, 'Sin corrida activa · elegí modelo y corré tanda completa (24)');
@@ -841,6 +865,9 @@ function renderProcessAndCode(snap, { focusFilePath = null } = {}) {
       const tm = document.createElement('span');
       tm.className = 'step-time';
       tm.textContent = `+${fmtClock(st.elapsed_ms)}`;
+      const pc = document.createElement('span');
+      pc.className = 'step-piece';
+      pc.textContent = PIECE_SHORT_LABELS[st.piece_id] || st.piece_id || 'Harness';
       const nm = document.createElement('span');
       nm.className = 'step-name';
       nm.textContent = st.name;
@@ -848,7 +875,7 @@ function renderProcessAndCode(snap, { focusFilePath = null } = {}) {
       dt.className = 'step-detail';
       dt.title = `${st.target || ''} ${st.detail || ''}`.trim();
       dt.textContent = st.target ? `${st.target} · ${st.detail}` : (st.detail || st.status);
-      row.append(tm, nm, dt);
+      row.append(tm, pc, nm, dt);
       if (isFileStep) {
         row.addEventListener('click', () => {
           state.codeViewer?.update(task.files || [], { focusPath: st.target });
@@ -876,7 +903,9 @@ function renderProcessAndCode(snap, { focusFilePath = null } = {}) {
   // Visor de código en vivo
   const files = Array.isArray(task.files) ? task.files : [];
   setTextIfChanged(els.liveFilesCount, `${files.length} archivo${files.length === 1 ? '' : 's'}`);
-  state.codeViewer?.update(files, { focusPath: focusFilePath });
+  if (updateCode) {
+    state.codeViewer?.update(files, { focusPath: focusFilePath });
+  }
 }
 
 function renderTelemetry(snap) {
@@ -973,6 +1002,7 @@ function toggleGraph(forceState = null) {
   state.graphExpanded = forceState !== null ? Boolean(forceState) : !state.graphExpanded;
   els.graphCollapsible.hidden = !state.graphExpanded;
   els.graphToggleBtn.setAttribute('aria-expanded', String(state.graphExpanded));
+  els.graphToggleBtn.textContent = state.graphExpanded ? 'Ocultar grafo 11 piezas' : 'Mostrar grafo 11 piezas';
   if (state.graphExpanded && state.snapshot) {
     renderGraph(state.snapshot);
     renderInspector(state.snapshot);
@@ -1182,7 +1212,7 @@ async function init() {
   state.config = await cfgRes.json();
   const snapPayload = await snapRes.json();
   if (snapPayload?.snapshot) renderAll(snapPayload.snapshot);
-  state.reportsView.refresh();
+  await state.reportsView.refresh().catch(() => {});
 
   const params = new URLSearchParams(window.location.search);
   if (params.get('static_capture') === '1') return;
@@ -1230,13 +1260,16 @@ async function init() {
     if (msg.phase_states) task.phase_states = msg.phase_states;
     if (msg.step) {
       if (!Array.isArray(task.steps)) task.steps = [];
-      task.steps.push(msg.step);
-      if (task.steps.length > 120) task.steps.shift();
+      const last = task.steps[task.steps.length - 1];
+      if (!last || last.seq !== msg.step.seq) {
+        task.steps.push(msg.step);
+        if (task.steps.length > 120) task.steps.shift();
+      }
     }
     const focused = getFocusedTask(snap);
     if (focused && taskKeyOf(focused) === taskKeyOf(task)) {
       renderMissionStrip(snap);
-      renderProcessAndCode(snap, { focusFilePath: msg.file.rel_path });
+      renderProcessAndCode(snap, { focusFilePath: msg.file.rel_path, updateCode: true });
     }
   });
   es.addEventListener('delta', (ev) => {
@@ -1301,7 +1334,7 @@ async function init() {
 
     renderHeader(snap);
     renderMissionStrip(snap);
-    renderProcessAndCode(snap);
+    renderProcessAndCode(snap, { updateCode: false });
     renderTelemetry(snap);
     if (state.graphExpanded) {
       renderGraph(snap);

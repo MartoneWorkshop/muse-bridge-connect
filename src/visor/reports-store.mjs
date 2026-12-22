@@ -15,9 +15,9 @@ const SAFE_ID_RE = /^[a-zA-Z0-9._-]+$/;
 const PROTECTED_FASE_RE = /^fase\d/i;
 
 export function isValidRunId(runId) {
-  const s = String(runId || '').trim();
-  if (!s || s === '.' || s === '..' || s.length > 160) return false;
-  return SAFE_ID_RE.test(s);
+  if (typeof runId !== 'string') return false;
+  if (!runId || runId === '.' || runId === '..' || runId.length > 160) return false;
+  return SAFE_ID_RE.test(runId);
 }
 
 export function isProtectedReport(runId) {
@@ -39,9 +39,22 @@ function sanitizeR02(value, depth = 0) {
   return value;
 }
 
-function readJsonSafe(filePath) {
+function isSafeChildInside(realDir, targetPath, { expectDir = false } = {}) {
   try {
-    if (!fs.existsSync(filePath)) return null;
+    const lstat = fs.lstatSync(targetPath);
+    if (lstat.isSymbolicLink()) return false;
+    if (expectDir ? !lstat.isDirectory() : !lstat.isFile()) return false;
+    const realTarget = fs.realpathSync(targetPath);
+    const rel = path.relative(realDir, realTarget);
+    return Boolean(rel && !rel.startsWith('..') && !path.isAbsolute(rel));
+  } catch {
+    return false;
+  }
+}
+
+function readJsonSafe(realDir, filePath) {
+  try {
+    if (!isSafeChildInside(realDir, filePath, { expectDir: false })) return null;
     return JSON.parse(fs.readFileSync(filePath, 'utf8'));
   } catch {
     return null;
@@ -112,13 +125,13 @@ function extractReportMeta(dir, runId, activeRunIds = new Set()) {
   const reportMdPath = path.join(dir, 'REPORT.md');
   const transcriptsDir = path.join(dir, 'transcripts');
 
-  const hasSummary = fs.existsSync(summaryPath);
-  const hasEvalRun = fs.existsSync(evalRunPath);
-  const hasReportMd = fs.existsSync(reportMdPath);
+  const hasSummary = isSafeChildInside(dir, summaryPath);
+  const hasEvalRun = isSafeChildInside(dir, evalRunPath);
+  const hasReportMd = isSafeChildInside(dir, reportMdPath);
   if (!hasSummary && !hasEvalRun && !hasReportMd) return null;
 
-  const summary = hasSummary ? readJsonSafe(summaryPath) : null;
-  const evalRun = (!summary && hasEvalRun) ? readJsonSafe(evalRunPath) : null;
+  const summary = hasSummary ? readJsonSafe(dir, summaryPath) : null;
+  const evalRun = (!summary && hasEvalRun) ? readJsonSafe(dir, evalRunPath) : null;
   const src = summary || evalRun?.summary || evalRun || {};
   const dirStat = fs.statSync(dir);
   const createdAt = src.created_at || dirStat.mtime.toISOString();
@@ -126,9 +139,12 @@ function extractReportMeta(dir, runId, activeRunIds = new Set()) {
 
   const totalTasks = Number(src.total_tasks ?? (Array.isArray(src.tasks) ? src.tasks.length : (Array.isArray(evalRun?.results) ? evalRun.results.length : 0)));
   const totalTrials = Number(src.total_trials ?? totalTasks);
-  const passedTrials = Number(src.passed_trials ?? 0);
-  const passRate = typeof src.outcome_pass_rate === 'number'
-    ? src.outcome_pass_rate
+  const rawPassRate = typeof src.outcome_pass_rate === 'number' ? src.outcome_pass_rate : null;
+  const passedTrials = src.passed_trials !== undefined && src.passed_trials !== null
+    ? Number(src.passed_trials)
+    : (rawPassRate !== null && totalTrials > 0 ? Math.round(rawPassRate * totalTrials) : 0);
+  const passRate = rawPassRate !== null
+    ? rawPassRate
     : (totalTrials > 0 ? Number((passedTrials / totalTrials).toFixed(4)) : 0);
   const eff = src.efficiency_totals || {};
   const plannedTasks = Number(src.planned_tasks || 0) || null;
@@ -157,7 +173,7 @@ function extractReportMeta(dir, runId, activeRunIds = new Set()) {
     total_cost_usd: eff.total_cost_usd ?? null,
     has_report_md: hasReportMd,
     has_summary: hasSummary,
-    has_transcripts: fs.existsSync(transcriptsDir) && fs.statSync(transcriptsDir).isDirectory(),
+    has_transcripts: isSafeChildInside(dir, transcriptsDir, { expectDir: true }),
     protected: isProtectedReport(runId),
     is_running: isRunning,
   };
@@ -189,18 +205,13 @@ function collectFilesFromTranscripts(dir) {
   const transcriptsDir = path.join(dir, 'transcripts');
   const filesSummary = [];
   const filesByTask = new Map();
-  if (!fs.existsSync(transcriptsDir) || !fs.statSync(transcriptsDir).isDirectory()) {
+  if (!isSafeChildInside(dir, transcriptsDir, { expectDir: true })) {
     return { filesSummary, filesByTask };
   }
   const fnames = fs.readdirSync(transcriptsDir).filter((f) => f.endsWith('.json')).sort();
   for (const fname of fnames) {
     const fpath = path.join(transcriptsDir, fname);
-    try {
-      if (fs.lstatSync(fpath).isSymbolicLink()) continue;
-    } catch {
-      continue;
-    }
-    const tr = readJsonSafe(fpath);
+    const tr = readJsonSafe(dir, fpath);
     if (!tr?.task_id) continue;
     const taskId = tr.task_id;
     const listForTask = [];
@@ -247,10 +258,10 @@ export function getReportDetail(runId, { resultsDir = DEFAULT_EVALS_RESULTS_DIR,
   const meta = extractReportMeta(dir, runId, activeRunIds);
   if (!meta) return { ok: false, status: 404, error: 'not_found' };
 
-  const summary = readJsonSafe(path.join(dir, 'summary.json'));
-  const evalRun = readJsonSafe(path.join(dir, 'eval_run.json'));
+  const summary = readJsonSafe(dir, path.join(dir, 'summary.json'));
+  const evalRun = readJsonSafe(dir, path.join(dir, 'eval_run.json'));
   const reportMdPath = path.join(dir, 'REPORT.md');
-  const rawMd = fs.existsSync(reportMdPath)
+  const rawMd = isSafeChildInside(dir, reportMdPath)
     ? fs.readFileSync(reportMdPath, 'utf8')
     : buildFallbackMarkdownFromSummary(meta, summary);
   const safeReportMd = redactMotherPromptMarkers(rawMd);
@@ -322,7 +333,7 @@ export function getReportTaskTranscript(runId, taskId, { resultsDir = DEFAULT_EV
   const resolved = resolveReportDir(resultsDir, runId);
   if (!resolved.ok) return resolved;
   const transcriptsDir = path.join(resolved.dir, 'transcripts');
-  if (!fs.existsSync(transcriptsDir) || !fs.statSync(transcriptsDir).isDirectory()) {
+  if (!isSafeChildInside(resolved.dir, transcriptsDir, { expectDir: true })) {
     return { ok: false, status: 404, error: 'transcript_not_found' };
   }
   const candidates = fs.readdirSync(transcriptsDir)
@@ -332,10 +343,10 @@ export function getReportTaskTranscript(runId, taskId, { resultsDir = DEFAULT_EV
     return { ok: false, status: 404, error: 'transcript_not_found' };
   }
   const filePath = path.join(transcriptsDir, candidates[0]);
-  if (fs.lstatSync(filePath).isSymbolicLink()) {
+  if (!isSafeChildInside(resolved.dir, filePath)) {
     return { ok: false, status: 400, error: 'symlink_not_allowed' };
   }
-  const parsed = readJsonSafe(filePath);
+  const parsed = readJsonSafe(resolved.dir, filePath);
   if (!parsed) {
     return { ok: false, status: 500, error: 'invalid_transcript_json' };
   }
