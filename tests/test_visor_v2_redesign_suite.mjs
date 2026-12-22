@@ -11,7 +11,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
-import { GenericOpenAICompatAdapter } from '../src/adapters/openai-compat.mjs';
+import * as openaiCompatMod from '../src/adapters/openai-compat.mjs';
+const { GenericOpenAICompatAdapter } = openaiCompatMod;
 import {
   HARNESS_LIMITS,
   LiveVisorHub,
@@ -818,6 +819,142 @@ await test('V2-12 (review fixes): R-02/topes en hub file.changed, step_seq monó
   assert.ok(css.includes('[hidden]') && css.includes('display: none !important'), 'CSS debe respetar atributo [hidden] sobre display:inline-flex');
   assert.ok(html.includes('id="graph-collapsible" class="graph-collapsible" aria-label='), 'grafo de 11 piezas debe mostrarse visible por defecto');
   assert.ok(appJs.includes('selectSig: null'), 'selectSig inicial debe ser null para poblar opción vacía en el primer render');
+});
+
+await test('V2-13 (live code streaming + legacy file_changed + retry preview): stream en vivo mientras escribe, compat file_changed y auto-crea tarea tras reinicio', async () => {
+  // 1. Extractor incremental de campos JSON parciales (maneja escapes \n, \", \\ antes de cerrar comilla)
+  assert.equal(typeof openaiCompatMod.extractPartialJsonStringField, 'function', 'debe exportar extractPartialJsonStringField');
+  const partial1 = '{"path":"src/rbac.js","content":"export const x = \\"hola\\";\\nconst y = 1';
+  assert.equal(openaiCompatMod.extractPartialJsonStringField(partial1, 'path'), 'src/rbac.js');
+  assert.equal(openaiCompatMod.extractPartialJsonStringField(partial1, 'content'), 'export const x = "hola";\nconst y = 1');
+
+  // 2. LiveVisorHub acepta tanto type='file.changed' como legacy type='file_changed' (incluso sin task.arrived previo)
+  const hub = new LiveVisorHub({ localModelsFile: path.join(os.tmpdir(), `v2-13-${Date.now()}.json`) });
+  const sseChunks = [];
+  const fakeSse = { write: (c) => sseChunks.push(String(c)), end: () => {} };
+  hub.addSseClient(fakeSse);
+  sseChunks.length = 0;
+
+  // Evento legacy file_changed llegado tras reinicio de visor sin task.arrived previo
+  hub.ingestEvent({
+    type: 'file_changed',
+    run_id: 'eval-live-legacy',
+    task_id: 'eval-code-06',
+    rel_path: 'src/rbac.js',
+    action: 'writing',
+    content: 'export function canEdit() {\n  return true;\n',
+    diff: '',
+    bytes: 42,
+    source: 'live_stream',
+  });
+  let snap = hub.getSnapshot();
+  assert.equal(snap.tasks.length, 1, 'debe auto-crear la tarea si llegó file_changed tras reinicio del visor');
+  assert.equal(snap.tasks[0].files.length, 1, 'legacy type=file_changed debe poblar task.files');
+  assert.equal(snap.tasks[0].files[0].action, 'writing');
+  assert.ok(sseChunks.some((c) => c.includes('event: file_changed')), 'debe emitir SSE file_changed');
+
+  // Múltiples chunks 'writing' no deben spammear steps
+  for (let i = 0; i < 6; i++) {
+    hub.ingestEvent({
+      type: 'file.changed',
+      run_id: 'eval-live-legacy',
+      task_id: 'eval-code-06',
+      rel_path: 'src/rbac.js',
+      action: 'writing',
+      content: `export function canEdit() { return ${i}; }\n`,
+      bytes: 45,
+      source: 'live_stream',
+    });
+  }
+  const writingSteps = hub.getSnapshot().tasks[0].steps.filter((s) => s.kind === 'file');
+  assert.ok(writingSteps.length <= 1, `streaming writing no debe spammear steps (actual=${writingSteps.length})`);
+
+  // Luego llega el edit real en disco y reemplaza el draft con diff real
+  hub.ingestEvent({
+    type: 'file.changed',
+    run_id: 'eval-live-legacy',
+    task_id: 'eval-code-06',
+    rel_path: 'src/rbac.js',
+    action: 'edited',
+    content: 'export function canEdit() { return true; }\n',
+    diff: '--- a/src/rbac.js\n+++ b/src/rbac.js\n@@ -1 +1 @@\n-false\n+true',
+    lines_added: 1,
+    lines_removed: 1,
+    bytes: 43,
+    source: 'local_tool',
+  });
+  snap = hub.getSnapshot();
+  assert.equal(snap.tasks[0].files[0].action, 'edited');
+  assert.equal(snap.tasks[0].files[0].error || null, null);
+  hub.removeSseClient(fakeSse);
+
+  // 3. GenericOpenAICompatAdapter en modo SSE streamea action='writing' mientras escribe write_file y action='retry' cuando edit_file falla
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'inagate-v2-13-'));
+  fs.writeFileSync(path.join(tmpDir, 'existing.js'), 'export const v = 1;\n', 'utf8');
+  let turn = 0;
+  const enc = new TextEncoder();
+  const makeSseResponse = (chunks) => {
+    const stream = new ReadableStream({
+      async start(ctrl) {
+        for (const c of chunks) {
+          ctrl.enqueue(enc.encode(`data: ${JSON.stringify(c)}\n\n`));
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        ctrl.enqueue(enc.encode('data: [DONE]\n\n'));
+        ctrl.close();
+      },
+    });
+    return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+  };
+
+  const mockFetch = async () => {
+    turn += 1;
+    if (turn === 1) {
+      // Streaming chunk-by-chunk de write_file
+      return makeSseResponse([
+        { model: 'qwen3:14b', choices: [{ delta: { tool_calls: [{ index: 0, id: 'tc1', type: 'function', function: { name: 'write_file', arguments: '{"path":"live.js","con' } }] } }] },
+        { model: 'qwen3:14b', choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: 'tent":"export const a = 1;\\n' } }] } }] },
+        { model: 'qwen3:14b', choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: 'export const b = 2;\\n"}' } }] }, finish_reason: 'tool_calls' }] },
+      ]);
+    }
+    if (turn === 2) {
+      // edit_file con old_text inexistente -> debe emitir preview action='retry' con error
+      return makeSseResponse([
+        { model: 'qwen3:14b', choices: [{ delta: { tool_calls: [{ index: 0, id: 'tc2', type: 'function', function: { name: 'edit_file', arguments: JSON.stringify({ path: 'existing.js', old_text: 'NO_EXISTE', new_text: 'export const v = 2;' }) } }] }, finish_reason: 'tool_calls' }] },
+      ]);
+    }
+    return makeSseResponse([
+      { model: 'qwen3:14b', choices: [{ delta: { content: 'Listo live.js creado.' }, finish_reason: 'stop' }], usage: { prompt_tokens: 50, completion_tokens: 10 } },
+    ]);
+  };
+
+  try {
+    const adapter = new GenericOpenAICompatAdapter({ baseUrl: 'http://127.0.0.1:11434/v1', fetchFn: mockFetch });
+    const streamEvts = [];
+    for await (const _e of adapter.execute({
+      taskId: 'v2-13-live',
+      model: 'qwen3:14b',
+      prompt: 'Creá live.js y editá existing.js.',
+      cwd: tmpDir,
+      stream: true,
+      liveCodeThrottleMs: 1,
+      onStreamEvent: (sev) => streamEvts.push(sev),
+    })) { /* consume */ }
+
+    const writingEvts = streamEvts.filter((e) => e.type === 'file_changed' && e.action === 'writing' && e.rel_path === 'live.js');
+    assert.ok(writingEvts.length >= 1, 'debe emitir file_changed action=writing durante el stream SSE de write_file');
+    assert.ok(writingEvts.some((e) => String(e.content || '').includes('export const a = 1;')), 'el borrador en vivo debe contener el código ya streameado');
+
+    const createdEvt = streamEvts.find((e) => e.type === 'file_changed' && e.action === 'created' && e.rel_path === 'live.js');
+    assert.ok(createdEvt, 'tras ejecutar write_file debe emitir action=created real');
+
+    const retryEvt = streamEvts.find((e) => e.type === 'file_changed' && e.action === 'retry' && e.rel_path === 'existing.js');
+    assert.ok(retryEvt, 'edit_file fallido debe emitir preview action=retry para no dejar el visor en blanco');
+    assert.ok(Boolean(retryEvt.error), 'retry debe incluir el motivo del error');
+    assert.ok(String(retryEvt.diff || '').includes('+export const v = 2;'), 'retry debe mostrar el diff que intentó aplicar');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 process.stdout.write(`\nTOTAL SUITE VISOR V2: ${passed + failed} tests | PASS: ${passed} | FAIL: ${failed}\n`);

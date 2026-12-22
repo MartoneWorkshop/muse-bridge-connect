@@ -1251,7 +1251,13 @@ async function init() {
     const task = (snap.tasks || []).find((t) =>
       (msg.task_key && taskKeyOf(t) === msg.task_key) || t.task_id === msg.task_id
     );
-    if (!task || !msg.file) return;
+    if (!task) {
+      fetch('/api/live/snapshot').then((r) => r.json()).then((p) => {
+        if (p?.snapshot) renderAll(p.snapshot);
+      }).catch(() => {});
+      return;
+    }
+    if (!msg.file) return;
     if (!Array.isArray(task.files)) task.files = [];
     const idx = task.files.findIndex((f) => f.rel_path === msg.file.rel_path);
     if (idx >= 0) task.files[idx] = msg.file;

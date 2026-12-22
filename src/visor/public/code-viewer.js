@@ -6,6 +6,8 @@
  */
 
 const ACTION_LABELS_ES = Object.freeze({
+  writing: 'Escribiendo en vivo…',
+  retry: 'Reintento (no aplicado)',
   created: 'Creado',
   edited: 'Editado',
   deleted: 'Borrado',
@@ -117,7 +119,7 @@ export function createCodeViewer(containerEl, {
 
   const computeSig = () => {
     const fSig = currentFiles
-      .map((f) => `${fileIdOf(f)}:${f.revisions || 0}:${f.sha256 || ''}:${f.bytes || 0}:${f.action || ''}`)
+      .map((f) => `${fileIdOf(f)}:${f.revisions || 0}:${f.sha256 || ''}:${f.bytes || 0}:${f.action || ''}:${(f.content || '').length}:${(f.diff || '').length}:${f.error || ''}`)
       .join('|');
     return `${viewMode}::${selectedKey || ''}::${fSig}`;
   };
@@ -165,7 +167,17 @@ export function createCodeViewer(containerEl, {
 
         const statsSpan = document.createElement('span');
         statsSpan.className = 'cv-tab-stats';
-        if (f.binary) {
+        if (f.action === 'writing') {
+          const liveS = document.createElement('span');
+          liveS.className = 'cv-stat-live';
+          liveS.textContent = 'vivo';
+          statsSpan.append(liveS);
+        } else if (f.action === 'retry') {
+          const retS = document.createElement('span');
+          retS.className = 'cv-stat-retry';
+          retS.textContent = 'reintento';
+          statsSpan.append(retS);
+        } else if (f.binary) {
           statsSpan.textContent = 'bin';
         } else {
           const addS = document.createElement('span');
@@ -188,6 +200,7 @@ export function createCodeViewer(containerEl, {
 
     // Barra meta del archivo
     metaBar.hidden = false;
+    metaBar.className = `cv-meta${activeFile.action === 'writing' ? ' is-writing' : (activeFile.action === 'retry' ? ' is-retry' : '')}`;
     const actionLabel = ACTION_LABELS_ES[activeFile.action] || activeFile.action || 'Editado';
     const metaParts = [
       activeFile.rel_path,
@@ -197,6 +210,7 @@ export function createCodeViewer(containerEl, {
     if (activeFile.revisions > 1) metaParts.push(`rev #${activeFile.revisions}`);
     if (activeFile.source) metaParts.push(activeFile.source);
     if (activeFile.truncated) metaParts.push('truncado');
+    if (activeFile.error) metaParts.push(activeFile.error);
     metaBar.textContent = metaParts.join(' · ');
 
     if (activeFile.binary) {
@@ -264,8 +278,12 @@ export function createCodeViewer(containerEl, {
       });
     }
 
+    const wasNearBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 48;
     table.appendChild(tbody);
     body.replaceChildren(table);
+    if (activeFile.action === 'writing' && wasNearBottom) {
+      body.scrollTop = body.scrollHeight;
+    }
   };
 
   btnDiff.addEventListener('click', () => {

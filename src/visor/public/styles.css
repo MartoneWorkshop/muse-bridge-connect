@@ -819,6 +819,12 @@ body {
 
 .cv-stat-add { color: var(--signal-lime); }
 .cv-stat-del { color: var(--danger-rose); }
+.cv-stat-live {
+  color: var(--signal-lime);
+  font-weight: 700;
+  animation: pulse-hit 1.1s ease-in-out infinite;
+}
+.cv-stat-retry { color: var(--warn-amber); font-weight: 600; }
 
 .cv-actions {
   display: inline-flex;
@@ -865,6 +871,8 @@ body {
   background: var(--bg-canvas);
   border-bottom: 1px solid var(--line-hair);
 }
+.cv-meta.is-writing { color: var(--signal-lime); }
+.cv-meta.is-retry { color: var(--warn-amber); }
 
 .cv-body {
   flex: 1;

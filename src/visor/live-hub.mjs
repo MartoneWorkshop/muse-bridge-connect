@@ -1081,11 +1081,23 @@ export class LiveVisorHub {
       return this.getSnapshot();
     }
 
-    if (type === 'file.changed') {
-      const task = this._findTask(evt);
+    if (type === 'file.changed' || type === 'file_changed') {
+      let task = this._findTask(evt);
+      if (!task && evt.task_id) {
+        this.ingestEvent({
+          type: 'task.arrived',
+          run_id: evt.run_id || this.state.run?.run_id || `live-${Date.now()}`,
+          task_id: evt.task_id,
+          model_key: this.state.run?.model || 'live',
+        });
+        task = this._findTask(evt);
+      }
       const relPath = String(evt.rel_path || '').replace(/\\/g, '/').trim();
       if (!relPath) return this.getSnapshot();
       let fileRec = null;
+      const incomingAction = evt.action || null;
+      const isWritingDraft = incomingAction === 'writing';
+      const isRetryDraft = incomingAction === 'retry';
       if (task) {
         task.last_progress_ms = Date.now();
         task.current_piece_id = 'bridge';
@@ -1103,9 +1115,10 @@ export class LiveVisorHub {
           safeDiff = `${safeDiff.slice(0, MAX_LIVE_FILE_DIFF_CHARS)}\n...[diff truncado a ${MAX_LIVE_FILE_DIFF_CHARS} chars]`;
           wasTruncated = true;
         }
+        const safeErr = evt.error ? redactMotherPromptMarkers(String(evt.error)).slice(0, 260) : null;
         fileRec = {
           rel_path: relPath,
-          action: evt.action || (prev ? 'edited' : 'created'),
+          action: incomingAction || (prev ? 'edited' : 'created'),
           binary: Boolean(evt.binary),
           bytes: Number(evt.bytes || 0),
           sha256: evt.sha256 || null,
@@ -1115,8 +1128,9 @@ export class LiveVisorHub {
           lines_removed: Number(evt.lines_removed || 0),
           truncated: wasTruncated,
           source: evt.source || 'local_tool',
+          error: isRetryDraft ? safeErr : null,
           updated_at: evt.ts || nowIso,
-          revisions: (prev?.revisions || 0) + 1,
+          revisions: isWritingDraft ? (prev?.revisions || 1) : ((prev?.revisions || 0) + 1),
         };
         task.filesMap.set(relPath, fileRec);
         if (task.filesMap.size > 20) {
@@ -1127,34 +1141,50 @@ export class LiveVisorHub {
         if (task.phase_states?.thinking?.status === 'active') {
           this._setPhase(task, 'thinking', 'done', `${task.inference_calls} inferencias`);
         }
-        this._setPhase(
-          task,
-          'editing',
-          'active',
-          `${fileRec.action}: ${relPath} (+${fileRec.lines_added} -${fileRec.lines_removed})`
-        );
-        this._pushStep(task, {
-          kind: 'file',
-          piece_id: 'bridge',
-          name: fileRec.action === 'created' ? 'write_file' : (fileRec.action === 'deleted' ? 'delete_file' : 'edit_file'),
-          target: relPath,
-          status: 'ok',
-          detail: fileRec.binary
-            ? `binario (${fileRec.bytes} B)`
-            : `+${fileRec.lines_added} -${fileRec.lines_removed} líneas (${fileRec.source})`,
-        });
+        const phaseDetail = isWritingDraft
+          ? `Escribiendo ${relPath} (${fileRec.bytes} B)…`
+          : (isRetryDraft
+            ? `Reintento ${relPath}: ${safeErr || 'no aplicado'}`
+            : `${fileRec.action}: ${relPath} (+${fileRec.lines_added} -${fileRec.lines_removed})`);
+        this._setPhase(task, 'editing', 'active', phaseDetail);
+        // No spammear bitácora en cada chunk 'writing': solo registrar 1 entrada al iniciar borrador por archivo
+        const alreadyLoggedWriting = isWritingDraft && prev?.action === 'writing';
+        if (!alreadyLoggedWriting) {
+          this._pushStep(task, {
+            kind: 'file',
+            piece_id: 'bridge',
+            name: isWritingDraft
+              ? 'escribiendo_vivo'
+              : (isRetryDraft
+                ? 'edit_reintento'
+                : (fileRec.action === 'created' ? 'write_file' : (fileRec.action === 'deleted' ? 'delete_file' : 'edit_file'))),
+            target: relPath,
+            status: isRetryDraft ? 'error' : 'ok',
+            detail: isWritingDraft
+              ? `stream en vivo (${fileRec.bytes} B)`
+              : (isRetryDraft
+                ? (safeErr || 'reintento sin aplicar')
+                : (fileRec.binary
+                  ? `binario (${fileRec.bytes} B)`
+                  : `+${fileRec.lines_added} -${fileRec.lines_removed} líneas (${fileRec.source})`)),
+          });
+        }
       }
       const br = this._piece('bridge');
       if (br) {
         br.status = 'active';
-        br.ops_count += 1;
+        if (!isWritingDraft) {
+          br.ops_count += 1;
+          this._pushOp('bridge', `${evt.task_id || 'run'}: ${relPath} (${isRetryDraft ? 'reintento' : `+${evt.lines_added || 0} -${evt.lines_removed || 0}`})`);
+        }
         br.active_task_id = evt.task_id || br.active_task_id;
-        br.last_detail = `${evt.action || 'edited'}: ${relPath}`;
-        this._pushOp('bridge', `${evt.task_id || 'run'}: ${relPath} (+${evt.lines_added || 0} -${evt.lines_removed || 0})`);
+        br.last_detail = isWritingDraft ? `escribiendo: ${relPath}` : `${fileRec?.action || 'edited'}: ${relPath}`;
       }
       this._updateEdge('e_gw_bridge', {
         active: true,
-        badge: `${relPath.split('/').pop()} +${evt.lines_added || 0}/-${evt.lines_removed || 0}`,
+        badge: isWritingDraft
+          ? `escribiendo ${relPath.split('/').pop()}`
+          : `${relPath.split('/').pop()} +${evt.lines_added || 0}/-${evt.lines_removed || 0}`,
         packetLabel: relPath.split('/').pop() || 'file',
         packetKind: 'tool',
       });

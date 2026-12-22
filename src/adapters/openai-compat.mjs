@@ -10,7 +10,11 @@
 
 import fs from 'node:fs';
 import { GatewayError, ERROR_CODES, safeErrorMessage } from '../errors.mjs';
-import { buildFileChangeRecord } from '../visor/diff-utils.mjs';
+import {
+  MAX_LIVE_FILE_CONTENT_CHARS,
+  MAX_LIVE_FILE_DIFF_CHARS,
+  buildFileChangeRecord,
+} from '../visor/diff-utils.mjs';
 import {
   ABORT_ORIGINS,
   DEFAULT_ADAPTER_TIMEOUTS,
@@ -37,6 +41,50 @@ import {
   selectWorkspaceTools,
   verifyCandidateClosure,
 } from './local-tools.mjs';
+
+/**
+ * Extrae el valor parcial de un campo string dentro de JSON de argumentos de tool call
+ * mientras aún se está streameando token por token (sin requerir JSON cerrado).
+ */
+export function extractPartialJsonStringField(rawArgs = '', fieldName = '') {
+  if (!rawArgs || !fieldName) return null;
+  const escapedKey = fieldName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`"${escapedKey}"\\s*:\\s*"`);
+  const m = re.exec(String(rawArgs));
+  if (!m) return null;
+  let i = m.index + m[0].length;
+  const s = String(rawArgs);
+  let out = '';
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === '"') return out;
+    if (ch === '\\') {
+      if (i + 1 >= s.length) break; // escape incompleto al final del chunk
+      const nx = s[i + 1];
+      if (nx === 'n') { out += '\n'; i += 2; continue; }
+      if (nx === 'r') { out += '\r'; i += 2; continue; }
+      if (nx === 't') { out += '\t'; i += 2; continue; }
+      if (nx === '"' || nx === '\\' || nx === '/') { out += nx; i += 2; continue; }
+      if (nx === 'b') { out += '\b'; i += 2; continue; }
+      if (nx === 'f') { out += '\f'; i += 2; continue; }
+      if (nx === 'u') {
+        if (i + 6 > s.length) break; // \uXXXX incompleto al final del chunk
+        const hex = s.slice(i + 2, i + 6);
+        if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+          out += String.fromCharCode(parseInt(hex, 16));
+          i += 6;
+          continue;
+        }
+      }
+      out += nx;
+      i += 2;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
 
 function extractThinkAndText(rawContent = '', explicitReasoning = '') {
   const thinkMatch = rawContent.match(/<think>([\s\S]*?)<\/think>/i);
@@ -415,6 +463,8 @@ async function consumeOpenAISseStream(res, { onChunk, onRawChunk = null }) {
         output_tokens: usageObj.output_tokens || streamedTokens,
       }, {
         isToolDelta: !deltaOut && sawToolDelta,
+        sawToolDelta,
+        toolCalls: sawToolDelta ? Array.from(toolCallsByIndex.values()) : null,
         dText,
         dReason,
         usageReported,
@@ -1153,6 +1203,76 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
         if (contentType.includes('text/event-stream') && res.body) {
           let pendingDelta = '';
           let lastEmitAt = 0;
+          let lastDraftEmitAt = 0;
+          let lastDraftSig = '';
+          const draftThrottleMs = Number.isFinite(Number(request.liveCodeThrottleMs))
+            ? Math.max(0, Number(request.liveCodeThrottleMs))
+            : 220;
+          const emitLiveToolCodeDraft = (activeToolCalls, now) => {
+            if (!Array.isArray(activeToolCalls) || !activeToolCalls.length || typeof request.onStreamEvent !== 'function') return;
+            if ((now - lastDraftEmitAt) < draftThrottleMs) return;
+            const tc = activeToolCalls[activeToolCalls.length - 1];
+            const tcName = tc?.function?.name || '';
+            if (tcName !== 'write_file' && tcName !== 'edit_file') return;
+            const rawArgs = String(tc?.function?.arguments || '');
+            const rawPath = extractPartialJsonStringField(rawArgs, 'path');
+            if (!rawPath) return;
+            let safeRelPath = rawPath.replace(/\\/g, '/').trim();
+            if (request.cwd) {
+              try { safeRelPath = resolveInsideCwd(request.cwd, safeRelPath).rel; } catch { /* keep clean */ }
+            }
+            const draftContent = tcName === 'write_file'
+              ? extractPartialJsonStringField(rawArgs, 'content')
+              : extractPartialJsonStringField(rawArgs, 'new_text');
+            const oldDraft = tcName === 'edit_file'
+              ? extractPartialJsonStringField(rawArgs, 'old_text')
+              : null;
+            const visibleText = draftContent ?? oldDraft ?? '';
+            if (!visibleText) return;
+            const sig = `${tcName}:${safeRelPath}:${visibleText.length}:${(oldDraft || '').length}`;
+            if (sig === lastDraftSig) return;
+            lastDraftSig = sig;
+            lastDraftEmitAt = now;
+
+            let safeContent = redactMotherPromptMarkers(visibleText);
+            let truncated = false;
+            if (safeContent.length > MAX_LIVE_FILE_CONTENT_CHARS) {
+              safeContent = `${safeContent.slice(0, MAX_LIVE_FILE_CONTENT_CHARS)}\n...[contenido truncado a ${MAX_LIVE_FILE_CONTENT_CHARS} chars]`;
+              truncated = true;
+            }
+            let draftDiff = '';
+            let linesAdded = safeContent ? safeContent.split('\n').length : 0;
+            let linesRemoved = 0;
+            if (tcName === 'edit_file' && oldDraft && draftContent !== null) {
+              const previewRec = buildFileChangeRecord({
+                relPath: safeRelPath,
+                prevBuffer: Buffer.from(oldDraft, 'utf8'),
+                nextBuffer: Buffer.from(draftContent, 'utf8'),
+                action: 'writing',
+                source: 'live_stream',
+              });
+              draftDiff = previewRec.diff || '';
+              linesAdded = previewRec.lines_added;
+              linesRemoved = previewRec.lines_removed;
+            }
+            request.onStreamEvent({
+              type: 'file_changed',
+              step_index: stepIndex,
+              tool_name: tcName,
+              rel_path: safeRelPath,
+              action: 'writing',
+              binary: false,
+              bytes: Buffer.byteLength(visibleText, 'utf8'),
+              sha256: null,
+              content: safeContent,
+              diff: draftDiff.slice(0, MAX_LIVE_FILE_DIFF_CHARS),
+              lines_added: linesAdded,
+              lines_removed: linesRemoved,
+              truncated,
+              source: 'live_stream',
+              ts: new Date().toISOString(),
+            });
+          };
           const flushDelta = (uNow = usageObj) => {
             if (!pendingDelta || typeof request.onStreamEvent !== 'function') return;
             request.onStreamEvent({
@@ -1187,6 +1307,9 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
               }
               resetIdleTimer();
 
+              if (meta?.sawToolDelta && meta?.toolCalls) {
+                emitLiveToolCodeDraft(meta.toolCalls, now);
+              }
               if (meta?.isToolDelta && typeof request.onStreamEvent === 'function' && (now - lastEmitAt) >= 250) {
                 request.onStreamEvent({
                   type: 'step_update',
@@ -1558,6 +1681,30 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
                 }
               } catch {
                 // Non-fatal: live file event capture never interrupts tool execution
+              }
+            } else if (isFileMutationTool && !result.ok && typeof request.onStreamEvent === 'function' && relPath) {
+              try {
+                const candidateNext = typeof parsedArgs.content === 'string'
+                  ? parsedArgs.content
+                  : (typeof parsedArgs.new_text === 'string' ? parsedArgs.new_text : '');
+                const candidateOld = typeof parsedArgs.old_text === 'string' ? parsedArgs.old_text : null;
+                const retryRec = buildFileChangeRecord({
+                  relPath,
+                  prevBuffer: candidateOld !== null ? Buffer.from(candidateOld, 'utf8') : prevFileBuf,
+                  nextBuffer: Buffer.from(candidateNext, 'utf8'),
+                  action: 'retry',
+                  source: 'local_tool_retry',
+                });
+                request.onStreamEvent({
+                  type: 'file_changed',
+                  step_index: turn,
+                  tool_name: tName,
+                  ...retryRec,
+                  sha256: null,
+                  error: redactMotherPromptMarkers(String(result.error || 'Error aplicando edición')).slice(0, 260),
+                });
+              } catch {
+                // Non-fatal
               }
             }
             traceState.toolsExecuted.push({
