@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>INAGATE · Visor en vivo del harness (harness.martoneworkshop.com)</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="/assets/inagate-logo.png" alt="INAGATE" class="brand-logo">
+      <div class="brand-copy">
+        <h1>Visor en vivo del harness</h1>
+        <p id="run-subtitle" class="subtitle">harness.martoneworkshop.com · Conectando stream en vivo…</p>
+      </div>
+    </div>
+
+    <div class="controls">
+      <label class="control-group">
+        <span>Alcance / Tarea banca</span>
+        <select id="launch-tasks" aria-label="Seleccionar tarea o alcance de la banca"></select>
+      </label>
+      <label class="control-group">
+        <span>Modelo (chico vs grande)</span>
+        <select id="launch-model" aria-label="Seleccionar modelo o política"></select>
+      </label>
+      <button type="button" id="launch-btn" class="action-btn primary">Correr en vivo</button>
+      <button type="button" id="stop-btn" class="action-btn danger" hidden>Detener</button>
+      <div id="live-pill" class="source-badge idle">● EN VIVO · Esperando banca</div>
+    </div>
+  </header>
+
+  <section class="local-models-bar" aria-label="Panel de modelos locales y conexión en vivo">
+    <div class="local-card colab-card">
+      <div class="local-card-head">
+        <div>
+          <h2>Colab T4 · Qwen3 14B</h2>
+          <span class="local-spec">1× NVIDIA T4 · 15 GB VRAM · OpenAI-compat /v1</span>
+        </div>
+        <span id="colab-status-badge" class="status-pill disconnected">● DESCONECTADO</span>
+      </div>
+      <div class="local-inputs">
+        <input id="colab-url-input" type="url" placeholder="Pegá https://xxxx.trycloudflare.com (túnel público de Colab)" aria-label="URL endpoint Colab T4">
+        <input id="colab-model-input" type="text" value="qwen3:14b" aria-label="Modelo Qwen3 en Colab T4">
+      </div>
+      <div class="local-actions">
+        <button type="button" id="colab-activate-btn" class="action-btn violet">Activar Colab T4</button>
+        <button type="button" id="colab-probe-btn" class="action-btn subtle">Probar conexión</button>
+        <button type="button" id="colab-copy-btn" class="action-btn subtle">Copiar celda Colab</button>
+      </div>
+      <div id="colab-detail" class="local-detail">Sin conexión verificada aún.</div>
+      <div id="colab-probed" class="local-detail mono">Endpoint probado: —</div>
+      <div class="colab-steps" aria-label="Pasos para conectar Colab T4">
+        <div class="colab-steps-title">Cómo conectar Colab T4 en 3 pasos:</div>
+        <ol class="colab-steps-list">
+          <li>En Colab (entorno T4), pegá y corré esta celda:</li>
+          <li>Copiá la URL pública <code>https://…trycloudflare.com</code> que imprime el túnel (sin <code>/v1</code> también sirve).</li>
+          <li>Pegala arriba y apretá <strong>Probar conexión</strong> o <strong>Activar Colab T4</strong>.</li>
+        </ol>
+        <pre id="colab-snippet" class="colab-snippet-code"></pre>
+      </div>
+    </div>
+
+    <div class="local-card kaggle-card">
+      <div class="local-card-head">
+        <div>
+          <h2>Kaggle 2xT4 · Qwen3 32B</h2>
+          <span class="local-spec">2× NVIDIA T4 · 30 GB VRAM · ~9.4 tok/s · OpenAI-compat /v1</span>
+        </div>
+        <span id="kaggle-status-badge" class="status-pill disconnected">● DESCONECTADO</span>
+      </div>
+      <div class="local-inputs">
+        <input id="kaggle-url-input" type="url" placeholder="Pegá https://xxxx.trycloudflare.com (túnel Kaggle)" aria-label="URL endpoint Kaggle 2xT4">
+        <input id="kaggle-model-input" type="text" value="qwen3:32b" aria-label="Modelo Qwen3 en Kaggle 2xT4">
+      </div>
+      <div class="local-actions">
+        <button type="button" id="kaggle-activate-btn" class="action-btn violet">Activar Kaggle 2xT4</button>
+        <button type="button" id="kaggle-probe-btn" class="action-btn subtle">Probar conexión</button>
+        <button type="button" id="kaggle-copy-btn" class="action-btn subtle">Copiar celda Kaggle</button>
+      </div>
+      <div id="kaggle-detail" class="local-detail">Sin conexión verificada aún.</div>
+      <div id="kaggle-probed" class="local-detail mono">Endpoint probado: —</div>
+      <div class="colab-steps" aria-label="Pasos para conectar Kaggle 2xT4">
+        <div class="colab-steps-title">Cómo conectar Kaggle 2xT4 en 3 pasos:</div>
+        <ol class="colab-steps-list">
+          <li>En Kaggle (GPU 2× T4 activa), pegá y corré esta celda:</li>
+          <li>Copiá la URL pública <code>https://…trycloudflare.com</code> que imprime el túnel (sin <code>/v1</code> también sirve).</li>
+          <li>Pegala arriba y apretá <strong>Activar Kaggle 2xT4</strong>.</li>
+        </ol>
+        <pre id="kaggle-snippet" class="colab-snippet-code"></pre>
+      </div>
+    </div>
+
+    <div class="local-card conn-card">
+      <div class="local-card-head">
+        <div>
+          <h2>Estado en vivo de la conexión</h2>
+          <span class="local-spec">SSE Visor · Bridge Staging · Motor activo</span>
+        </div>
+        <span id="sse-conn-badge" class="status-pill connected">● SSE CONECTADO</span>
+      </div>
+      <div id="conn-live-rows" class="conn-rows">
+        <div class="conn-row"><span>Motor activo:</span><strong id="active-engine-label">agy (calibrado)</strong></div>
+        <div class="conn-row"><span>Colab T4 · Qwen3 14B:</span><strong id="colab-live-summary">desconectado</strong></div>
+        <div class="conn-row"><span>Kaggle 2xT4 · Qwen3 32B:</span><strong id="kaggle-live-summary">desconectado</strong></div>
+        <div class="conn-row"><span>Banca en vivo:</span><strong id="banca-live-summary">en espera · listo</strong></div>
+      </div>
+      <div class="local-actions">
+        <button type="button" id="panel-run-banca-btn" class="action-btn primary">Correr prueba contra la banca</button>
+        <button type="button" id="panel-run-parallel-btn" class="action-btn violet">Correr 2 en paralelo (14B + 32B)</button>
+        <button type="button" id="panel-use-agy-btn" class="action-btn subtle" hidden>Volver a agy</button>
+      </div>
+      <div id="launch-feedback" class="local-detail"></div>
+    </div>
+  </section>
+
+  <main class="workspace">
+    <section class="left-col">
+      <section class="graph-stage" aria-label="Grafo en vivo de 11 piezas del harness">
+        <div class="stage-bar">
+          <div class="legend">
+            <span class="legend-item"><i class="dot dot-lime"></i>Activo / OK</span>
+            <span class="legend-item"><i class="dot dot-violet"></i>Bucle / En espera</span>
+            <span class="legend-item"><i class="dot dot-stall"></i>Se trabó acá</span>
+            <span class="legend-item"><i class="dot dot-leak"></i>Falla / Fuga / Alucinó</span>
+          </div>
+          <div id="selection-hint" class="selection-hint">Clic en cualquier pieza para ver fallas, consumo y dónde no pasa</div>
+        </div>
+
+        <div id="live-error-banner" class="live-error-banner" hidden></div>
+
+        <div class="svg-wrap">
+          <svg id="harness-svg" viewBox="0 0 1230 660" role="img" aria-label="Grafo en vivo de 11 piezas del harness INAGATE"></svg>
+        </div>
+
+        <div id="edge-banner" class="edge-banner" hidden></div>
+      </section>
+
+      <section class="task-trace-panel" aria-label="Qué pasa dentro de la tarea en vivo">
+        <div class="trace-head">
+          <h2>Qué pasa dentro de cada tarea (en vivo)</h2>
+          <label class="inline-select">
+            <span>Tarea en foco:</span>
+            <select id="live-task-select" aria-label="Seleccionar tarea de la corrida en vivo"></select>
+          </label>
+        </div>
+        <div id="parallel-board" class="parallel-board" hidden aria-label="Comparador paralelo Colab 14B vs Kaggle 32B"></div>
+        <div id="task-four-stages" class="four-stages"></div>
+      </section>
+    </section>
+
+    <aside class="sidebar" aria-label="Métricas en vivo, fugas, decisiones micro e inspector">
+      <section class="panel-block">
+        <h2>Métricas en vivo de la banca</h2>
+        <div id="metrics-grid" class="metrics-grid"></div>
+      </section>
+
+      <section class="panel-block">
+        <h2>Fugas capturadas por componente</h2>
+        <div id="leaks-panel" class="leaks-panel"></div>
+      </section>
+
+      <section class="panel-block">
+        <h2>Decisiones micro · Chicos vs Grandes</h2>
+        <div id="decisions-panel" class="decisions-panel"></div>
+      </section>
+
+      <section class="panel-block inspector-block">
+        <h2 id="inspector-title">Inspector de pieza</h2>
+        <div id="inspector-body" class="inspector-body"></div>
+      </section>
+    </aside>
+  </main>
+
+  <section class="timeline-strip" aria-label="Trazas y logs en vivo de la banca">
+    <div class="timeline-header">
+      <h2 id="timeline-title">Tareas y pasos en vivo</h2>
+      <span id="live-clock" class="step-counter">SSE conectado</span>
+    </div>
+    <div id="timeline-list" class="timeline-list"></div>
+  </section>
+
+  <script src="/app.js" type="module"></script>
+</body>
+</html>

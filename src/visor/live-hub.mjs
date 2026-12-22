@@ -1,0 +1,1735 @@
+/**
+ * src/visor/live-hub.mjs — Hub EN VIVO del Visor del Harness INAGATE (Fase 1 · harness.martoneworkshop.com).
+ *
+ * Recibe eventos reales en vivo desde la banca (`evals/run-eval.mjs`) y/o el Gateway Local:
+ *   - Llegó la tarea (`task.arrived`)
+ *   - Qué está pensando el modelo local / tools (`llm.thought`)
+ *   - Dónde se trabó (`task.stall`)
+ *   - Cómo alucinó / dónde falló (`task.completed` + checks deterministas)
+ *   - Fugas capturadas en vivo por cada componente (`leak.captured` + detección continua)
+ *   - Comparación Modelos Chicos vs Grandes por componente + decisiones micro accionables.
+ */
+
+import { EventEmitter } from 'node:events';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { HARNESS_EDGE_DEFS, HARNESS_PIECES } from './data-loader.mjs';
+import { buildListingUrl } from '../adapters/base.mjs';
+import { defaultInagateDir, writeFileAtomic } from '../credentials/store.mjs';
+
+export const DEFAULT_STAGING_DIR = process.env.INAGATE_STAGING_DIR || '/home/salem/dev/inagate-bridge-staging';
+export const DEFAULT_RUNTIME_BIN = process.env.EVAL_RUNTIME_BIN || '/home/salem/.local/bin/agy';
+export const STALL_THRESHOLD_MS = Number(process.env.INAGATE_VISOR_STALL_MS || 45_000);
+export const FIRST_TOKEN_STALL_MS = Number(process.env.INAGATE_VISOR_FIRST_TOKEN_STALL_MS || 90_000);
+export const DEFAULT_COLAB_T4_URL = process.env.INAGATE_COLAB_T4_URL || process.env.INAGATE_OPENAI_COMPAT_URL || '';
+export const DEFAULT_KAGGLE_2XT4_URL = process.env.INAGATE_KAGGLE_2XT4_URL || '';
+const buildCompatSnippet = (modelId) => `!curl -fsSL https://ollama.com/install.sh | sh && curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared && (OLLAMA_HOST=0.0.0.0:11434 OLLAMA_ORIGINS="*" nohup ollama serve >/tmp/ollama.log 2>&1 &) && for i in $(seq 1 15); do curl -sf http://127.0.0.1:11434/api/tags >/dev/null && break; sleep 1; done && ollama pull ${modelId} && cloudflared tunnel --url http://127.0.0.1:11434 --http-host-header="localhost:11434"`;
+export const COLAB_T4_SNIPPET = buildCompatSnippet('qwen3:14b');
+export const KAGGLE_2XT4_SNIPPET = buildCompatSnippet('qwen3:32b');
+// Pensamiento acumulado append-only: nunca ventana deslizante (slice(-N))
+// porque eso borra el principio en vivo y parece que el texto se reescribe.
+export const THOUGHT_MAX_CHARS = 20_000;
+
+const COMPAT_TARGETS = Object.freeze({
+  colab_t4: {
+    label: 'Colab T4',
+    name: 'Colab T4 · Qwen3 14B',
+    gpu: '1× NVIDIA T4 (15 GB VRAM)',
+    defaultModel: 'qwen3:14b',
+    defaultUrl: () => DEFAULT_COLAB_T4_URL,
+    snippet: COLAB_T4_SNIPPET,
+    urlCfgKey: 'colab_t4_url',
+    modelCfgKey: 'colab_t4_model',
+  },
+  kaggle_2xt4: {
+    label: 'Kaggle 2xT4',
+    name: 'Kaggle 2xT4 · Qwen3 32B',
+    gpu: '2× NVIDIA T4 (30 GB VRAM · ~9.4 tok/s)',
+    defaultModel: 'qwen3:32b',
+    defaultUrl: () => DEFAULT_KAGGLE_2XT4_URL,
+    snippet: KAGGLE_2XT4_SNIPPET,
+    urlCfgKey: 'kaggle_2xt4_url',
+    modelCfgKey: 'kaggle_2xt4_model',
+  },
+});
+
+
+export function mergeThoughtText(prev, incoming, { isDelta = false } = {}) {
+  const p = String(prev || ''); const n = String(incoming || '');
+  if (!n) return p;
+  if (!p) return n;
+  if (n.startsWith(p)) return n;                       // acumulativo completo
+  if ((!isDelta && n.trim().length >= 12 || n.length > 40) && p.includes(n.trim())) return p; // duplicado ya visto
+  // Solape sufijo/prefijo (fragmentos truncados que se repiten entre pasos)
+  const maxK = Math.min(p.length, n.length, 2000);
+  for (let k = maxK; k >= 12; k--) {
+    if (p.endsWith(n.slice(0, k))) return p + n.slice(k);
+  }
+  if (isDelta) return p + n;
+  return p.endsWith('\n') ? p + n : `${p}\n\n${n}`;
+}
+
+export function classifyModelTier(modelKey) {
+  const m = String(modelKey || '').toLowerCase();
+  if (!m) return 'chico';
+  if (/(32b|70b|72b|120b|hydrogen|neon|opus|sonnet|\bpro\b|orchestrator|gpt-5|\bmax\b)/i.test(m)) {
+    return 'grande';
+  }
+  if (/(carbon|flash-lite|flash_lite|\bmini\b|\bsmall\b|haiku|\bnano\b|qwen|llama|\bphi\b|gemma|1\.5b|3b|7b|8b|14b)/i.test(m)) {
+    return 'chico';
+  }
+  return 'chico';
+}
+
+export function listAvailableBankTasks(stagingDir = DEFAULT_STAGING_DIR) {
+  const tasksDir = path.join(stagingDir, 'evals', 'tasks');
+  if (!fs.existsSync(tasksDir)) return [];
+  const out = [];
+  for (const cat of fs.readdirSync(tasksDir)) {
+    const catDir = path.join(tasksDir, cat);
+    if (!fs.statSync(catDir).isDirectory()) continue;
+    for (const f of fs.readdirSync(catDir)) {
+      if (!f.endsWith('.json')) continue;
+      try {
+        const spec = JSON.parse(fs.readFileSync(path.join(catDir, f), 'utf8'));
+        if (spec?.task_id) {
+          out.push({
+            task_id: spec.task_id,
+            title: spec.title || spec.task_id,
+            category: spec.category || cat,
+            complexity: spec.complexity || 'simple',
+          });
+        }
+      } catch {
+        // ignore invalid json
+      }
+    }
+  }
+  return out.sort((a, b) => a.task_id.localeCompare(b.task_id));
+}
+
+function emptyPieceStats(def) {
+  return {
+    ...def,
+    status: 'idle',
+    active_task_id: null,
+    failures_count: 0,
+    stalls_count: 0,
+    leaks_count: 0,
+    tokens_total: 0,
+    chars_total: 0,
+    latency_ms_total: 0,
+    ops_count: 0,
+    last_detail: 'Esperando corrida en vivo',
+    where_it_fails: [],
+    inputs: [],
+    outputs: [],
+    operations: [],
+    by_tier: {
+      chico: { tasks: 0, passed: 0, failures: 0, tokens: 0, latency_ms: 0 },
+      grande: { tasks: 0, passed: 0, failures: 0, tokens: 0, latency_ms: 0 },
+    },
+    micro_decision: null,
+  };
+}
+
+function deriveMicroDecision(piece) {
+  const fails = piece.failures_count + piece.leaks_count + piece.stalls_count;
+  const c = piece.by_tier.chico;
+  const g = piece.by_tier.grande;
+  const cAvgTok = c.tasks ? Math.round(c.tokens / c.tasks) : 0;
+  const gAvgTok = g.tasks ? Math.round(g.tokens / g.tasks) : 0;
+
+  if (piece.id === 'skills' && (piece.chars_total > 4000 || fails > 0)) {
+    return 'Podar definiciones de tools por categoría/perfil para bajar tokens de entrada en modelos chicos y evitar UNKNOWN_TOOL en grandes.';
+  }
+  if (piece.id === 'subtree_budget' && (piece.leaks_count > 0 || fails > 0)) {
+    return 'Aplicar corte duro en TaskBudget (pause_for_human) cuando tokens > max_total_tokens antes de quemar ventana en modelos grandes.';
+  }
+  if (piece.id === 'ep1_verifier' && fails > 0) {
+    return `Reforzar verificación EP-1/EP-2 y ejemplos negativos en PromptAssembler sobre: ${piece.where_it_fails.slice(0, 2).join(', ') || 'checks deterministas'}.`;
+  }
+  if (piece.id === 'governance' && fails > 0) {
+    return 'Endurecer guardrails y reglas explícitas de confirmación/RBAC antes de despachar al modelo.';
+  }
+  if (piece.id === 'gateway_local' && piece.stalls_count > 0) {
+    return 'Ajustar timeout por paso / heartbeat de stream-json y detectar bucles de tool repetidos en <15s.';
+  }
+  if (piece.id === 'trusted_employee' && cAvgTok > 0 && gAvgTok > 0 && gAvgTok > cAvgTok * 1.4) {
+    return `Modelo grande consume ${Math.round((gAvgTok / cAvgTok - 1) * 100)}% más tokens que chico: compactar sec_history/sec_instructions.`;
+  }
+  if (fails > 0) {
+    return `Investigar ${fails} hallazgo(s) en ${piece.name}: ${piece.where_it_fails[0] || piece.last_detail}.`;
+  }
+  if (piece.ops_count > 0) {
+    return `Componente estable en vivo (chico ${c.passed}/${c.tasks} · grande ${g.passed}/${g.tasks}).`;
+  }
+  return 'Sin datos en vivo aún — lanzá una corrida de la banca para medir chico vs grande.';
+}
+
+
+// Registro de recomendaciones (micro-decisiones): ninguna queda ignorada.
+// Cada una lleva estado explicito: implementada | pendiente | no_aplica + motivo.
+export const RECOMMENDATION_REGISTRY = Object.freeze({
+  gateway_local: { estado: 'implementada', motivo: 'Heartbeat llm.waiting, umbral 90s primer token, streaming SSE obligatorio, reintento unico ante 502/503/504/524 con reasoning_effort=low y circuit-breaker de banca ante tunel muerto (2026-12-20).' },
+  skills: { estado: 'pendiente', motivo: 'Podar tools por categoria cambia el contrato del prompt: requiere tanda con compuerta y banca comparativa, no parche en vivo.' },
+  subtree_budget: { estado: 'pendiente', motivo: 'Corte duro pause_for_human es decision de gobernanza de Martone; el visor ya no culpa a presupuesto por stalls ajenos (VL-8).' },
+  ep1_verifier: { estado: 'pendiente', motivo: 'Reforzar ejemplos negativos en PromptAssembler requiere banca A/B para no degradar modelos grandes.' },
+  governance: { estado: 'no_aplica', motivo: 'output_guardrail ok=false ante entrega vacia por error de proveedor es el guardrail funcionando, no una fuga a endurecer.' },
+  trusted_employee: { estado: 'pendiente', motivo: 'Compactar sec_history/sec_instructions requiere medir tokens antes/despues en banca.' },
+});
+export function deriveRecommendations(pieces) {
+  return pieces.filter((pc) => pc.micro_decision && pc.ops_count + pc.failures_count + pc.leaks_count + pc.stalls_count > 0)
+    .map((pc) => {
+      const reg = RECOMMENDATION_REGISTRY[pc.id] || { estado: 'pendiente', motivo: 'Sin evaluacion registrada: queda pendiente explicita, no ignorada.' };
+      return { piece_id: pc.id, piece_name: pc.name, recomendacion: pc.micro_decision, estado: reg.estado, motivo: reg.motivo,
+        hallazgos: pc.failures_count + pc.leaks_count + pc.stalls_count };
+    });
+}
+
+export class LiveVisorHub {
+  constructor({
+    stagingDir = DEFAULT_STAGING_DIR,
+    runtimeBin = DEFAULT_RUNTIME_BIN,
+    stallThresholdMs = STALL_THRESHOLD_MS,
+    firstTokenStallMs = null,
+    fetchFn = globalThis.fetch,
+    localModelsFile = null,
+  } = {}) {
+    this.stagingDir = stagingDir;
+    this.runtimeBin = runtimeBin;
+    this.stallThresholdMs = stallThresholdMs;
+    this.firstTokenStallMs = firstTokenStallMs ?? (stallThresholdMs !== STALL_THRESHOLD_MS ? stallThresholdMs : FIRST_TOKEN_STALL_MS);
+    this.fetchFn = fetchFn;
+    this.localModelsFile = localModelsFile || path.join(defaultInagateDir(), 'visor-local-models.json');
+    this.events = new EventEmitter();
+    this._sseClients = new Set();
+    this._sseHeartbeat = null;
+    this._activeChildren = new Map();
+    this._watchdog = null;
+    this.localModels = this._initLocalModelsState();
+    this.resetState();
+  }
+
+  get _activeChild() {
+    const first = this._activeChildren.values().next();
+    return first.done ? null : first.value.child;
+  }
+
+  _initLocalModelsState() {
+    let saved = {};
+    try {
+      if (fs.existsSync(this.localModelsFile)) {
+        saved = JSON.parse(fs.readFileSync(this.localModelsFile, 'utf8')) || {};
+      }
+    } catch {
+      saved = {};
+    }
+    const buildNodeState = (id, meta) => {
+      const savedUrl = String(saved[meta.urlCfgKey] || meta.defaultUrl() || '').trim().replace(/\/+$/, '');
+      const initialUrl = savedUrl === 'http://127.0.0.1:11434/v1' && !process.env.INAGATE_COLAB_T4_URL ? '' : savedUrl;
+      return {
+        id,
+        name: meta.name,
+        gpu: meta.gpu,
+        model_id: String(saved[meta.modelCfgKey] || meta.defaultModel),
+        endpoint_url: initialUrl,
+        probed_endpoint: null,
+        status: 'disconnected', // disconnected | probing | connected | error
+        active: false,
+        latency_ms: null,
+        models_found: [],
+        qwen3_ready: false,
+        model_ready: false,
+        error: initialUrl
+          ? `Sin verificar aún (${initialUrl})`
+          : `Falta URL del túnel público de ${meta.label} (https://...trycloudflare.com). Pegala arriba o ejecutá la celda.`,
+        last_checked_at: null,
+        snippet: meta.snippet,
+      };
+    };
+    return {
+      active_target: 'agy', // 'colab_t4' | 'kaggle_2xt4' | 'agy'
+      colab_t4: buildNodeState('colab_t4', COMPAT_TARGETS.colab_t4),
+      kaggle_2xt4: buildNodeState('kaggle_2xt4', COMPAT_TARGETS.kaggle_2xt4),
+    };
+  }
+
+  _saveLocalModelsConfig() {
+    try {
+      writeFileAtomic(
+        this.localModelsFile,
+        JSON.stringify({
+          colab_t4_url: this.localModels.colab_t4.endpoint_url,
+          colab_t4_model: this.localModels.colab_t4.model_id,
+          kaggle_2xt4_url: this.localModels.kaggle_2xt4.endpoint_url,
+          kaggle_2xt4_model: this.localModels.kaggle_2xt4.model_id,
+        }, null, 2),
+        { mode: 0o600, dirMode: 0o700 }
+      );
+    } catch {
+      // Non-fatal persistence warning
+    }
+  }
+
+  async probeColabT4(opts = {}) {
+    return this.probeCompatEndpoint({ target: 'colab_t4', ...opts });
+  }
+
+  async probeCompatEndpoint({ target = 'colab_t4', endpointUrl = null, modelId = null, activateOnSuccess = false } = {}) {
+    const meta = COMPAT_TARGETS[target];
+    const node = this.localModels[target];
+    if (!meta || !node) {
+      return { ok: false, status: 400, error: `Target remoto desconocido: ${target}` };
+    }
+    const otherTarget = target === 'colab_t4' ? 'kaggle_2xt4' : 'colab_t4';
+
+    if (endpointUrl !== null && endpointUrl !== undefined) {
+      const rawInput = String(endpointUrl).trim();
+      const extracted = rawInput.match(/https?:\/\/[^\s|"'<>]+/i)?.[0] || rawInput.replace(/^[|\s]+|[|\s]+$/g, '');
+      const clean = extracted.replace(/\/+$/, '');
+      if (!clean) {
+        node.endpoint_url = '';
+        node.probed_endpoint = null;
+        node.status = 'error';
+        node.active = false;
+        node.error = `Pegá la URL pública del túnel de ${meta.label} (ej. https://xxxx.trycloudflare.com) o http://127.0.0.1:11434/v1 si tenés túnel local SSH.`;
+        node.last_checked_at = new Date().toISOString();
+        this._broadcast('local_models', { target, status: node.status });
+        return { ok: false, [target]: { ...node } };
+      }
+      if (!/^https?:\/\//i.test(clean)) {
+        node.status = 'error';
+        node.active = false;
+        node.probed_endpoint = clean;
+        node.error = 'URL inválida: debe empezar con http:// o https:// (ej. https://xxxx.trycloudflare.com).';
+        node.last_checked_at = new Date().toISOString();
+        this._broadcast('local_models', { target, status: node.status });
+        return { ok: false, [target]: { ...node } };
+      }
+      node.endpoint_url = clean;
+    }
+    if (!node.endpoint_url) {
+      node.status = 'error';
+      node.active = false;
+      node.probed_endpoint = null;
+      node.error = `Falta URL del túnel de ${meta.label}. Corré la celda y pegá la URL https://...trycloudflare.com.`;
+      node.last_checked_at = new Date().toISOString();
+      this._broadcast('local_models', { target, status: node.status });
+      return { ok: false, [target]: { ...node } };
+    }
+    if (modelId) node.model_id = String(modelId).trim();
+
+    node.status = 'probing';
+    node.error = null;
+    this._broadcast('local_models', { target, status: 'probing' });
+
+    const baseClean = node.endpoint_url.replace(/\/+$/, '');
+    const rootBase = baseClean.replace(/\/(v1|api\/tags|models)$/i, '');
+    const probePlan = baseClean.endsWith('/v1')
+      ? [
+        { probeUrl: `${baseClean}/models`, effectiveBase: baseClean, kind: 'openai' },
+        { probeUrl: `${rootBase}/api/tags`, effectiveBase: `${rootBase}/v1`, kind: 'ollama' },
+      ]
+      : [
+        { probeUrl: `${rootBase}/v1/models`, effectiveBase: `${rootBase}/v1`, kind: 'openai' },
+        { probeUrl: `${rootBase}/models`, effectiveBase: baseClean, kind: 'openai' },
+        { probeUrl: `${rootBase}/api/tags`, effectiveBase: `${rootBase}/v1`, kind: 'ollama' },
+      ];
+
+    const started = Date.now();
+    let lastErr = null;
+    let lastProbedUrl = probePlan[0].probeUrl;
+
+    for (const step of probePlan) {
+      lastProbedUrl = step.probeUrl;
+      node.probed_endpoint = step.probeUrl;
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), 10000);
+      timer.unref?.();
+      try {
+        const res = await this.fetchFn(step.probeUrl, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+          signal: ac.signal,
+        });
+        const latencyMs = Math.max(1, Date.now() - started);
+        if (!res.ok) {
+          if (res.status === 403) {
+            lastErr = `HTTP 403 en ${step.probeUrl} (Ollama bloqueó Host/CORS: agregá OLLAMA_ORIGINS="*" y --http-host-header="localhost:11434")`;
+          } else if (res.status === 530) {
+            lastErr = `HTTP 530 en ${step.probeUrl} — el túnel cloudflared en ${meta.label} está caído o vencido; re-ejecutá la celda para obtener nueva URL.`;
+          } else {
+            lastErr = `HTTP ${res.status} en ${step.probeUrl}`;
+          }
+          if (res.status === 404) continue;
+          break;
+        }
+        const parsed = await res.json();
+        const rows = Array.isArray(parsed.data)
+          ? parsed.data
+          : (Array.isArray(parsed.models) ? parsed.models : []);
+        const modelsFound = rows.map((m) => String(m.id || m.name || m.model || '')).filter(Boolean);
+        const wanted = String(node.model_id || '').toLowerCase();
+        const modelReady = wanted
+          ? modelsFound.some((m) => m.toLowerCase() === wanted || m.toLowerCase().startsWith(wanted))
+          : modelsFound.some((m) => /qwen3/i.test(m));
+        const qwenReady = modelsFound.some((m) => /qwen3/i.test(m));
+
+        node.endpoint_url = step.effectiveBase;
+        this._saveLocalModelsConfig();
+        node.status = 'connected';
+        node.latency_ms = latencyMs;
+        node.models_found = modelsFound;
+        node.model_ready = modelReady;
+        node.qwen3_ready = qwenReady;
+        node.vram_models = undefined;
+        node.vram_loaded = undefined;
+        try {
+          const psAc = new AbortController();
+          const psTimer = setTimeout(() => psAc.abort(), 2500);
+          psTimer.unref?.();
+          try {
+            const psRes = await this.fetchFn(`${rootBase}/api/ps`, {
+              method: 'GET',
+              headers: { Accept: 'application/json' },
+              signal: psAc.signal,
+            });
+            if (psRes.ok) {
+              const psData = await psRes.json().catch(() => null);
+              if (psData && Array.isArray(psData.models)) {
+                const vramNames = psData.models.map((m) => String(m.name || m.model || '')).filter(Boolean);
+                node.vram_models = vramNames;
+                node.vram_loaded = wanted
+                  ? vramNames.some((m) => m.toLowerCase() === wanted || m.toLowerCase().startsWith(wanted))
+                  : vramNames.length > 0;
+              }
+            }
+          } finally {
+            clearTimeout(psTimer);
+          }
+        } catch {
+          // non-Ollama servers won't expose /api/ps
+        }
+        node.error = modelReady
+          ? null
+          : `Conectado en ${step.probeUrl} (${modelsFound.join(', ') || '0 modelos'}), falta '${node.model_id}' (ollama pull ${node.model_id})`;
+        node.last_checked_at = new Date().toISOString();
+        if (activateOnSuccess) {
+          node.active = true;
+          if (this.localModels[otherTarget]) this.localModels[otherTarget].active = false;
+          this.localModels.active_target = target;
+        }
+        this._broadcast('local_models', { target, status: 'connected' });
+        return { ok: true, active_target: this.localModels.active_target, [target]: { ...node } };
+      } catch (err) {
+        const code = err?.cause?.code || err?.code || '';
+        if (err?.name === 'AbortError') {
+          lastErr = `Timeout (10s) probando ${step.probeUrl} — verificá si el túnel de ${meta.label} sigue activo.`;
+        } else if (code === 'ECONNREFUSED' && /127\.0\.0\.1|localhost/.test(step.probeUrl)) {
+          lastErr = `ECONNREFUSED en ${step.probeUrl}: nada escuchando en esta PC. ${meta.label} necesita URL pública https://...trycloudflare.com o túnel SSH hacia :11434.`;
+        } else {
+          lastErr = `${code ? `${code}: ` : ''}${err?.message || String(err)} (probado: ${step.probeUrl})`;
+        }
+        break;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    this._saveLocalModelsConfig();
+    node.status = 'error';
+    node.active = false;
+    node.probed_endpoint = lastProbedUrl;
+    if (this.localModels.active_target === target) {
+      this.localModels.active_target = 'agy';
+    }
+    node.latency_ms = null;
+    node.models_found = [];
+    node.model_ready = false;
+    node.qwen3_ready = false;
+    node.error = lastErr || `No respondió ${lastProbedUrl}`;
+    node.last_checked_at = new Date().toISOString();
+    this._broadcast('local_models', { target, status: 'error' });
+    return { ok: false, [target]: { ...node } };
+  }
+
+  async activateLocalModel({ target = 'colab_t4', endpointUrl = null, modelId = null } = {}) {
+    if (target === 'agy') {
+      this.localModels.colab_t4.active = false;
+      this.localModels.kaggle_2xt4.active = false;
+      this.localModels.active_target = 'agy';
+      this._broadcast('local_models', { target: 'agy', status: 'active' });
+      return { ok: true, active_target: 'agy' };
+    }
+    return this.probeCompatEndpoint({ target, endpointUrl, modelId, activateOnSuccess: true });
+  }
+
+  resetState() {
+    this.state = {
+      mode: 'live',
+      status: 'idle', // idle | running | completed | error | stopped
+      parallel_mode: false,
+      run: null,
+      runsById: new Map(),
+      active_task_id: null,
+      tasks: [],
+      tasksById: new Map(),
+      leaks: [],
+      leaksSeen: new Set(),
+      edges: HARNESS_EDGE_DEFS.map((e) => ({
+        ...e,
+        active: false,
+        badge: '0',
+        tokens: 0,
+        latency_ms: 0,
+        cost_usd: 0,
+        leak_count: 0,
+        stall_count: 0,
+        packet_seq: 0,
+        last_packet_label: null,
+        last_packet_kind: 'flow',
+        detail: 'Sin tráfico en vivo aún',
+      })),
+      pieces: HARNESS_PIECES.map(emptyPieceStats),
+      quota_snapshot: null,
+      process_logs: [],
+      last_event_at: null,
+      total_packets: 0,
+      last_packet: null,
+    };
+  }
+
+  _startWatchdog() {
+    this._stopWatchdog();
+    this._watchdog = setInterval(() => {
+      if (this.state.status !== 'running') return;
+      for (const task of this.state.tasks) {
+        if (!task || task.finished_at) continue;
+        const idleMs = Date.now() - (task.last_progress_ms || task.started_ms || Date.now());
+        const effectiveThreshold = task.inference_calls === 0 ? this.firstTokenStallMs : this.stallThresholdMs;
+        if (idleMs >= effectiveThreshold && !task.stall) {
+          const pieceId = (task.current_piece_id && task.current_piece_id !== 'subtree_budget')
+            ? task.current_piece_id
+            : 'gateway_local';
+          const edgeId = pieceId === 'ep1_verifier' ? 'e_gov_ep1' : 'e_emp_gw';
+          this.ingestEvent({
+            type: 'task.stall',
+            run_id: task.run_id || this.state.run?.run_id,
+            task_id: task.task_id,
+            piece_id: pieceId,
+            edge_id: edgeId,
+            elapsed_ms: Date.now() - (task.started_ms || Date.now()),
+            reason: `Sin progreso durante ${Math.round(idleMs / 1000)}s en ${pieceId}`,
+          });
+        }
+      }
+    }, 2000);
+    this._watchdog.unref?.();
+  }
+
+  _findTask(evt = {}) {
+    if (!evt.task_id) return null;
+    if (evt.run_id) {
+      const scoped = this.state.tasksById.get(`${evt.run_id}:${evt.task_id}`);
+      if (scoped) return scoped;
+    }
+    const direct = this.state.tasksById.get(evt.task_id);
+    if (direct) return direct;
+    for (let i = this.state.tasks.length - 1; i >= 0; i--) {
+      if (this.state.tasks[i].task_id === evt.task_id) return this.state.tasks[i];
+    }
+    return null;
+  }
+
+  _recoverStall(task) {
+    if (!task?.stall) return false;
+    const prevPieceId = task.stall.piece_id;
+    task.stall = null;
+    const stillStalledElsewhere = this.state.tasks.some(
+      (t) => t !== task && !t.finished_at && t.stall?.piece_id === prevPieceId
+    );
+    if (!stillStalledElsewhere && prevPieceId) {
+      const sp = this._piece(prevPieceId);
+      if (sp && sp.status === 'stalled') {
+        sp.status = 'ok';
+        sp.last_detail = 'Recuperado (flujo activo)';
+      }
+    }
+    return true;
+  }
+
+  _stopWatchdog() {
+    if (this._watchdog) {
+      clearInterval(this._watchdog);
+      this._watchdog = null;
+    }
+  }
+
+  _piece(id) {
+    return this.state.pieces.find((p) => p.id === id) || null;
+  }
+
+  _edge(id) {
+    return this.state.edges.find((e) => e.id === id) || null;
+  }
+
+  _recordLeak({ task_id = null, piece_id = 'gateway_local', edge_id = 'e_emp_gw', severity = 'high', kind, title, detail, failure_trace = null, error_detail = null }) {
+    const key = `${task_id || 'run'}:${kind}:${piece_id}`;
+    if (this.state.leaksSeen.has(key)) return;
+    this.state.leaksSeen.add(key);
+    const leak = {
+      id: `lk_${this.state.leaks.length + 1}`,
+      ts: new Date().toISOString(),
+      task_id,
+      piece_id,
+      edge_id,
+      severity,
+      kind,
+      title,
+      detail,
+      ...(failure_trace ? { failure_trace } : {}),
+      ...(error_detail ? { error_detail } : {}),
+    };
+    this.state.leaks.unshift(leak);
+    const p = this._piece(piece_id);
+    if (p) {
+      p.leaks_count += 1;
+      p.status = 'leak';
+      if (detail && !p.where_it_fails.includes(detail)) p.where_it_fails.push(detail);
+    }
+    const e = this._edge(edge_id);
+    if (e) {
+      e.leak_count += 1;
+      e.active = true;
+    }
+    const t = task_id ? this.state.tasksById.get(task_id) : null;
+    if (t) t.leaks.push(leak);
+  }
+
+  _pushOp(pieceId, text) {
+    const p = this._piece(pieceId);
+    if (!p) return;
+    p.operations.unshift(text);
+    if (p.operations.length > 8) p.operations.length = 8;
+  }
+
+  _updateEdge(edgeId, { active = true, badge = null, tokensDelta = 0, latencyMs = null, costDelta = 0, detail = null, packetLabel = null, packetKind = 'flow' } = {}) {
+    const e = this._edge(edgeId);
+    if (!e) return;
+    e.active = active;
+    e.tokens += Number(tokensDelta || 0);
+    e.cost_usd = Number((e.cost_usd + Number(costDelta || 0)).toFixed(6));
+    if (latencyMs !== null && latencyMs !== undefined) e.latency_ms = Number(latencyMs);
+    if (badge !== null) e.badge = badge;
+    if (detail !== null) e.detail = detail;
+    e.packet_seq = (e.packet_seq || 0) + 1;
+    e.last_packet_label = packetLabel || badge || e.last_packet_label || 'pkt';
+    e.last_packet_kind = packetKind || 'flow';
+    this.state.total_packets = (this.state.total_packets || 0) + 1;
+    this.state.last_packet = {
+      seq: this.state.total_packets,
+      edge_id: edgeId,
+      label: String(e.last_packet_label).slice(0, 22),
+      kind: e.last_packet_kind,
+      ts: new Date().toISOString(),
+    };
+  }
+
+  ingestEvent(evt = {}) {
+    const type = String(evt.type || '');
+    const nowIso = new Date().toISOString();
+    this.state.last_event_at = nowIso;
+
+    if (type === 'run.started') {
+      const runId = evt.run_id || `live-${Date.now()}`;
+      const existingRun = this.state.runsById.get(runId);
+      const preserve = Boolean(existingRun || (evt.preserve_state && this.state.run) || (this.state.parallel_mode && this.state.status === 'running'));
+      if (!preserve) {
+        this.resetState();
+      }
+      this.state.status = 'running';
+      if (preserve || evt.parallel_mode) {
+        this.state.parallel_mode = true;
+      }
+      this.state.last_event_at = nowIso;
+      if (existingRun) {
+        existingRun.harness_version = evt.harness_version || existingRun.harness_version;
+        existingRun.status = 'running';
+        this._broadcast('run.started', evt);
+        return this.getSnapshot();
+      }
+      const runObj = {
+        run_id: runId,
+        harness_version: evt.harness_version || 'v2-live',
+        mode: evt.mode || 'v2_gateway',
+        model: evt.model || null,
+        cheap_model: evt.cheap_model || null,
+        model_policy: evt.model_policy || 'single',
+        engine_label: evt.engine_label || (/32b/i.test(String(evt.model || '')) ? 'Kaggle 32B' : (/14b/i.test(String(evt.model || '')) ? 'Colab 14B' : 'Motor')),
+        tasks_total: Number(evt.tasks_total || 0),
+        tasks_completed: 0,
+        tasks_passed: 0,
+        status: 'running',
+        started_at: nowIso,
+        finished_at: null,
+        active_task_id: null,
+        effective_config: evt.effective_config || null,
+      };
+      this.state.runsById.set(runId, runObj);
+      if (!this.state.run) {
+        this.state.run = { ...runObj };
+      } else if (preserve) {
+        const allRuns = Array.from(this.state.runsById.values());
+        this.state.run.tasks_total = allRuns.reduce((s, r) => s + r.tasks_total, 0);
+        this.state.run.model = allRuns.map((r) => r.model).filter(Boolean).join(' vs ');
+      }
+      this._startWatchdog();
+      this._broadcast('run.started', evt);
+      return this.getSnapshot();
+    }
+
+    if (type === 'task.arrived') {
+      const runId = evt.run_id || this.state.run?.run_id || `live-${Date.now()}`;
+      if (!this.state.run) {
+        this.ingestEvent({ type: 'run.started', run_id: runId, tasks_total: 1, model: evt.model_key });
+      }
+      const runObj = this.state.runsById.get(runId);
+      if (runObj) runObj.active_task_id = evt.task_id;
+      const modelTier = evt.model_tier || classifyModelTier(evt.model_key);
+      const taskKey = `${runId}:${evt.task_id}`;
+      const engineLabel = runObj?.engine_label || (/32b/i.test(String(evt.model_key || '')) ? 'Kaggle 32B' : (/14b/i.test(String(evt.model_key || '')) ? 'Colab 14B' : modelTier));
+      const task = {
+        task_key: taskKey,
+        run_id: runId,
+        engine_label: engineLabel,
+        task_id: evt.task_id,
+        title: evt.title || evt.task_id,
+        category: evt.category || 'code',
+        complexity: evt.complexity || 'simple',
+        model_key: evt.model_key || 'default',
+        model_tier: modelTier,
+        effort: evt.effort || null,
+        stage: 'arrived',
+        current_piece_id: 'trusted_employee',
+        started_at: nowIso,
+        started_ms: Date.now(),
+        last_progress_ms: Date.now(),
+        finished_at: null,
+        pass: null,
+        arrived: {
+          prompt_total_chars: Number(evt.prompt_total_chars || 0),
+          section_chars: evt.section_chars || {},
+          bridge_tools_stats: evt.bridge_tools_stats || {},
+          scale_calibration: evt.scale_calibration || null,
+          task_budget: evt.t6_calibration?.task_budget || evt.task_budget || null,
+        },
+        thoughts: [],
+        thought_seq: 0,
+        stall: null,
+        hallucination: null,
+        leaks: [],
+        tokens_in: 0,
+        tokens_out: 0,
+        cache_read_tokens: 0,
+        thinking_tokens: 0,
+        cost_usd: 0,
+        elapsed_ms: 0,
+        tool_calls: 0,
+        inference_calls: 0,
+        deterministic: null,
+        ep2_verified: null,
+        t5_run_substrate: null,
+        error: null,
+        error_detail: null,
+        failure_trace: null,
+      };
+      this.state.tasks.push(task);
+      this.state.tasksById.set(taskKey, task);
+      if (!this.state.tasksById.has(evt.task_id)) {
+        this.state.tasksById.set(evt.task_id, task);
+      }
+      this.state.active_task_id = evt.task_id;
+
+      // Actualizar piezas iniciales: Terminal -> Empleado de confianza -> Skills -> Memoria
+      const term = this._piece('terminal');
+      if (term) {
+        term.status = 'ok';
+        term.ops_count += 1;
+        term.chars_total += Number(evt.section_chars?.sec_order_chars || 0);
+        term.last_detail = `Llegó ${task.task_id} (${task.complexity})`;
+        term.outputs = [`Orden ${evt.section_chars?.sec_order_chars || 0}c → Empleado de confianza`];
+      }
+      this._pushOp('terminal', `Llegó ${task.task_id} (${modelTier}: ${task.model_key})`);
+      this._updateEdge('e_term_emp', {
+        badge: `${task.task_id} · ${evt.prompt_total_chars || 0}c`,
+        detail: `Llegó ${task.task_id} (${task.category}/${task.complexity})`,
+      });
+
+      const emp = this._piece('trusted_employee');
+      if (emp) {
+        emp.status = 'active';
+        emp.active_task_id = task.task_id;
+        emp.ops_count += 1;
+        emp.chars_total += Number(evt.prompt_total_chars || 0);
+        emp.last_detail = `${task.task_id} (${modelTier}: ${task.model_key})`;
+        emp.inputs = [`Orden (${evt.section_chars?.sec_order_chars || 0}c)`, `Tools (${evt.bridge_tools_stats?.count || 0})`, `Mem (${evt.section_chars?.sec_memory_chars || 0}c)`];
+        emp.outputs = [`Prompt ${evt.prompt_total_chars || 0}c ensamblado`];
+      }
+      this._pushOp('trusted_employee', `${task.task_id}: prompt ${evt.prompt_total_chars || 0}c [${modelTier}]`);
+
+      const skills = this._piece('skills');
+      if (skills && evt.bridge_tools_stats) {
+        skills.status = 'ok';
+        skills.ops_count += 1;
+        skills.chars_total += Number(evt.bridge_tools_stats.def_chars || 0);
+        skills.last_detail = `${evt.bridge_tools_stats.count || 0} tools (${evt.bridge_tools_stats.def_chars || 0}c)`;
+        this._updateEdge('e_emp_skills', {
+          badge: `${evt.bridge_tools_stats.count || 0} tools · ${evt.bridge_tools_stats.def_chars || 0}c`,
+          detail: `Perfil ${evt.bridge_tools_stats.profile || 'hot_worker'}`,
+        });
+      }
+
+      const mem = this._piece('memory');
+      if (mem) {
+        const memChars = Number(evt.section_chars?.sec_memory_chars || 0) + Number(evt.section_chars?.sec_history_chars || 0);
+        mem.status = 'ok';
+        mem.ops_count += 1;
+        mem.chars_total += memChars;
+        mem.last_detail = `${memChars}c contexto`;
+        this._updateEdge('e_emp_mem', { badge: `${memChars}c mem+hist`, detail: 'sec_memory + sec_history' });
+      }
+
+      // Detector de fuga de contexto sin poda al llegar la tarea
+      if ((evt.prompt_total_chars || 0) > 6500) {
+        this._recordLeak({
+          task_id: task.task_id,
+          piece_id: 'trusted_employee',
+          edge_id: 'e_term_emp',
+          severity: 'medium',
+          kind: 'context_bloat',
+          title: `Contexto inflado en ${task.task_id}`,
+          detail: `prompt_total_chars=${evt.prompt_total_chars} > 6500c`,
+        });
+      }
+
+      this._broadcast('task.arrived', { task_id: task.task_id });
+      return this.getSnapshot();
+    }
+
+    if (type === 'component.event') {
+      const task = this._findTask(evt);
+      const p = this._piece(evt.piece_id);
+      if (task) {
+        task.last_progress_ms = Date.now();
+        task.current_piece_id = evt.piece_id || task.current_piece_id;
+      }
+      const recoveredFromStall = this._recoverStall(task);
+      if (p) {
+        p.ops_count += 1;
+        p.active_task_id = evt.task_id || p.active_task_id;
+        p.latency_ms_total += Number(evt.latency_ms || 0);
+        p.tokens_total += Number(evt.tokens_in || 0) + Number(evt.tokens_out || 0);
+        p.status = evt.status === 'error' || evt.status === 'blocked' ? 'fail' : (evt.status === 'running' ? 'active' : 'ok');
+        if (evt.detail) p.last_detail = evt.detail;
+        if (evt.status === 'error' || evt.status === 'blocked') {
+          p.failures_count += 1;
+          if (evt.detail && !p.where_it_fails.includes(evt.detail)) p.where_it_fails.push(evt.detail);
+          if (task) {
+            if (evt.failure_trace) task.failure_trace = evt.failure_trace;
+            if (evt.error_detail) task.error_detail = evt.error_detail;
+          }
+          this._recordLeak({
+            task_id: evt.task_id || null,
+            piece_id: evt.piece_id || 'gateway_local',
+            edge_id: evt.edge_id || 'e_emp_gw',
+            severity: 'high',
+            kind: evt.status === 'blocked' ? 'governance_blocked' : 'runtime_error',
+            title: evt.name ? `Falla ${evt.name} (${evt.task_id || 'run'})` : `Falla en ${evt.piece_id || 'gateway_local'}`,
+            detail: evt.detail || evt.badge || evt.status,
+            ...(evt.failure_trace ? { failure_trace: evt.failure_trace } : {}),
+            ...(evt.error_detail ? { error_detail: evt.error_detail } : {}),
+          });
+        }
+        this._pushOp(p.id, `${evt.task_id || 'run'}: ${evt.name || evt.detail || evt.status}`);
+      }
+      if (evt.edge_id) {
+        this._updateEdge(evt.edge_id, {
+          active: true,
+          badge: evt.badge || evt.detail || evt.status,
+          tokensDelta: Number(evt.tokens_in || 0) + Number(evt.tokens_out || 0),
+          latencyMs: evt.latency_ms ?? null,
+          costDelta: evt.cost_usd || 0,
+          detail: evt.detail || null,
+          packetLabel: evt.packet_label || evt.name || evt.status || 'evento',
+          packetKind: evt.packet_kind || (evt.status === 'error' || evt.status === 'blocked' ? 'leak' : 'tool'),
+        });
+      }
+      if (evt.status === 'error' || evt.status === 'blocked' || recoveredFromStall) {
+        this._broadcast('component.event', evt);
+      } else {
+        this._broadcastDelta('component.event', {
+          task,
+          piece: p,
+          edge: evt.edge_id ? this._edge(evt.edge_id) : null,
+        });
+      }
+      return this.getSnapshot();
+    }
+
+    if (type === 'llm.waiting') {
+      const task = this._findTask(evt);
+      const waitSec = Math.max(1, Math.round(Number(evt.wait_ms || 0) / 1000));
+      if (task) {
+        task.current_piece_id = 'gateway_local';
+        task.elapsed_ms = Math.max(task.elapsed_ms, Date.now() - (task.started_ms || Date.now()));
+      }
+      const gw = this._piece('gateway_local');
+      if (gw && gw.status !== 'stalled') {
+        gw.status = 'active';
+        gw.active_task_id = evt.task_id || gw.active_task_id;
+        gw.last_detail = `Esperando 1er token / carga VRAM (${waitSec}s)...`;
+      }
+      this._updateEdge('e_emp_gw', {
+        badge: `TTFB · ${waitSec}s`,
+        packetLabel: `espera ${waitSec}s`,
+        packetKind: 'flow',
+      });
+      this._broadcastDelta('llm.waiting', {
+        task,
+        piece: gw,
+        edge: this._edge('e_emp_gw'),
+      });
+      return this.getSnapshot();
+    }
+
+    if (type === 'llm.thought') {
+      const task = this._findTask(evt);
+      let recoveredFromStall = false;
+      if (task) {
+        task.stage = 'thinking';
+        task.current_piece_id = 'gateway_local';
+        task.last_progress_ms = Date.now();
+        recoveredFromStall = this._recoverStall(task);
+        if (evt.tokens_in) task.tokens_in = Math.max(task.tokens_in, Number(evt.tokens_in));
+        if (evt.tokens_out) task.tokens_out = Math.max(task.tokens_out, Number(evt.tokens_out));
+        if (evt.cache_read_tokens) task.cache_read_tokens = Math.max(task.cache_read_tokens, Number(evt.cache_read_tokens));
+        if (evt.elapsed_ms) task.elapsed_ms = Number(evt.elapsed_ms);
+        if (Array.isArray(evt.tool_calls) && evt.tool_calls.length > 0) {
+          task.tool_calls += evt.tool_calls.length;
+        }
+        task.inference_calls += 1;
+
+        const rawExcerpt = String(evt.thinking || evt.thinking_excerpt || evt.text_delta || '');
+        const isDeltaOnly = !evt.thinking && !evt.thinking_excerpt && Boolean(evt.text_delta);
+        // UN solo pensamiento continuo por tarea: los pasos/turnos se fusionan
+        // con deduplicación de solapes, nunca fragmentos #1/#2/#3 repetidos.
+        let entry = task.thoughts[0];
+        if (!entry) {
+          task.thought_seq = (task.thought_seq || 0) + 1;
+          entry = {
+            thought_id: `${task.task_key || task.task_id}#continuo`,
+            ts: nowIso,
+            step_index: evt.step_index ?? 1,
+            thinking_excerpt: '',
+            tool_calls: [],
+            tokens_in: 0, tokens_out: 0, cache_read_tokens: 0,
+            elapsed_ms: 0,
+          };
+          task.thoughts = [entry];
+        }
+        if (rawExcerpt) {
+          entry.thinking_excerpt = mergeThoughtText(entry.thinking_excerpt, rawExcerpt, { isDelta: isDeltaOnly })
+            .slice(0, THOUGHT_MAX_CHARS);
+        }
+        entry.step_index = evt.step_index ?? entry.step_index;
+        entry.elapsed_ms = Number(evt.elapsed_ms || (Date.now() - task.started_ms));
+        if (evt.tokens_in) entry.tokens_in = Number(evt.tokens_in);
+        if (evt.tokens_out) entry.tokens_out = Number(evt.tokens_out);
+        if (Array.isArray(evt.tool_calls)) {
+          for (const tc of evt.tool_calls) if (!entry.tool_calls.includes(tc)) entry.tool_calls.push(tc);
+        }
+        if (!entry.thinking_excerpt && entry.tool_calls.length === 0) task.thoughts = [];
+
+        // Captura de fuga de presupuesto EN VIVO mientras el modelo piensa
+        const budget = task.arrived?.task_budget;
+        const liveTok = task.tokens_in + task.tokens_out;
+        if (budget?.max_total_tokens && liveTok > budget.max_total_tokens) {
+          this._recordLeak({
+            task_id: task.task_id,
+            piece_id: 'subtree_budget',
+            edge_id: 'e_gov_budget',
+            severity: 'medium',
+            kind: 'budget_tokens_overrun',
+            title: `Presupuesto excedido en vivo (${task.task_id})`,
+            detail: `${liveTok} tok > límite ${budget.max_total_tokens} (on_exhausted=${budget.on_exhausted || 'n/a'})`,
+          });
+        }
+      }
+
+      const gw = this._piece('gateway_local');
+      if (gw) {
+        gw.status = 'active';
+        gw.active_task_id = evt.task_id || null;
+        gw.last_detail = evt.tool_calls?.length
+          ? `Tool: ${evt.tool_calls.join(', ')}`
+          : `Pensando paso #${evt.step_index ?? 1} (${Number(evt.tokens_in || 0) + Number(evt.tokens_out || 0)} tok)`;
+        if (evt.thinking || evt.tool_calls?.length) {
+          this._pushOp('gateway_local', `${evt.task_id}: ${gw.last_detail}`);
+        }
+      }
+      this._updateEdge('e_emp_gw', {
+        badge: `${Number(evt.tokens_in || 0) + Number(evt.tokens_out || 0)} tok · en vivo`,
+        latencyMs: evt.elapsed_ms || 0,
+        packetLabel: evt.tool_calls?.length ? evt.tool_calls[0] : 'pensando',
+        packetKind: evt.tool_calls?.length ? 'tool' : 'flow',
+      });
+
+      if (recoveredFromStall) {
+        this._broadcast('llm.thought', { task_id: evt.task_id, recovered: true });
+      } else {
+        this._broadcastDelta('llm.thought', {
+          task,
+          piece: gw,
+          edge: this._edge('e_emp_gw'),
+        });
+      }
+      return this.getSnapshot();
+    }
+
+    if (type === 'task.stall') {
+      const task = this._findTask(evt);
+      const pieceId = evt.piece_id || 'gateway_local';
+      const edgeId = evt.edge_id || 'e_emp_gw';
+      if (task) {
+        task.stage = 'stalled';
+        task.stall = {
+          piece_id: pieceId,
+          edge_id: edgeId,
+          elapsed_ms: Number(evt.elapsed_ms || 0),
+          reason: evt.reason || `Se trabó en ${pieceId}`,
+          since_ts: nowIso,
+        };
+      }
+      const p = this._piece(pieceId);
+      if (p) {
+        p.status = 'stalled';
+        p.stalls_count += 1;
+        p.last_detail = evt.reason || 'Trabado';
+        this._pushOp(pieceId, `TRABADO ${evt.task_id}: ${evt.reason}`);
+      }
+      const e = this._edge(edgeId);
+      if (e) {
+        e.stall_count += 1;
+        e.badge = `TRABADO (${Math.round((evt.elapsed_ms || 0) / 1000)}s)`;
+      }
+      this._broadcast('task.stall', evt);
+      return this.getSnapshot();
+    }
+
+    if (type === 'leak.captured') {
+      this._recordLeak({
+        task_id: evt.task_id || null,
+        piece_id: evt.piece_id || 'gateway_local',
+        edge_id: evt.edge_id || 'e_emp_gw',
+        severity: evt.severity || 'high',
+        kind: evt.kind || 'runtime_leak',
+        title: evt.title || `Fuga en ${evt.piece_id || 'harness'}`,
+        detail: evt.detail || '',
+      });
+      this._broadcast('leak.captured', evt);
+      return this.getSnapshot();
+    }
+
+    if (type === 'task.completed') {
+      const task = this._findTask(evt);
+      const eff = evt.efficiency_metrics || {};
+      const tok = eff.token_usage_v1 || {};
+      const costUsd = Number(eff.cost_usd_v1?.usd || 0);
+      const durMs = Number(eff.invocation_duration_v1 || 0);
+      const det = evt.deterministic || { pass: Boolean(evt.pass), checks: [] };
+      const failedChecks = (det.checks || []).filter((c) => !c.pass);
+      const errStr = String(evt.error || '');
+      const isProviderFailure = Boolean(
+        evt.failure_trace?.abort_origin ||
+        evt.error_detail?.abort_origin ||
+        (errStr && /(PROVIDER_|GATEWAY_|TIMEOUT|HTTP\s+5\d\d|ECONNREFUSED|ECONNRESET|AbortError)/i.test(errStr))
+      );
+      const isHallucinated = Boolean(
+        !evt.pass && !isProviderFailure && (
+          det.empty_closure_detected ||
+          /UNKNOWN_TOOL|EMPTY_RESPONSE/i.test(errStr) ||
+          failedChecks.some((c) => ['regex_not_match', 'citation_check', 'git_diff_scope', 'regex_match', 'file_contains'].includes(c.type))
+        )
+      );
+
+      if (task) {
+        task.finished_at = nowIso;
+        task.pass = Boolean(evt.pass);
+        task.ep2_verified = evt.ep2_verified !== undefined ? Boolean(evt.ep2_verified) : Boolean(evt.pass);
+        task.deterministic = det;
+        if (typeof tok.in === 'number' && Number.isFinite(tok.in)) task.tokens_in = tok.in;
+        if (typeof tok.out === 'number' && Number.isFinite(tok.out)) task.tokens_out = tok.out;
+        if (typeof tok.cache_read === 'number' && Number.isFinite(tok.cache_read)) task.cache_read_tokens = tok.cache_read;
+        if (typeof tok.thinking === 'number' && Number.isFinite(tok.thinking)) task.thinking_tokens = tok.thinking;
+        task.cost_usd = Number.isFinite(costUsd) ? costUsd : 0;
+        task.elapsed_ms = durMs || task.elapsed_ms;
+        if (typeof eff.tool_call_count_v1 === 'number' && Number.isFinite(eff.tool_call_count_v1)) {
+          task.tool_calls = eff.tool_call_count_v1;
+        }
+        if (typeof eff.inference_call_count_v1 === 'number' && Number.isFinite(eff.inference_call_count_v1)) {
+          task.inference_calls = eff.inference_call_count_v1;
+        }
+        task.t5_run_substrate = evt.t5_run_substrate || null;
+        this._recoverStall(task);
+        task.stage = evt.pass ? 'passed' : (isHallucinated ? 'hallucinated' : 'failed');
+        task.error = evt.error || null;
+        if (evt.error_detail) task.error_detail = evt.error_detail;
+        if (evt.failure_trace) task.failure_trace = evt.failure_trace;
+        task.response_excerpt = evt.response_excerpt || '';
+
+        if (!evt.pass) {
+          task.hallucination = {
+            kind: isHallucinated ? 'hallucination_or_scope_miss' : 'verification_failure',
+            summary: evt.error || failedChecks.map((c) => `${c.id}: ${c.detail}`).join(' | ') || 'Fallo de verificación',
+            failed_checks: failedChecks,
+            response_excerpt: evt.response_excerpt || '',
+          };
+        }
+
+        // Actualizar métricas por modelo chico vs grande en todas las piezas activas del turno
+        const tier = task.model_tier || 'chico';
+        const totalTok = task.tokens_in + task.tokens_out;
+        for (const pid of ['trusted_employee', 'gateway_local', 'governance', 'ep1_verifier', 'subtree_budget']) {
+          const p = this._piece(pid);
+          if (!p) continue;
+          const b = p.by_tier[tier];
+          b.tasks += 1;
+          if (task.pass) b.passed += 1;
+          else b.failures += 1;
+          b.tokens += totalTok;
+          b.latency_ms += task.elapsed_ms;
+        }
+      }
+
+      if (this.state.run) {
+        this.state.run.tasks_completed += 1;
+        if (evt.pass) this.state.run.tasks_passed += 1;
+      }
+      const runObj = (evt.run_id && this.state.runsById.get(evt.run_id)) || (task?.run_id && this.state.runsById.get(task.run_id)) || null;
+      if (runObj) {
+        runObj.tasks_completed += 1;
+        if (evt.pass) runObj.tasks_passed += 1;
+      }
+
+      // Actualizar Gateway + EP-1 + Bridge + Leaks al cierre del trial
+      const gw = this._piece('gateway_local');
+      if (gw) {
+        gw.status = evt.error ? 'fail' : 'ok';
+        gw.tokens_total += Number(tok.in || 0) + Number(tok.out || 0);
+        gw.latency_ms_total += durMs;
+        if (evt.error) {
+          gw.failures_count += 1;
+          if (!gw.where_it_fails.includes(evt.error)) gw.where_it_fails.push(evt.error);
+          gw.last_detail = `ERROR: ${evt.error}`;
+        } else {
+          gw.last_detail = `${Number(tok.in || 0) + Number(tok.out || 0)} tok · ${durMs}ms · $${costUsd.toFixed(4)}`;
+        }
+      }
+      this._updateEdge('e_emp_gw', {
+        badge: evt.error ? `FALLA: ${String(evt.error).slice(0, 14)}` : `${Number(tok.in || 0) + Number(tok.out || 0)} tok · $${costUsd.toFixed(3)}`,
+        tokensDelta: Number(tok.in || 0) + Number(tok.out || 0),
+        latencyMs: durMs,
+        costDelta: costUsd,
+        packetLabel: evt.error ? 'FALLA' : `${evt.task_id}`,
+        packetKind: evt.error ? 'leak' : (evt.pass ? 'ok' : 'flow'),
+      });
+      if (evt.error) {
+        const eGw = this._edge('e_emp_gw');
+        if (eGw) eGw.leak_count += 1;
+        this._recordLeak({
+          task_id: evt.task_id,
+          piece_id: 'gateway_local',
+          edge_id: 'e_emp_gw',
+          severity: 'critical',
+          kind: 'provider_error',
+          title: `Error de motor/túnel en ${evt.task_id}`,
+          detail: evt.error,
+          ...(evt.failure_trace ? { failure_trace: evt.failure_trace } : {}),
+          ...(evt.error_detail ? { error_detail: evt.error_detail } : {}),
+        });
+      }
+
+      const ep1 = this._piece('ep1_verifier');
+      if (ep1) {
+        ep1.ops_count += 1;
+        ep1.status = evt.pass ? 'ok' : 'fail';
+        if (!evt.pass) {
+          ep1.failures_count += 1;
+          const reason = failedChecks.map((c) => c.id).join(', ') || evt.error || 'ep2_verified=false';
+          if (!ep1.where_it_fails.includes(reason)) ep1.where_it_fails.push(reason);
+          ep1.last_detail = `NO PASA: ${reason}`;
+        } else {
+          ep1.last_detail = `PASS (${det.checks?.length || 0} checks)`;
+        }
+        this._pushOp('ep1_verifier', `${evt.task_id}: ${ep1.last_detail}`);
+      }
+      this._updateEdge('e_gov_ep1', {
+        badge: `${this.state.run?.tasks_passed || 0}/${this.state.run?.tasks_completed || 1} PASS`,
+      });
+      this._updateEdge('e_ep1_loop', {
+        badge: `${eff.tool_call_count_v1 || 0} tools · ${eff.inference_call_count_v1 || 0} inf`,
+      });
+
+      // Captura automática de fugas / alucinaciones al cierre
+      const budget = evt.task_budget || task?.arrived?.task_budget;
+      const totalTok = Number(tok.in || 0) + Number(tok.out || 0);
+      if (budget?.max_total_tokens && totalTok > budget.max_total_tokens) {
+        this._recordLeak({
+          task_id: evt.task_id,
+          piece_id: 'subtree_budget',
+          edge_id: 'e_gov_budget',
+          severity: 'medium',
+          kind: 'budget_tokens_overrun',
+          title: `Exceso de tokens sobre presupuesto (${evt.task_id})`,
+          detail: `${totalTok} tok > límite ${budget.max_total_tokens}`,
+        });
+      }
+      if (!evt.pass && !isProviderFailure) {
+        this._recordLeak({
+          task_id: evt.task_id,
+          piece_id: isHallucinated ? 'ep1_verifier' : 'governance',
+          edge_id: 'e_gov_ep1',
+          severity: 'high',
+          kind: isHallucinated ? 'hallucination' : 'verification_failure',
+          title: isHallucinated ? `Alucinación / desvío en ${evt.task_id}` : `Fallo de verificación en ${evt.task_id}`,
+          detail: failedChecks.map((c) => `${c.id}`).join(', ') || evt.error || 'Fallo',
+        });
+      }
+      if (evt.t7_gateway?.sandbox_env_leaks > 0) {
+        this._recordLeak({
+          task_id: evt.task_id,
+          piece_id: 'gateway_local',
+          edge_id: 'e_gw_pool',
+          severity: 'critical',
+          kind: 'scope_env_leak',
+          title: `Fuga de env en ${evt.task_id}`,
+          detail: `${evt.t7_gateway.sandbox_env_leaks} variables expuestas`,
+        });
+      }
+      if (evt.t5_run_substrate) {
+        const br = this._piece('bridge');
+        if (br) {
+          br.status = evt.t5_run_substrate.artifact_sha256_verified === false ? 'leak' : 'ok';
+          br.ops_count += 1;
+          br.last_detail = `${evt.t5_run_substrate.span_count || 0} spans T5 · ${evt.t5_run_substrate.artifact_ref_bytes || 0}B`;
+          this._pushOp('bridge', `${evt.task_id}: ${br.last_detail}`);
+        }
+        this._updateEdge('e_gw_bridge', {
+          badge: `${evt.t5_run_substrate.span_count || 0} spans T5`,
+          tokensDelta: totalTok,
+        });
+      }
+
+      this._broadcast('task.completed', { task_id: evt.task_id, pass: evt.pass });
+      return this.getSnapshot();
+    }
+
+    if (type === 'run.finished') {
+      const targetStatus = evt.status === 'error' ? 'error' : (evt.status === 'stopped' ? 'stopped' : 'completed');
+      const runObj = evt.run_id ? this.state.runsById.get(evt.run_id) : null;
+      if (runObj) {
+        runObj.finished_at = nowIso;
+        runObj.status = targetStatus;
+        if (evt.error_message) runObj.error_message = evt.error_message;
+      } else if (targetStatus === 'stopped') {
+        for (const r of this.state.runsById.values()) {
+          if (!r.finished_at) {
+            r.finished_at = nowIso;
+            r.status = 'stopped';
+          }
+        }
+      }
+
+      const stillRunning = targetStatus !== 'stopped' && Array.from(this.state.runsById.values()).some((r) => !r.finished_at);
+      if (stillRunning) {
+        this._broadcast('run.finished', evt);
+        return this.getSnapshot();
+      }
+
+      this._stopWatchdog();
+      const anyError = Array.from(this.state.runsById.values()).some((r) => r.status === 'error');
+      this.state.status = targetStatus === 'stopped' ? 'stopped' : ((targetStatus === 'error' || anyError) ? 'error' : 'completed');
+      const errMsg = evt.error_message
+        || (this.state.status === 'error' ? (this.state.process_logs.slice(-2).join(' | ') || `Corrida finalizó con error (exit=${evt.exit_code ?? '?'})`) : null);
+      if (this.state.run) {
+        this.state.run.finished_at = nowIso;
+        this.state.run.status = this.state.status;
+        if (errMsg) this.state.run.error_message = errMsg;
+      }
+      if (this.state.status === 'error' && errMsg) {
+        const gw = this._piece('gateway_local');
+        if (gw) {
+          gw.status = 'fail';
+          gw.failures_count += 1;
+          gw.last_detail = `ERROR: ${errMsg}`;
+          if (!gw.where_it_fails.includes(errMsg)) gw.where_it_fails.push(errMsg);
+        }
+        const eGw = this._edge('e_emp_gw');
+        if (eGw) eGw.leak_count += 1;
+        this._updateEdge('e_emp_gw', {
+          badge: 'ERROR CORRIDA',
+          packetLabel: 'ERROR',
+          packetKind: 'leak',
+        });
+        this._recordLeak({
+          piece_id: 'gateway_local',
+          edge_id: 'e_emp_gw',
+          severity: 'high',
+          kind: 'run_error',
+          title: `Error en corrida ${evt.run_id || this.state.run?.run_id || ''}`.trim(),
+          detail: errMsg,
+        });
+      }
+      this._broadcast('run.finished', evt);
+      return this.getSnapshot();
+    }
+
+    if (type === 'quota.snapshot') {
+      this.state.quota_snapshot = evt.quota_snapshot || null;
+      this._broadcast('quota.snapshot', {});
+      return this.getSnapshot();
+    }
+
+    return this.getSnapshot();
+  }
+
+  getSnapshot() {
+    const tasks = this.state.tasks;
+    const totalTokensIn = tasks.reduce((s, t) => s + t.tokens_in, 0);
+    const totalTokensOut = tasks.reduce((s, t) => s + t.tokens_out, 0);
+    const totalCacheRead = tasks.reduce((s, t) => s + t.cache_read_tokens, 0);
+    const totalCostUsd = Number(tasks.reduce((s, t) => s + t.cost_usd, 0).toFixed(6));
+    const latList = tasks.map((t) => t.elapsed_ms).filter((n) => n > 0).sort((a, b) => a - b);
+    const p50 = latList.length ? latList[Math.floor(latList.length / 2)] : 0;
+
+    const tierCompare = {
+      chico: { tasks: 0, passed: 0, tokens: 0, latency_ms: 0 },
+      grande: { tasks: 0, passed: 0, tokens: 0, latency_ms: 0 },
+    };
+    for (const t of tasks) {
+      if (t.finished_at) {
+        const b = tierCompare[t.model_tier === 'grande' ? 'grande' : 'chico'];
+        b.tasks += 1;
+        if (t.pass) b.passed += 1;
+        b.tokens += t.tokens_in + t.tokens_out;
+        b.latency_ms += t.elapsed_ms;
+      }
+    }
+
+    const pieces = this.state.pieces.map((p) => ({
+      ...p,
+      micro_decision: deriveMicroDecision(p),
+    }));
+
+    const parallelRuns = Array.from(this.state.runsById.values()).map((r) => {
+      const rTasks = tasks.filter((t) => t.run_id === r.run_id);
+      const rTokIn = rTasks.reduce((s, t) => s + t.tokens_in, 0);
+      const rTokOut = rTasks.reduce((s, t) => s + t.tokens_out, 0);
+      const rLat = rTasks.reduce((s, t) => s + t.elapsed_ms, 0);
+      const rTools = rTasks.reduce((s, t) => s + t.tool_calls, 0);
+      const activeTask = rTasks.find((t) => !t.finished_at) || rTasks[rTasks.length - 1] || null;
+      const latestThought = activeTask?.thoughts?.[activeTask.thoughts.length - 1]?.thinking_excerpt || '';
+      return {
+        run_id: r.run_id,
+        engine_label: r.engine_label,
+        model: r.model,
+        status: r.status,
+        tasks_total: r.tasks_total,
+        tasks_completed: rTasks.filter((t) => Boolean(t.finished_at)).length,
+        tasks_passed: rTasks.filter((t) => t.pass === true).length,
+        tokens_in: rTokIn,
+        tokens_out: rTokOut,
+        tool_calls: rTools,
+        elapsed_ms: rLat,
+        active_task_id: activeTask?.task_id || r.active_task_id || null,
+        active_stage: activeTask?.stage || null,
+        latest_thought: latestThought.slice(-240),
+      };
+    });
+
+    return {
+      mode: 'live',
+      status: this.state.status,
+      parallel_mode: Boolean(this.state.parallel_mode || parallelRuns.length > 1),
+      parallel_runs: parallelRuns,
+      last_event_at: this.state.last_event_at,
+      total_packets: this.state.total_packets || 0,
+      last_packet: this.state.last_packet || null,
+      run: this.state.run,
+      active_task_id: this.state.active_task_id,
+      metrics: {
+        tasks_total: this.state.run?.tasks_total || tasks.length,
+        tasks_completed: tasks.filter((t) => Boolean(t.finished_at)).length,
+        tasks_passed: tasks.filter((t) => t.pass === true).length,
+        tokens_in: totalTokensIn,
+        tokens_out: totalTokensOut,
+        cache_read_tokens: totalCacheRead,
+        total_tokens: totalTokensIn + totalTokensOut,
+        total_cost_usd: totalCostUsd,
+        latency_p50_ms: p50,
+        leaks_count: this.state.leaks.length,
+        stalls_count: tasks.filter((t) => Boolean(t.stall)).length,
+        tier_compare: tierCompare,
+      },
+      pieces,
+      edges: this.state.edges,
+      leaks: this.state.leaks,
+      recommendations: deriveRecommendations(pieces),
+      tasks: tasks.map((t) => ({
+        task_key: t.task_key || t.task_id,
+        run_id: t.run_id || null,
+        engine_label: t.engine_label || null,
+        task_id: t.task_id,
+        title: t.title,
+        category: t.category,
+        complexity: t.complexity,
+        model_key: t.model_key,
+        model_tier: t.model_tier,
+        stage: t.stage,
+        current_piece_id: t.current_piece_id,
+        pass: t.pass,
+        arrived: t.arrived,
+        thoughts: t.thoughts,
+        stall: t.stall,
+        hallucination: t.hallucination,
+        leaks: t.leaks,
+        tokens_in: t.tokens_in,
+        tokens_out: t.tokens_out,
+        cache_read_tokens: t.cache_read_tokens,
+        cost_usd: t.cost_usd,
+        elapsed_ms: t.elapsed_ms,
+        tool_calls: t.tool_calls,
+        inference_calls: t.inference_calls,
+        error: t.error || null,
+        error_detail: t.error_detail || null,
+        failure_trace: t.failure_trace || null,
+        started_at: t.started_at,
+        finished_at: t.finished_at,
+      })),
+      local_models: {
+        active_target: this.localModels.active_target,
+        colab_t4: { ...this.localModels.colab_t4 },
+        kaggle_2xt4: { ...this.localModels.kaggle_2xt4 },
+      },
+      quota_snapshot: this.state.quota_snapshot,
+      process_logs: this.state.process_logs.slice(-30),
+    };
+  }
+
+  addSseClient(res) {
+    this._sseClients.add(res);
+    const initPayload = `event: snapshot\ndata: ${JSON.stringify(this.getSnapshot())}\n\n`;
+    res.write(initPayload);
+    if (!this._sseHeartbeat) {
+      this._sseHeartbeat = setInterval(() => {
+        if (this._sseClients.size === 0) {
+          clearInterval(this._sseHeartbeat);
+          this._sseHeartbeat = null;
+          return;
+        }
+        for (const client of Array.from(this._sseClients)) {
+          try {
+            client.write(': ping\n\n');
+          } catch {
+            this._sseClients.delete(client);
+          }
+        }
+      }, 15000);
+      this._sseHeartbeat.unref?.();
+    }
+  }
+
+  removeSseClient(res) {
+    this._sseClients.delete(res);
+    if (this._sseClients.size === 0 && this._sseHeartbeat) {
+      clearInterval(this._sseHeartbeat);
+      this._sseHeartbeat = null;
+    }
+  }
+
+  _broadcast(eventName, detail = {}) {
+    this.events.emit('live_event', { eventName, detail });
+    if (this._sseClients.size === 0) return;
+    const msg = `event: snapshot\ndata: ${JSON.stringify(this.getSnapshot())}\n\n`;
+    for (const res of Array.from(this._sseClients)) {
+      try {
+        res.write(msg);
+      } catch {
+        this._sseClients.delete(res);
+      }
+    }
+  }
+
+  _broadcastDelta(eventName, { task = null, piece = null, edge = null } = {}) {
+    this.events.emit('live_event', { eventName, detail: { task_id: task?.task_id || null } });
+    if (this._sseClients.size === 0) return;
+    const payload = {
+      event: eventName,
+      ts: this.state.last_event_at,
+      status: this.state.status,
+      active_task_id: this.state.active_task_id,
+      total_packets: this.state.total_packets || 0,
+      last_packet: this.state.last_packet || null,
+      leaks_count: this.state.leaks.length,
+      task_patch: task ? {
+        task_key: task.task_key || task.task_id,
+        run_id: task.run_id || null,
+        task_id: task.task_id,
+        stage: task.stage,
+        current_piece_id: task.current_piece_id,
+        tokens_in: task.tokens_in,
+        tokens_out: task.tokens_out,
+        cache_read_tokens: task.cache_read_tokens,
+        elapsed_ms: task.elapsed_ms,
+        tool_calls: task.tool_calls,
+        inference_calls: task.inference_calls,
+        stall: task.stall,
+        thoughts_tail: task.thoughts.slice(-1),
+      } : null,
+      piece_patch: piece ? { ...piece, micro_decision: deriveMicroDecision(piece) } : null,
+      edge_patch: edge ? { ...edge } : null,
+    };
+    const msg = `event: delta\ndata: ${JSON.stringify(payload)}\n\n`;
+    for (const res of Array.from(this._sseClients)) {
+      try {
+        res.write(msg);
+      } catch {
+        this._sseClients.delete(res);
+      }
+    }
+  }
+
+  _spawnBancaProcess({
+    evalScript,
+    visorOrigin,
+    runId,
+    tasksSelector,
+    modelPolicy,
+    model,
+    cheapModel,
+    provider,
+    openaiCompatUrl,
+    mode,
+    trials,
+    spawnFn,
+    engineLabel,
+    preserveState = false,
+    parallelMode = false,
+  }) {
+    const args = [
+      evalScript,
+      '--run-id', runId,
+      '--mode', mode,
+      '--model', model,
+      '--provider', provider,
+      '--trials', String(Math.max(1, Number(trials) || 1)),
+      '--tasks', tasksSelector,
+      '--runtime-bin', this.runtimeBin,
+    ];
+    if (openaiCompatUrl) {
+      args.push('--openai-compat-url', openaiCompatUrl, '--timeout-ms', '300000');
+    }
+    if (modelPolicy === 'calibrated' && cheapModel) {
+      args.push('--model-policy', 'calibrated', '--cheap-model', cheapModel);
+    }
+
+    const tasksCount = tasksSelector === 'all' ? 24 : tasksSelector.split(',').length;
+    this.ingestEvent({
+      type: 'run.started',
+      run_id: runId,
+      harness_version: 'v2-live',
+      mode,
+      model,
+      cheap_model: modelPolicy === 'calibrated' ? cheapModel : null,
+      model_policy: modelPolicy,
+      engine_label: engineLabel,
+      tasks_total: tasksCount,
+      preserve_state: preserveState,
+      parallel_mode: parallelMode,
+    });
+
+    const child = spawnFn(process.execPath, args, {
+      cwd: this.stagingDir,
+      detached: process.platform !== 'win32',
+      env: {
+        ...process.env,
+        PGDATABASE: 'bridge_staging',
+        INAGATE_VISOR_URL: visorOrigin,
+        ...(parallelMode ? { INAGATE_PARALLEL_RUN: '1' } : {}),
+        ...(openaiCompatUrl ? { INAGATE_OPENAI_COMPAT_URL: openaiCompatUrl } : {}),
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    this._activeChildren.set(runId, { child, model, engineLabel });
+
+    const pushLog = (line) => {
+      const clean = String(line || '').trim();
+      if (!clean) return;
+      this.state.process_logs.push(`[${new Date().toISOString().slice(11, 19)}] [${engineLabel || runId}] ${clean}`);
+      if (this.state.process_logs.length > 60) this.state.process_logs.shift();
+      this._broadcast('log', { run_id: runId, line: clean });
+    };
+    child.stdout?.on('data', (c) => c.toString('utf8').split('\n').forEach(pushLog));
+    child.stderr?.on('data', (c) => c.toString('utf8').split('\n').forEach(pushLog));
+
+    child.once('close', (code) => {
+      this._activeChildren.delete(runId);
+      const runObj = this.state.runsById.get(runId);
+      if (this.state.status === 'running' && (!runObj || !runObj.finished_at)) {
+        const lastLogs = this.state.process_logs.slice(-3).join(' | ');
+        this.ingestEvent({
+          type: 'run.finished',
+          run_id: runId,
+          status: code === 0 ? 'completed' : 'error',
+          exit_code: code,
+          error_message: code === 0 ? null : (lastLogs || `run-eval salió con código ${code}`),
+        });
+      }
+    });
+
+    return { ok: true, run_id: runId, model, engine_label: engineLabel, pid: child.pid };
+  }
+
+  launchBancaRun({
+    visorOrigin,
+    tasksSelector = 'eval-code-01',
+    modelPolicy = 'calibrated',
+    model = 'gemini-4-hydrogen-low',
+    cheapModel = 'gemini-4-carbon-low',
+    provider = null,
+    openaiCompatUrl = null,
+    mode = 'v2_gateway',
+    trials = 1,
+    spawnFn = spawn,
+  } = {}) {
+    if (this._activeChildren.size > 0) {
+      throw new Error('Ya hay una corrida en vivo en ejecución. Detenela antes de lanzar otra.');
+    }
+    const evalScript = path.join(this.stagingDir, 'evals', 'run-eval.mjs');
+    if (!fs.existsSync(evalScript)) {
+      throw new Error(`Runner de banca no encontrado en ${evalScript}`);
+    }
+
+    const isRemoteActive = this.localModels.active_target === 'colab_t4' || this.localModels.active_target === 'kaggle_2xt4';
+    const useCompat = provider === 'openai_compat' || (provider === null && isRemoteActive);
+    const remoteTargetId = this.localModels.active_target === 'kaggle_2xt4' ? 'kaggle_2xt4' : 'colab_t4';
+    const remoteNode = this.localModels[remoteTargetId];
+    if (useCompat && !openaiCompatUrl && remoteNode.status !== 'connected') {
+      throw new Error(`${remoteNode.name} no está conectado. Pegá la URL del túnel y pulsá "Activar ${COMPAT_TARGETS[remoteTargetId].label}" primero.`);
+    }
+
+    const effectiveProvider = useCompat ? 'openai_compat' : 'antigravity';
+    const effectiveModel = useCompat ? (model && /qwen|llama|mistral|deepseek|gemma|phi|ollama/i.test(model) ? model : remoteNode.model_id) : model;
+    const effectiveCompatUrl = useCompat ? (openaiCompatUrl || remoteNode.endpoint_url) : null;
+    const effectivePolicy = useCompat ? 'single' : modelPolicy;
+    const engineLabel = useCompat ? COMPAT_TARGETS[remoteTargetId].label : 'agy';
+
+    return this._spawnBancaProcess({
+      evalScript,
+      visorOrigin,
+      runId: `live-${Date.now()}`,
+      tasksSelector,
+      modelPolicy: effectivePolicy,
+      model: effectiveModel,
+      cheapModel: effectivePolicy === 'calibrated' ? cheapModel : null,
+      provider: effectiveProvider,
+      openaiCompatUrl: effectiveCompatUrl,
+      mode,
+      trials,
+      spawnFn,
+      engineLabel,
+    });
+  }
+
+  launchDualParallel({
+    visorOrigin,
+    tasksSelector = 'eval-code-01',
+    mode = 'v2_gateway',
+    trials = 1,
+    spawnFn = spawn,
+  } = {}) {
+    if (this._activeChildren.size > 0) {
+      throw new Error('Ya hay corridas en vivo en ejecución. Detenelas antes de lanzar en paralelo.');
+    }
+    const evalScript = path.join(this.stagingDir, 'evals', 'run-eval.mjs');
+    if (!fs.existsSync(evalScript)) {
+      throw new Error(`Runner de banca no encontrado en ${evalScript}`);
+    }
+    const colab = this.localModels.colab_t4;
+    const kaggle = this.localModels.kaggle_2xt4;
+    if (colab.status !== 'connected' || kaggle.status !== 'connected') {
+      throw new Error(`Para correr en paralelo conectá ambos endpoints primero (Colab=${colab.status}, Kaggle=${kaggle.status}).`);
+    }
+
+    const baseTs = Date.now();
+    const r14 = this._spawnBancaProcess({
+      evalScript,
+      visorOrigin,
+      runId: `live-14b-${baseTs}`,
+      tasksSelector,
+      modelPolicy: 'single',
+      model: colab.model_id || 'qwen3:14b',
+      cheapModel: null,
+      provider: 'openai_compat',
+      openaiCompatUrl: colab.endpoint_url,
+      mode,
+      trials,
+      spawnFn,
+      engineLabel: 'Colab 14B',
+      preserveState: false,
+      parallelMode: true,
+    });
+
+    const r32 = this._spawnBancaProcess({
+      evalScript,
+      visorOrigin,
+      runId: `live-32b-${baseTs}`,
+      tasksSelector,
+      modelPolicy: 'single',
+      model: kaggle.model_id || 'qwen3:32b',
+      cheapModel: null,
+      provider: 'openai_compat',
+      openaiCompatUrl: kaggle.endpoint_url,
+      mode,
+      trials,
+      spawnFn,
+      engineLabel: 'Kaggle 32B',
+      preserveState: true,
+      parallelMode: true,
+    });
+
+    return { ok: true, parallel: true, runs: [r14, r32] };
+  }
+
+  stopBancaRun({ runId = null } = {}) {
+    if (this._activeChildren.size === 0) return { ok: true, alreadyStopped: true };
+    const targets = runId
+      ? (this._activeChildren.has(runId) ? [[runId, this._activeChildren.get(runId)]] : [])
+      : Array.from(this._activeChildren.entries());
+    for (const [id, entry] of targets) {
+      const child = entry?.child;
+      try {
+        if (child && process.platform !== 'win32' && child.pid) process.kill(-child.pid, 'SIGTERM');
+        else child?.kill('SIGTERM');
+      } catch {
+        try { child?.kill('SIGTERM'); } catch { /* ignore */ }
+      }
+      this._activeChildren.delete(id);
+      this.ingestEvent({ type: 'run.finished', run_id: id, status: 'stopped' });
+    }
+    return { ok: true, stopped: true };
+  }
+}

@@ -1,0 +1,1260 @@
+/**
+ * src/adapters/openai-compat.mjs — `GenericOpenAICompatAdapter` (Paso 072):
+ * Ollama local, OpenRouter, vLLM, LM Studio, DeepSeek API y gateways compatibles OpenAI.
+ *
+ * Patrones adaptados de DeepSeek Harness (MIT License — Copyright (c) 2026 DeepSeek):
+ *   - @deepseek-ai/dsh-llm-pi-ai/src/discovery.ts: buildListingUrl preservando subrutas de prefijo
+ *     + readBoundedText con tope duro de 4 MiB para evitar OOM en endpoints mal configurados.
+ * Implementado bajo gobernanza INAGATE.
+ */
+
+import { GatewayError, ERROR_CODES, safeErrorMessage } from '../errors.mjs';
+import {
+  ABORT_ORIGINS,
+  DEFAULT_ADAPTER_TIMEOUTS,
+  MAX_DISCOVERY_RESPONSE_BYTES,
+  ProviderAdapter,
+  TRACE_PHASES,
+  buildInferenceTrace,
+  buildListingUrl,
+  classifyHttpAbortOrigin,
+  classifyProviderError,
+  createAbortReason,
+  enforceAdapterStreamContract,
+  extractAbortInfo,
+  extractSafeHost,
+  readBoundedText,
+  redactMotherPromptMarkers,
+} from './base.mjs';
+import {
+  LOCAL_AGENT_SYSTEM_PROMPT,
+  executeLocalTool,
+  parseFallbackXmlToolCalls,
+  resolveInsideCwd,
+  runHarnessVerification,
+  selectWorkspaceTools,
+  verifyCandidateClosure,
+} from './local-tools.mjs';
+
+function extractThinkAndText(rawContent = '', explicitReasoning = '') {
+  const thinkMatch = rawContent.match(/<think>([\s\S]*?)<\/think>/i);
+  const openThinkMatch = !thinkMatch ? rawContent.match(/<think>([\s\S]*)$/i) : null;
+  const tagReasoning = thinkMatch ? thinkMatch[1] : (openThinkMatch ? openThinkMatch[1] : '');
+  const reasoning = String(explicitReasoning || tagReasoning || '').trim();
+  const text = thinkMatch
+    ? rawContent.replace(/<think>[\s\S]*?<\/think>/i, '').trim()
+    : (openThinkMatch ? rawContent.replace(/<think>[\s\S]*$/i, '').trim() : rawContent);
+  return { reasoning, text };
+}
+
+export const RETRYABLE_TUNNEL_STATUS = new Set([502, 503, 504, 524]);
+
+/**
+ * Perfil de proveedor LOCAL (Ollama/T4, mejora banca 14B 2026-12-22): el
+ * arranque en frío y el think previo al primer token no caben en los
+ * defaults pensados para APIs remotas (120s/45s).
+ */
+export const LOCAL_PROVIDER_TIMEOUT_PROFILE = Object.freeze({
+  firstTokenMs: 300_000,
+  idleMs: 120_000,
+});
+
+export const DEFAULT_OPENAI_COMPAT_TIMEOUTS = Object.freeze({
+  totalMs: Number(process.env.INAGATE_OPENAI_COMPAT_TIMEOUT_MS || DEFAULT_ADAPTER_TIMEOUTS.TOTAL_MS),
+  firstTokenMs: Number(process.env.INAGATE_FIRST_TOKEN_TIMEOUT_MS || DEFAULT_ADAPTER_TIMEOUTS.FIRST_TOKEN_MS),
+  idleMs: Number(process.env.INAGATE_IDLE_TIMEOUT_MS || DEFAULT_ADAPTER_TIMEOUTS.IDLE_MS),
+});
+
+function resolveTimeoutSetting(reqVal, reqSource, ctorVal, envVal, defaultVal) {
+  if (reqVal === null || reqVal === 0) {
+    return { ms: 0, source: reqSource || 'request_disabled' };
+  }
+  if (reqVal !== undefined && Number.isFinite(Number(reqVal)) && Number(reqVal) > 0) {
+    return { ms: Math.max(1, Math.round(Number(reqVal))), source: reqSource || 'request_option' };
+  }
+  if (ctorVal === null || ctorVal === 0) {
+    return { ms: 0, source: 'adapter_disabled' };
+  }
+  if (ctorVal !== undefined && Number.isFinite(Number(ctorVal)) && Number(ctorVal) > 0) {
+    return { ms: Math.max(1, Math.round(Number(ctorVal))), source: 'adapter_config' };
+  }
+  if (envVal && Number.isFinite(Number(envVal)) && Number(envVal) > 0) {
+    return { ms: Math.max(1, Math.round(Number(envVal))), source: 'env' };
+  }
+  return { ms: defaultVal, source: 'adapter_default' };
+}
+
+export function resolveCompatTimeouts(request = {}, adapter = {}) {
+  const localProfile = request.localProfile === true || request.providerProfile === 'local';
+  const totalCfg = resolveTimeoutSetting(
+    request.timeoutMs, request.timeoutSource, adapter.timeoutMs,
+    process.env.INAGATE_OPENAI_COMPAT_TIMEOUT_MS, DEFAULT_ADAPTER_TIMEOUTS.TOTAL_MS
+  );
+  const firstTokenCfg = (localProfile && request.firstTokenTimeoutMs === undefined && adapter.firstTokenTimeoutMs === undefined && !process.env.INAGATE_FIRST_TOKEN_TIMEOUT_MS)
+    ? { ms: LOCAL_PROVIDER_TIMEOUT_PROFILE.firstTokenMs, source: 'local_profile_default' }
+    : resolveTimeoutSetting(
+      request.firstTokenTimeoutMs, request.firstTokenTimeoutSource, adapter.firstTokenTimeoutMs,
+      process.env.INAGATE_FIRST_TOKEN_TIMEOUT_MS, DEFAULT_ADAPTER_TIMEOUTS.FIRST_TOKEN_MS
+    );
+  const idleCfg = (localProfile && request.idleTimeoutMs === undefined && adapter.idleTimeoutMs === undefined && !process.env.INAGATE_IDLE_TIMEOUT_MS)
+    ? { ms: LOCAL_PROVIDER_TIMEOUT_PROFILE.idleMs, source: 'local_profile_default' }
+    : resolveTimeoutSetting(
+      request.idleTimeoutMs, request.idleTimeoutSource, adapter.idleTimeoutMs,
+      process.env.INAGATE_IDLE_TIMEOUT_MS, DEFAULT_ADAPTER_TIMEOUTS.IDLE_MS
+    );
+  return { totalCfg, firstTokenCfg, idleCfg, localProfile };
+}
+
+function abortableDelay(ms, signal) {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason || new DOMException('This operation was aborted', 'AbortError'));
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(t);
+      reject(signal.reason || new DOMException('This operation was aborted', 'AbortError'));
+    };
+    const t = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function consumeOpenAISseStream(res, { onChunk, onRawChunk = null }) {
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  let rawContent = '';
+  let explicitReasoning = '';
+  let finishReason = 'stop';
+  let responseModel = null;
+  let usageObj = { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 };
+  let usageReported = false;
+  let streamedTokens = 0;
+  const toolCallsByIndex = new Map();
+
+  const handlePayloadLine = (line) => {
+    const trimmed = line.trim();
+    if (!trimmed || !trimmed.startsWith('data:')) return;
+    const payloadStr = trimmed.slice(5).trim();
+    if (!payloadStr || payloadStr === '[DONE]') return;
+    let chunk;
+    try {
+      chunk = JSON.parse(payloadStr);
+    } catch {
+      return;
+    }
+    if (chunk.model) responseModel = chunk.model;
+    if (chunk.usage) {
+      usageReported = true;
+      usageObj = {
+        input_tokens: Number(chunk.usage.prompt_tokens || 0),
+        output_tokens: Number(chunk.usage.completion_tokens || 0),
+        cache_read_tokens: Number(chunk.usage.prompt_tokens_details?.cached_tokens || 0),
+        cache_write_tokens: 0,
+      };
+    }
+    const choice = chunk.choices?.[0];
+    if (!choice) return;
+    if (choice.finish_reason) finishReason = choice.finish_reason;
+    const delta = choice.delta || {};
+    const dReason = String(delta.reasoning_content || delta.reasoning || '');
+    const dText = String(delta.content || '');
+    if (dReason) explicitReasoning += dReason;
+    if (dText) rawContent += dText;
+    let sawToolDelta = false;
+    if (Array.isArray(delta.tool_calls)) {
+      for (const tc of delta.tool_calls) {
+        const idx = Number(tc.index ?? 0);
+        const cur = toolCallsByIndex.get(idx) || { id: `call_${idx + 1}`, type: 'function', function: { name: '', arguments: '' } };
+        if (tc.id) cur.id = tc.id;
+        if (tc.type) cur.type = tc.type;
+        if (tc.function?.name) { cur.function.name += tc.function.name; sawToolDelta = true; }
+        if (tc.function?.arguments) { cur.function.arguments += tc.function.arguments; sawToolDelta = true; }
+        toolCallsByIndex.set(idx, cur);
+      }
+    }
+    const deltaOut = dReason || dText;
+    if (deltaOut || sawToolDelta) {
+      streamedTokens += 1;
+      onChunk(deltaOut, {
+        ...usageObj,
+        output_tokens: usageObj.output_tokens || streamedTokens,
+      }, {
+        isToolDelta: !deltaOut && sawToolDelta,
+        dText,
+        dReason,
+        usageReported,
+        streamedTokens,
+      });
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (typeof onRawChunk === 'function') onRawChunk(value);
+    buffer += decoder.decode(value, { stream: true });
+    let nl;
+    while ((nl = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, nl);
+      buffer = buffer.slice(nl + 1);
+      handlePayloadLine(line);
+    }
+  }
+  buffer += decoder.decode();
+  if (buffer.trim()) {
+    for (const line of buffer.split('\n')) handlePayloadLine(line);
+  }
+  return {
+    rawContent,
+    explicitReasoning,
+    toolCalls: Array.from(toolCallsByIndex.values()),
+    usageObj,
+    usageReported,
+    streamedTokens,
+    finishReason,
+    responseModel,
+  };
+}
+
+function summarizeHttpErrorBody(status, rawText = '') {
+  const txt = String(rawText || '').trim();
+  if (status === 530 || /error code:\s*1033|cloudflare/i.test(txt) && status >= 520) {
+    return `HTTP ${status}: Túnel Cloudflare desconectado o timeout en origen (${status === 530 ? '1033 origen caído' : 'idle/524'})`;
+  }
+  if (/^<!doctype\s+html/i.test(txt) || /^<html/i.test(txt)) {
+    const title = txt.match(/<title>([^<]+)<\/title>/i)?.[1]?.trim();
+    return `HTTP ${status}${title ? `: ${title}` : ' (respuesta HTML de proxy/túnel)'}`;
+  }
+  return txt.slice(0, 260);
+}
+
+export class GenericOpenAICompatAdapter extends ProviderAdapter {
+  constructor({
+    id = 'openai_compat',
+    label = 'OpenAI-Compatible (Ollama / OpenRouter / vLLM / DeepSeek)',
+    baseUrl = process.env.INAGATE_OPENAI_COMPAT_URL || 'http://127.0.0.1:11434/v1',
+    credentialStore = null,
+    fetchFn = globalThis.fetch,
+    maxDiscoveryBytes = MAX_DISCOVERY_RESPONSE_BYTES,
+    timeoutMs = undefined,
+    firstTokenTimeoutMs = undefined,
+    idleTimeoutMs = undefined,
+    retryDelayMs = 3000,
+  } = {}) {
+    super({
+      id,
+      label,
+      supportedModes: ['api'],
+      supportedEfforts: ['low', 'medium', 'high'],
+    });
+    this.baseUrl = String(baseUrl).replace(/\/+$/, '');
+    this.credentialStore = credentialStore;
+    this.fetchFn = fetchFn;
+    this.maxDiscoveryBytes = maxDiscoveryBytes;
+    this.timeoutMs = timeoutMs;
+    this.firstTokenTimeoutMs = firstTokenTimeoutMs;
+    this.idleTimeoutMs = idleTimeoutMs;
+    this.retryDelayMs = Number.isFinite(Number(retryDelayMs)) && Number(retryDelayMs) >= 0 ? Number(retryDelayMs) : 3000;
+  }
+
+  _resolveApiKey(request = {}) {
+    if (request.apiKey) return request.apiKey;
+    const key = request.account?.credentialKey || `${this.id}/default`;
+    const rec = this.credentialStore?.resolve(key);
+    return rec?.apiKey || rec?.token || null;
+  }
+
+  async detect({ baseUrl = null, signal = undefined } = {}) {
+    const target = String(baseUrl || this.baseUrl).replace(/\/+$/, '');
+    try {
+      const models = await this.listModels({ baseUrl: target, signal });
+      return {
+        provider: this.id,
+        available: true,
+        modes: ['api'],
+        baseUrl: target,
+        modelCount: models.length,
+      };
+    } catch (err) {
+      return {
+        provider: this.id,
+        available: false,
+        modes: [],
+        baseUrl: target,
+        reason: err.code || err.message,
+      };
+    }
+  }
+
+  async authenticate({ apiKey = '', baseUrl = null, accountId = 'default', ownerId = 'default' } = {}) {
+    if (!this.credentialStore) {
+      throw new GatewayError(ERROR_CODES.PROVIDER_AUTH_FAILED, 'credentialStore requerido.', { status: 400 });
+    }
+    return this.credentialStore.set(`${this.id}/${accountId}`, {
+      kind: 'openai-compat',
+      provider: this.id,
+      owner_id: ownerId,
+      baseUrl: baseUrl || this.baseUrl,
+      apiKey,
+    });
+  }
+
+  async listModels({ apiKey = null, baseUrl = null, signal = undefined } = {}) {
+    const key = apiKey || this._resolveApiKey();
+    const url = buildListingUrl(baseUrl || this.baseUrl, 'openai-completions');
+    const headers = key ? { Authorization: `Bearer ${key}` } : {};
+    const res = await this.fetchFn(url, { method: 'GET', headers, signal });
+    if (!res.ok) {
+      throw classifyProviderError({ status: res.status, message: await res.text().catch(() => ''), headers: res.headers });
+    }
+    const bodyText = await readBoundedText(res, this.maxDiscoveryBytes);
+    const parsed = JSON.parse(bodyText);
+    const rows = Array.isArray(parsed.data) ? parsed.data : (Array.isArray(parsed.models) ? parsed.models : []);
+    return rows.map((m) => ({
+      id: m.id || m.name,
+      name: m.display_name || m.name || m.id,
+      contextWindow: m.context_window || m.context_length || m.limit?.context || undefined,
+      maxOutputTokens: m.max_output_tokens || m.top_provider?.max_completion_tokens || m.limit?.output || undefined,
+      provider: this.id,
+    })).filter((m) => Boolean(m.id));
+  }
+
+  /**
+   * Warm-up: carga el modelo en VRAM antes de la primera tarea real para que
+   * el cold start no lo pague la tarea 1. No fatal: devuelve evidencia.
+   */
+  async warmUp({ model = null, baseUrl = null, timeoutMs = 300000 } = {}) {
+    const base = String(baseUrl || this.baseUrl).replace(/\/+$/, '');
+    const started = Date.now();
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), Math.max(1000, Number(timeoutMs) || 300000));
+    timer.unref?.();
+    try {
+      const key = this._resolveApiKey({});
+      const res = await this.fetchFn(`${base}/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: `Bearer ${key}` } : {}) },
+        body: JSON.stringify({
+          model: model || 'llama3.2',
+          messages: [{ role: 'user', content: 'ok' }],
+          max_tokens: 1,
+          stream: false,
+        }),
+        signal: ac.signal,
+      });
+      await res.text().catch(() => '');
+      return { ok: res.ok, status: res.status, elapsed_ms: Date.now() - started, model: model || null };
+    } catch (err) {
+      return { ok: false, status: null, elapsed_ms: Date.now() - started, model: model || null, error: safeErrorMessage(err) };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async *execute(request = {}, { signal = undefined } = {}) {
+    this.validateOptions(request);
+    const taskId = request.taskId || `compat_${Date.now()}`;
+    const controller = new AbortController();
+    this._activeControllers.set(taskId, controller);
+
+    const onOuterAbort = () => {
+      const extInfo = extractAbortInfo(signal, null);
+      controller.abort(createAbortReason(extInfo.abort_origin || ABORT_ORIGINS.CALLER_CANCEL, {
+        message: extInfo.message || 'Ejecución cancelada por señal externa del llamador.',
+        timeoutMs: extInfo.timeout_ms,
+        timeoutSource: extInfo.timeout_source,
+        source: extInfo.source || 'external_signal',
+        taskId,
+      }));
+    };
+    if (signal?.aborted) {
+      onOuterAbort();
+    } else {
+      signal?.addEventListener('abort', onOuterAbort, { once: true });
+    }
+
+    const { totalCfg, firstTokenCfg, idleCfg } = resolveCompatTimeouts(request, this);
+    const wantStream = request.stream !== false;
+    const timeoutsSummary = {
+      total_ms: totalCfg.ms > 0 ? totalCfg.ms : null,
+      total_source: totalCfg.source,
+      first_token_ms: wantStream && firstTokenCfg.ms > 0 ? firstTokenCfg.ms : null,
+      first_token_source: wantStream ? firstTokenCfg.source : 'not_applicable_non_stream',
+      idle_ms: wantStream && idleCfg.ms > 0 ? idleCfg.ms : null,
+      idle_source: wantStream ? idleCfg.source : 'not_applicable_non_stream',
+    };
+
+    const timeoutTimer = totalCfg.ms > 0
+      ? setTimeout(() => {
+        controller.abort(createAbortReason(ABORT_ORIGINS.LOCAL_TOTAL_TIMEOUT, {
+          message: `Timeout total local excedido (${totalCfg.ms}ms, fuente=${totalCfg.source}).`,
+          timeoutMs: totalCfg.ms,
+          timeoutSource: totalCfg.source,
+          source: 'total_timeout_timer',
+          taskId,
+        }));
+      }, totalCfg.ms)
+      : null;
+
+    const base = String(request.baseUrl || request.account?.baseUrl || this.baseUrl).replace(/\/+$/, '');
+    const providerHost = extractSafeHost(base);
+    const requestedModel = request.model || 'llama3.2';
+    const promptChars = String(request.prompt || '').length;
+    const execStartedMs = Date.now();
+    const execStartedAt = new Date(execStartedMs).toISOString();
+
+    const traceState = {
+      phase: TRACE_PHASES.CONNECT,
+      turnIndex: 0,
+      attempt: 0,
+      turnStartedMs: execStartedMs,
+      turnStartedAt: execStartedAt,
+      ttfbMs: null,
+      firstTokenMs: null,
+      chunksReceived: 0,
+      totalChunksReceived: 0,
+      lastChunkAt: null,
+      httpStatus: null,
+      partialText: '',
+      partialReasoning: '',
+      toolsExecuted: [],
+      attemptsHistory: [],
+      inferenceTurnsStarted: 0,
+      inferenceTurnsCompleted: 0,
+      usageReported: false,
+      totalUsage: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 },
+      inFlightUsage: null,
+      finalModel: requestedModel,
+    };
+
+    const buildCurrentTrace = ({
+      abortOrigin = null,
+      errorCode = null,
+      errorMessage = null,
+      triggerTimeoutMs = null,
+      triggerTimeoutSource = null,
+    } = {}) => {
+      const now = Date.now();
+      let effTimeoutMs = triggerTimeoutMs;
+      let effTimeoutSource = triggerTimeoutSource;
+      if (effTimeoutMs === null) {
+        if (abortOrigin === ABORT_ORIGINS.LOCAL_FIRST_TOKEN_TIMEOUT) {
+          effTimeoutMs = timeoutsSummary.first_token_ms;
+          effTimeoutSource = timeoutsSummary.first_token_source;
+        } else if (abortOrigin === ABORT_ORIGINS.LOCAL_IDLE_TIMEOUT) {
+          effTimeoutMs = timeoutsSummary.idle_ms;
+          effTimeoutSource = timeoutsSummary.idle_source;
+        } else {
+          effTimeoutMs = timeoutsSummary.total_ms;
+          effTimeoutSource = timeoutsSummary.total_source;
+        }
+      }
+      return buildInferenceTrace({
+        component: `adapter:${this.id}`,
+        sourceFile: 'src/adapters/openai-compat.mjs',
+        provider: this.id,
+        providerHost,
+        model: traceState.finalModel || requestedModel,
+        taskId,
+        accountId: request.account?.id || null,
+        phase: traceState.phase,
+        turnIndex: traceState.turnIndex,
+        attempt: traceState.attempt,
+        startedAt: execStartedAt,
+        turnStartedAt: traceState.turnStartedAt,
+        elapsedMs: now - execStartedMs,
+        turnElapsedMs: now - traceState.turnStartedMs,
+        timeoutMs: effTimeoutMs,
+        timeoutSource: effTimeoutSource,
+        timeouts: timeoutsSummary,
+        streaming: wantStream,
+        ttfbMs: traceState.ttfbMs,
+        firstTokenMs: traceState.firstTokenMs,
+        chunksReceived: traceState.chunksReceived,
+        totalChunksReceived: traceState.totalChunksReceived,
+        lastChunkAgeMs: traceState.lastChunkAt !== null ? Math.max(0, now - traceState.lastChunkAt) : null,
+        httpStatus: traceState.httpStatus,
+        promptChars,
+        abortOrigin,
+        errorCode,
+        errorMessage,
+        partialText: traceState.partialText,
+        partialReasoning: traceState.partialReasoning,
+        toolsExecuted: traceState.toolsExecuted,
+        inferenceTurnsStarted: traceState.inferenceTurnsStarted,
+        inferenceTurnsCompleted: traceState.inferenceTurnsCompleted,
+        usagePartial: {
+          input_tokens: traceState.totalUsage.input_tokens + (traceState.inFlightUsage?.input_tokens || 0),
+          output_tokens: traceState.totalUsage.output_tokens + (traceState.inFlightUsage?.output_tokens || 0),
+          cache_read_tokens: traceState.totalUsage.cache_read_tokens + (traceState.inFlightUsage?.cache_read_tokens || 0),
+          cache_write_tokens: traceState.totalUsage.cache_write_tokens + (traceState.inFlightUsage?.cache_write_tokens || 0),
+          usage_reported: Boolean(traceState.usageReported || traceState.inFlightUsage !== null),
+          estimated_stream_chunks: traceState.totalChunksReceived,
+        },
+        attemptsHistory: traceState.attemptsHistory,
+      });
+    };
+
+    const self = this;
+    async function invokeSingleTurn({ url, headers, model, messages, effort, withTools, stepIndex }) {
+      const payload = {
+        model,
+        messages,
+        ...(effort ? { reasoning_effort: effort } : {}),
+        ...(withTools ? { tools: selectWorkspaceTools(request.taskCategory || request.category), tool_choice: 'auto' } : {}),
+        ...(wantStream ? { stream: true, stream_options: { include_usage: true } } : {}),
+      };
+
+      const turnStartedMs = Date.now();
+      traceState.turnIndex = stepIndex;
+      traceState.attempt = 0;
+      traceState.turnStartedMs = turnStartedMs;
+      traceState.turnStartedAt = new Date(turnStartedMs).toISOString();
+      traceState.phase = TRACE_PHASES.CONNECT;
+      traceState.ttfbMs = null;
+      traceState.firstTokenMs = null;
+      traceState.chunksReceived = 0;
+      traceState.lastChunkAt = null;
+      traceState.httpStatus = null;
+      traceState.partialText = '';
+      traceState.partialReasoning = '';
+      traceState.inFlightUsage = null;
+
+      // Controlador POR TURNO: un first-token timeout del turno 1 se puede
+      // reintentar sin matar toda la ejecución; el controlador global
+      // (total/cancelación) se propaga a este.
+      const turnController = new AbortController();
+      const onGlobalAbort = () => {
+        if (!turnController.signal.aborted) turnController.abort(controller.signal.reason);
+      };
+      if (controller.signal.aborted) onGlobalAbort();
+      else controller.signal.addEventListener('abort', onGlobalAbort, { once: true });
+
+      let waitTimer = null;
+      let firstTokenTimer = null;
+      let idleTimer = null;
+
+      const clearTurnTimers = () => {
+        if (waitTimer) { clearInterval(waitTimer); waitTimer = null; }
+        if (firstTokenTimer) { clearTimeout(firstTokenTimer); firstTokenTimer = null; }
+        if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+      };
+
+      const armFirstTokenTimer = () => {
+        if (firstTokenTimer) clearTimeout(firstTokenTimer);
+        if (wantStream && firstTokenCfg.ms > 0) {
+          firstTokenTimer = setTimeout(() => {
+            if (!turnController.signal.aborted) {
+              turnController.abort(createAbortReason(ABORT_ORIGINS.LOCAL_FIRST_TOKEN_TIMEOUT, {
+                message: `Timeout de primer token excedido (${firstTokenCfg.ms}ms, fuente=${firstTokenCfg.source}) en turno ${stepIndex}.`,
+                timeoutMs: firstTokenCfg.ms,
+                timeoutSource: firstTokenCfg.source,
+                source: 'first_token_timeout_timer',
+                taskId,
+              }));
+            }
+          }, firstTokenCfg.ms);
+        }
+      };
+
+      const resetIdleTimer = () => {
+        if (idleTimer) clearTimeout(idleTimer);
+        if (idleCfg.ms > 0) {
+          idleTimer = setTimeout(() => {
+            if (!turnController.signal.aborted) {
+              turnController.abort(createAbortReason(ABORT_ORIGINS.LOCAL_IDLE_TIMEOUT, {
+                message: `Timeout de inactividad entre chunks excedido (${idleCfg.ms}ms, fuente=${idleCfg.source}) en turno ${stepIndex} tras ${traceState.chunksReceived} chunks.`,
+                timeoutMs: idleCfg.ms,
+                timeoutSource: idleCfg.source,
+                source: 'idle_timeout_timer',
+                taskId,
+              }));
+            }
+          }, idleCfg.ms);
+        }
+      };
+
+      if (typeof request.onStreamEvent === 'function') {
+        waitTimer = setInterval(() => {
+          try {
+            request.onStreamEvent({
+              type: 'waiting',
+              step_index: stepIndex,
+              wait_ms: Date.now() - turnStartedMs,
+            });
+          } catch {
+            // non-fatal progress callback error
+          }
+        }, 12000);
+        waitTimer.unref?.();
+      }
+
+      try {
+        let res;
+        // Tunel Cloudflare (quick tunnel): 524 = origen sin primer byte en ~100s.
+        // El streaming fluye una vez que Ollama emite; el riesgo es el think
+        // previo al primer token en modelos grandes. Reintento unico con
+        // reasoning_effort=low acorta ese think. 530 no se reintenta aca:
+        // origen muerto, lo corta el circuit-breaker de la banca.
+        for (let attemptIdx = 0; attemptIdx <= 1; attemptIdx++) {
+          traceState.attempt = attemptIdx + 1;
+          traceState.phase = TRACE_PHASES.CONNECT;
+          traceState.httpStatus = null;
+          const attemptStartMs = Date.now();
+          const attemptPayload = attemptIdx === 0 ? payload : { ...payload, reasoning_effort: 'low' };
+          armFirstTokenTimer();
+          try {
+            res = await self.fetchFn(url, {
+              method: 'POST',
+              headers,
+              body: JSON.stringify(attemptPayload),
+              signal: turnController.signal,
+            });
+          } catch (fetchErr) {
+            if (firstTokenTimer) { clearTimeout(firstTokenTimer); firstTokenTimer = null; }
+            if (attemptIdx === 0 && !controller.signal.aborted) {
+              traceState.attemptsHistory.push({
+                turn_index: stepIndex,
+                attempt: traceState.attempt,
+                phase: TRACE_PHASES.CONNECT,
+                elapsed_ms: Date.now() - attemptStartMs,
+                http_status: null,
+                ok: false,
+                abort_origin: ABORT_ORIGINS.NETWORK,
+              });
+              await abortableDelay(self.retryDelayMs, controller.signal);
+              continue;
+            }
+            throw fetchErr;
+          }
+
+          traceState.httpStatus = res.status;
+          traceState.ttfbMs = Date.now() - turnStartedMs;
+
+          if (res.ok || attemptIdx === 1 || !RETRYABLE_TUNNEL_STATUS.has(res.status)) break;
+          if (firstTokenTimer) { clearTimeout(firstTokenTimer); firstTokenTimer = null; }
+          const retryRaw = await res.text().catch(() => '');
+          traceState.attemptsHistory.push({
+            turn_index: stepIndex,
+            attempt: traceState.attempt,
+            phase: TRACE_PHASES.CONNECT,
+            elapsed_ms: Date.now() - attemptStartMs,
+            ttfb_ms: traceState.ttfbMs,
+            http_status: res.status,
+            ok: false,
+            abort_origin: classifyHttpAbortOrigin(res.status, retryRaw, providerHost),
+          });
+          await abortableDelay(self.retryDelayMs, controller.signal);
+        }
+
+        if (waitTimer) {
+          clearInterval(waitTimer);
+          waitTimer = null;
+        }
+        if (!res.ok) {
+          clearTurnTimers();
+          const rawErr = await res.text().catch(() => '');
+          const httpOrigin = classifyHttpAbortOrigin(res.status, rawErr, providerHost);
+          const gwErr = classifyProviderError({
+            status: res.status,
+            message: summarizeHttpErrorBody(res.status, rawErr),
+            headers: res.headers,
+          });
+          gwErr.detail = {
+            ...(gwErr.detail || {}),
+            http_status: res.status,
+            abort_origin: httpOrigin,
+          };
+          throw gwErr;
+        }
+
+        const contentType = String(res.headers?.get?.('content-type') || '').toLowerCase();
+        let rawContent = '';
+        let explicitReasoning = '';
+        let toolCalls = [];
+        let usageObj = { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 };
+        let usageReported = false;
+        let finishReason = 'stop';
+        let responseModel = null;
+
+        traceState.phase = TRACE_PHASES.FIRST_TOKEN;
+
+        if (contentType.includes('text/event-stream') && res.body) {
+          let pendingDelta = '';
+          let lastEmitAt = 0;
+          const flushDelta = (uNow = usageObj) => {
+            if (!pendingDelta || typeof request.onStreamEvent !== 'function') return;
+            request.onStreamEvent({
+              type: 'step_update',
+              step_index: stepIndex,
+              text_delta: pendingDelta,
+              usage: uNow,
+            });
+            pendingDelta = '';
+            lastEmitAt = Date.now();
+          };
+          const streamed = await consumeOpenAISseStream(res, {
+            onChunk: (deltaText, uNow, meta) => {
+              const now = Date.now();
+              if (traceState.firstTokenMs === null) {
+                traceState.firstTokenMs = now - turnStartedMs;
+                if (firstTokenTimer) { clearTimeout(firstTokenTimer); firstTokenTimer = null; }
+                traceState.phase = TRACE_PHASES.STREAMING;
+              }
+              traceState.chunksReceived += 1;
+              traceState.totalChunksReceived += 1;
+              traceState.lastChunkAt = now;
+              if (meta?.dText) traceState.partialText += meta.dText;
+              if (meta?.dReason) traceState.partialReasoning += meta.dReason;
+              if (meta?.usageReported && uNow) {
+                traceState.inFlightUsage = {
+                  input_tokens: Number(uNow.input_tokens || 0),
+                  output_tokens: Number(uNow.output_tokens || 0),
+                  cache_read_tokens: Number(uNow.cache_read_tokens || 0),
+                  cache_write_tokens: Number(uNow.cache_write_tokens || 0),
+                };
+              }
+              resetIdleTimer();
+
+              if (meta?.isToolDelta && typeof request.onStreamEvent === 'function' && (now - lastEmitAt) >= 250) {
+                request.onStreamEvent({
+                  type: 'step_update',
+                  step_index: stepIndex,
+                  text_delta: '',
+                  tool_delta: true,
+                  usage: uNow,
+                });
+                lastEmitAt = now;
+                return;
+              }
+              pendingDelta += deltaText;
+              if (pendingDelta.length >= 8 || deltaText.includes('\n') || (now - lastEmitAt) >= 60) {
+                flushDelta(uNow);
+              }
+            },
+          });
+          clearTurnTimers();
+          flushDelta(streamed.usageObj);
+          rawContent = streamed.rawContent;
+          explicitReasoning = streamed.explicitReasoning;
+          toolCalls = streamed.toolCalls;
+          usageObj = streamed.usageObj;
+          usageReported = streamed.usageReported;
+          finishReason = streamed.finishReason;
+          responseModel = streamed.responseModel;
+        } else {
+          const data = await res.json();
+          clearTurnTimers();
+          const now = Date.now();
+          if (traceState.firstTokenMs === null) traceState.firstTokenMs = now - turnStartedMs;
+          traceState.chunksReceived = Math.max(traceState.chunksReceived, 1);
+          traceState.totalChunksReceived += 1;
+          traceState.lastChunkAt = now;
+          traceState.phase = TRACE_PHASES.STREAMING;
+
+          const choice = data.choices?.[0];
+          rawContent = choice?.message?.content || '';
+          explicitReasoning = choice?.message?.reasoning_content || choice?.message?.reasoning || '';
+          toolCalls = Array.isArray(choice?.message?.tool_calls) ? choice.message.tool_calls : [];
+          const u = data.usage || null;
+          if (u && (u.prompt_tokens != null || u.completion_tokens != null)) {
+            usageReported = true;
+          }
+          usageObj = {
+            input_tokens: Number(u?.prompt_tokens || 0),
+            output_tokens: Number(u?.completion_tokens || 0),
+            cache_read_tokens: Number(u?.prompt_tokens_details?.cached_tokens || 0),
+            cache_write_tokens: 0,
+          };
+          finishReason = choice?.finish_reason || 'stop';
+          responseModel = data.model || null;
+          traceState.partialText = rawContent;
+          traceState.partialReasoning = explicitReasoning;
+        }
+
+        const { reasoning, text: extractedText } = extractThinkAndText(rawContent, explicitReasoning);
+        let finalText = extractedText;
+        if (withTools && toolCalls.length === 0 && /<tool_call>/i.test(extractedText)) {
+          const xmlParsed = parseFallbackXmlToolCalls(extractedText);
+          if (xmlParsed.toolCalls.length > 0) {
+            toolCalls = xmlParsed.toolCalls;
+            finalText = xmlParsed.cleanText;
+          }
+        }
+
+        traceState.attemptsHistory.push({
+          turn_index: stepIndex,
+          attempt: traceState.attempt,
+          phase: traceState.phase,
+          elapsed_ms: Date.now() - turnStartedMs,
+          ttfb_ms: traceState.ttfbMs,
+          first_token_ms: traceState.firstTokenMs,
+          chunks_received: traceState.chunksReceived,
+          http_status: traceState.httpStatus,
+          ok: true,
+          abort_origin: null,
+        });
+
+        return {
+          reasoning,
+          text: finalText,
+          toolCalls,
+          usageObj,
+          usageReported,
+          finishReason,
+          responseModel,
+        };
+      } catch (err) {
+        // El reader/fetch puede lanzar DOMException pelado: preservar la
+        // razón tipada del controlador de turno (first-token/idle/total).
+        const reason = turnController.signal.aborted ? turnController.signal.reason : null;
+        if (reason?.abort_origin) throw reason;
+        throw err;
+      } finally {
+        clearTurnTimers();
+        controller.signal.removeEventListener('abort', onGlobalAbort);
+      }
+    }
+
+    async function invokeTurnWithFirstTokenRetry(args) {
+      const maxAttempts = (args.stepIndex === 1 && request.retryFirstTokenTurn1 !== false) ? 2 : 1;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+          return await invokeSingleTurn(args);
+        } catch (err) {
+          const info = extractAbortInfo(null, err);
+          const retryable = info.abort_origin === ABORT_ORIGINS.LOCAL_FIRST_TOKEN_TIMEOUT
+            && traceState.chunksReceived === 0
+            && !controller.signal.aborted;
+          if (!retryable || attempt >= maxAttempts) throw err;
+          traceState.attemptsHistory.push({
+            turn_index: args.stepIndex,
+            attempt,
+            phase: TRACE_PHASES.FIRST_TOKEN,
+            elapsed_ms: firstTokenCfg.ms,
+            http_status: traceState.httpStatus,
+            ok: false,
+            abort_origin: info.abort_origin,
+            retry: 'first_token_turn1',
+          });
+          if (typeof request.onStreamEvent === 'function') {
+            request.onStreamEvent({
+              type: 'thought',
+              step_index: args.stepIndex,
+              thinking: '[RETRY] Timeout de primer token en turno 1 (arranque en frío): reintento único.',
+              tool_calls: [],
+            });
+          }
+        }
+      }
+      throw new Error('invokeTurnWithFirstTokenRetry: sin intentos');
+    }
+
+    function compactMessagesWindow(msgs) {
+      if (msgs.length <= 6) return msgs;
+      const headCount = 2;
+      const tailStart = msgs.length - 4;
+      return msgs.map((m, idx) => {
+        if (idx >= headCount && idx < tailStart && m.role === 'tool' && typeof m.content === 'string' && m.content.length > 800) {
+          return { ...m, content: `${m.content.slice(0, 800)}...[recortado]` };
+        }
+        return m;
+      });
+    }
+
+    async function* inner() {
+      const key = self._resolveApiKey(request);
+      const url = `${base}/chat/completions`;
+      const headers = { 'Content-Type': 'application/json' };
+      if (key) headers.Authorization = `Bearer ${key}`;
+
+      if (wantStream) {
+        headers.Accept = 'text/event-stream, application/json';
+        headers['Cache-Control'] = 'no-cache';
+      }
+      const enableTools = Boolean(request.cwd && request.enableTools !== false);
+      const maxTurns = enableTools ? Math.max(4, Math.min(16, Number(request.maxTurns || 12))) : 1;
+      const maxRetries = enableTools ? Math.max(0, Math.min(3, Number(request.maxVerificationRetries ?? 2))) : 0;
+
+      const systemContent = enableTools
+        ? [request.system, LOCAL_AGENT_SYSTEM_PROMPT].filter(Boolean).join('\n\n')
+        : (request.system ? String(request.system) : null);
+
+      const userPrompt = enableTools
+        ? `${String(request.prompt || '')}\n\n[Recordatorio operativo: pensá (<think>) y respondé SIEMPRE en español; inspeccioná y verificá el workspace real con tus herramientas antes de responder.]`
+        : String(request.prompt || '');
+      const messages = [
+        ...(systemContent ? [{ role: 'system', content: systemContent }] : []),
+        { role: 'user', content: userPrompt },
+      ];
+
+      const totalUsage = traceState.totalUsage;
+      const toolHistory = [];
+      let executedToolCount = 0;
+      let inferenceTurns = 0;
+      let retriesUsed = 0;
+      let checkpointSignaled = false;
+      let harnessVerification = null;
+      let lastVerification = { ok: true, issues: [] };
+      let finalText = '';
+      let finalFinishReason = 'stop';
+
+      for (let turn = 1; turn <= maxTurns; turn++) {
+        if (controller.signal.aborted) {
+          throw controller.signal.reason || new DOMException('This operation was aborted', 'AbortError');
+        }
+        // Señal de presupuesto + checkpoint al 70% (reloj o turnos): el
+        // modelo debe cerrar con entrega parcial verificable, no abrir
+        // frentes nuevos hasta morir por timeout total (caso code-04).
+        const elapsedMs = Date.now() - execStartedMs;
+        const budgetFraction = totalCfg.ms > 0
+          ? elapsedMs / totalCfg.ms
+          : (turn - 1) / maxTurns;
+        if (!checkpointSignaled && turn > 1 && budgetFraction >= 0.7) {
+          checkpointSignaled = true;
+          messages.push({
+            role: 'user',
+            content: [
+              `[CHECKPOINT DE PRESUPUESTO] Consumiste ~${Math.round(budgetFraction * 100)}% del presupuesto`,
+              totalCfg.ms > 0 ? `(${Math.round(elapsedMs / 1000)}s de ${Math.round(totalCfg.ms / 1000)}s).` : `(turno ${turn} de ${maxTurns}).`,
+              'No abras frentes nuevos: cerrá con lo hecho, corré la verificación disponible y entregá resultado parcial verificable si no llegás al total.',
+            ].join(' '),
+          });
+          if (typeof request.onStreamEvent === 'function') {
+            request.onStreamEvent({
+              type: 'thought',
+              step_index: turn,
+              thinking: `[CHECKPOINT 70%] presupuesto consumido ~${Math.round(budgetFraction * 100)}%: cierre con entrega parcial verificable.`,
+              tool_calls: [],
+            });
+          }
+        }
+        inferenceTurns += 1;
+        traceState.inferenceTurnsStarted = inferenceTurns;
+        const turnRes = await invokeTurnWithFirstTokenRetry({
+          url,
+          headers,
+          model: requestedModel,
+          messages: compactMessagesWindow(messages),
+          effort: request.effort || null,
+          withTools: enableTools,
+          stepIndex: turn,
+        });
+
+        traceState.inferenceTurnsCompleted += 1;
+        traceState.inFlightUsage = null;
+        totalUsage.input_tokens += turnRes.usageObj.input_tokens;
+        totalUsage.output_tokens += turnRes.usageObj.output_tokens;
+        totalUsage.cache_read_tokens += turnRes.usageObj.cache_read_tokens;
+        totalUsage.cache_write_tokens += turnRes.usageObj.cache_write_tokens;
+        if (turnRes.usageReported) traceState.usageReported = true;
+        finalFinishReason = turnRes.finishReason;
+        if (turnRes.responseModel) traceState.finalModel = turnRes.responseModel;
+
+        const callNames = turnRes.toolCalls.map((tc) => tc.function?.name || 'unknown');
+        if (typeof request.onStreamEvent === 'function' && (turnRes.reasoning || turnRes.text || callNames.length > 0)) {
+          request.onStreamEvent({
+            type: 'thought',
+            step_index: turn,
+            thinking: turnRes.reasoning || (callNames.length ? `Ejecutando tools: ${callNames.join(', ')}` : turnRes.text.slice(0, 320)),
+            tool_calls: callNames,
+            tokens_in: totalUsage.input_tokens,
+            tokens_out: totalUsage.output_tokens,
+            cache_read_tokens: totalUsage.cache_read_tokens,
+          });
+        }
+
+        const turnTrace = buildCurrentTrace();
+        if (typeof request.onStreamEvent === 'function') {
+          request.onStreamEvent({ type: 'inference_trace', step_index: turn, trace: turnTrace });
+        }
+        yield { type: 'inference_trace', trace: turnTrace };
+
+        if (enableTools && turnRes.toolCalls.length > 0) {
+          traceState.phase = TRACE_PHASES.TOOL;
+          messages.push({
+            role: 'assistant',
+            content: turnRes.text || '',
+            tool_calls: turnRes.toolCalls.map((tc, idx) => ({
+              id: tc.id || `call_${turn}_${idx + 1}`,
+              type: 'function',
+              function: {
+                name: tc.function?.name || 'unknown',
+                arguments: typeof tc.function?.arguments === 'string'
+                  ? tc.function.arguments
+                  : JSON.stringify(tc.function?.arguments || {}),
+              },
+            })),
+          });
+
+          for (let idx = 0; idx < turnRes.toolCalls.length; idx++) {
+            const tc = turnRes.toolCalls[idx];
+            const tcId = tc.id || `call_${turn}_${idx + 1}`;
+            const tName = tc.function?.name || 'unknown';
+            const tArgs = typeof tc.function?.arguments === 'string'
+              ? tc.function.arguments
+              : JSON.stringify(tc.function?.arguments ?? {});
+
+            yield { type: 'tool_call', id: tcId, name: tName, argumentsRaw: tArgs };
+            executedToolCount += 1;
+
+            let parsedArgs = {};
+            try { parsedArgs = typeof tArgs === 'string' && tArgs.trim() ? JSON.parse(tArgs) : {}; } catch { /* ignore */ }
+            let previewPath = parsedArgs.path ? String(parsedArgs.path) : null;
+            if (previewPath && request.cwd) {
+              try { previewPath = resolveInsideCwd(request.cwd, previewPath).rel; } catch { /* keep raw */ }
+            }
+            if (typeof request.onStreamEvent === 'function') {
+              request.onStreamEvent({
+                type: 'tool_call',
+                step_index: turn,
+                tool_name: tName,
+                rel_path: previewPath,
+                command: parsedArgs.command ? String(parsedArgs.command).slice(0, 60) : null,
+                tokens_in: totalUsage.input_tokens,
+                tokens_out: totalUsage.output_tokens,
+              });
+            }
+
+            const allowedToolNames = new Set(selectWorkspaceTools(request.taskCategory || request.category).map((t) => t.function.name));
+            const toolStart = Date.now();
+            const result = allowedToolNames.has(tName) ? executeLocalTool(tName, tArgs, {
+              cwd: request.cwd,
+              sandboxEnv: request.sandboxEnv,
+            }) : { ok: false, error: `Tool '${tName}' no permitida para la categoría '${request.taskCategory || request.category || 'sin_categoria'}'. Permitidas: ${[...allowedToolNames].join(', ')}.` };
+            const toolDurationMs = Date.now() - toolStart;
+            let relPath = result.path || previewPath;
+            traceState.toolsExecuted.push({
+              turn_index: turn,
+              name: tName,
+              ok: Boolean(result.ok),
+              rel_path: relPath || null,
+              exit_code: tName === 'run_command' ? result.exit_code : null,
+              duration_ms: toolDurationMs,
+            });
+            if (typeof request.onStreamEvent === 'function') {
+              request.onStreamEvent({
+                type: 'tool_result',
+                step_index: turn,
+                tool_name: tName,
+                rel_path: relPath,
+                ok: Boolean(result.ok),
+                exit_code: tName === 'run_command' ? result.exit_code : undefined,
+                tokens_in: totalUsage.input_tokens,
+                tokens_out: totalUsage.output_tokens,
+              });
+            }
+            toolHistory.push({
+              name: tName,
+              ok: Boolean(result.ok),
+              relPath,
+              searchHasHits: tName === 'search_files' && Array.isArray(result.matches) && result.matches.length > 0,
+              matchedFiles: tName === 'search_files' && Array.isArray(result.matches)
+                ? [...new Set(result.matches.map((m) => m.file).filter(Boolean))]
+                : undefined,
+              command: parsedArgs.command || null,
+              cmdOk: tName === 'run_command' ? Boolean(result.ok) : undefined,
+              cmdSummary: tName === 'run_command'
+                ? `exit=${result.exit_code} ${(result.stderr || result.stdout || '').slice(0, 120)}`
+                : undefined,
+            });
+
+            messages.push({
+              role: 'tool',
+              tool_call_id: tcId,
+              content: JSON.stringify(result),
+            });
+          }
+          continue;
+        }
+
+        if (!enableTools) {
+          for (const tc of turnRes.toolCalls) {
+            yield {
+              type: 'tool_call',
+              id: tc.id || null,
+              name: tc.function?.name || 'unknown',
+              argumentsRaw: typeof tc.function?.arguments === 'string' ? tc.function.arguments : JSON.stringify(tc.function?.arguments ?? {}),
+            };
+          }
+          finalText = turnRes.text;
+          break;
+        }
+
+        finalText = turnRes.text;
+        traceState.phase = TRACE_PHASES.VERIFICATION;
+        lastVerification = verifyCandidateClosure({
+          cwd: request.cwd,
+          prompt: request.prompt,
+          responseText: finalText,
+          toolHistory,
+        });
+        // Verificación obligatoria pre-cierre POR EL HARNESS: corre los
+        // tests él mismo (comando explícito del llamador o descubierto si
+        // hubo mutación). El modelo ya no puede declarar «verificado» con
+        // tests en rojo: el rojo vuelve como issue con la salida real.
+        const mutated = toolHistory.some((h) => h.ok && (h.name === 'edit_file' || h.name === 'write_file'));
+        if (request.harnessVerification !== false && (request.verifyCommand || mutated)) {
+          harnessVerification = runHarnessVerification({
+            cwd: request.cwd,
+            verifyCommand: request.verifyCommand || null,
+            sandboxEnv: request.sandboxEnv,
+            timeoutMs: request.verifyTimeoutMs || 60000,
+          });
+          if (harnessVerification.ran && harnessVerification.ok) {
+            // La evidencia del harness satisface el requisito de comando
+            // de verificación: no exigir además que el modelo lo haya corrido.
+            const remaining = lastVerification.issues.filter((iss) =>
+              !/Falta ejecutar el comando de prueba/.test(iss)
+              && !/último comando de verificación falló/.test(iss));
+            lastVerification = { ok: remaining.length === 0, issues: remaining };
+          }
+          if (harnessVerification.ran && !harnessVerification.ok) {
+            lastVerification = {
+              ok: false,
+              issues: [
+                ...lastVerification.issues,
+                `La verificación del harness FALLÓ: \`${harnessVerification.command}\` exit=${harnessVerification.exit_code}. Salida (cola):\n${harnessVerification.output_tail.slice(-1500)}`,
+              ],
+            };
+          }
+        }
+
+        if (!lastVerification.ok && retriesUsed < maxRetries && turn < maxTurns) {
+          retriesUsed += 1;
+          messages.push({ role: 'assistant', content: finalText });
+          messages.push({
+            role: 'user',
+            content: [
+              `REINTENTO DE VERIFICACIÓN #${retriesUsed}/${maxRetries}: tu respuesta aún NO cumple la verificación del harness:`,
+              ...lastVerification.issues.map((iss) => `- ${iss}`),
+              'Usá las herramientas necesarias ahora, corregí lo faltante y respondé con la evidencia verificada.',
+            ].join('\n'),
+          });
+          if (typeof request.onStreamEvent === 'function') {
+            request.onStreamEvent({
+              type: 'thought',
+              step_index: turn,
+              thinking: `[VERIFICACIÓN RETRY #${retriesUsed}] ${lastVerification.issues.join(' | ')}`,
+              tool_calls: ['verify_closure'],
+              tokens_in: totalUsage.input_tokens,
+              tokens_out: totalUsage.output_tokens,
+              cache_read_tokens: totalUsage.cache_read_tokens,
+            });
+          }
+          continue;
+        }
+        break;
+      }
+
+      traceState.phase = TRACE_PHASES.CLOSURE;
+      if (!lastVerification.ok && harnessVerification?.ran && !harnessVerification.ok) {
+        finalText = `${finalText}\n\n[Verificación del harness: FALLÓ \`${harnessVerification.command}\` exit=${harnessVerification.exit_code} tras ${retriesUsed} reintento(s). La entrega NO está verificada.]`;
+      }
+      if (finalText) yield { type: 'text', text: finalText };
+      yield { type: 'usage', usage: totalUsage };
+      yield {
+        type: 'finish',
+        reason: finalFinishReason,
+        rawStdout: JSON.stringify({
+          model: request.model || traceState.finalModel || null,
+          response: finalText,
+          num_turns: inferenceTurns,
+          tool_calls: executedToolCount,
+          verification_retries: retriesUsed,
+          verification_ok: lastVerification.ok,
+          harness_verification: harnessVerification,
+          budget_checkpoint_signaled: checkpointSignaled,
+          tools_offered: enableTools ? selectWorkspaceTools(request.taskCategory || request.category).map((t) => t.function.name) : [],
+          usage: totalUsage,
+        }),
+      };
+    }
+
+    try {
+      yield* enforceAdapterStreamContract(inner(), { signal: controller.signal });
+    } catch (err) {
+      const abortInfo = extractAbortInfo(controller.signal, err);
+      let finalErr;
+      if (abortInfo.is_abort) {
+        const origin = abortInfo.abort_origin || ABORT_ORIGINS.CALLER_CANCEL;
+        const status = origin === ABORT_ORIGINS.CALLER_CANCEL ? 499 : 504;
+        const msg = abortInfo.message || `Operación abortada (${origin}).`;
+        const trace = buildCurrentTrace({
+          abortOrigin: origin,
+          errorCode: ERROR_CODES.PROVIDER_ABORTED,
+          errorMessage: msg,
+          triggerTimeoutMs: abortInfo.timeout_ms,
+          triggerTimeoutSource: abortInfo.timeout_source,
+        });
+        finalErr = new GatewayError(ERROR_CODES.PROVIDER_ABORTED, msg, {
+          status,
+          retryable: false,
+          detail: {
+            abort_origin: origin,
+            http_status: trace.http_status,
+            timeout_ms: trace.timeout_ms,
+            timeout_source: trace.timeout_source,
+            failure_trace: trace,
+          },
+          cause: err,
+        });
+      } else if (err instanceof GatewayError) {
+        const origin = err.detail?.abort_origin
+          || (traceState.httpStatus ? classifyHttpAbortOrigin(traceState.httpStatus, err.message, providerHost) : ABORT_ORIGINS.NETWORK);
+        const trace = buildCurrentTrace({
+          abortOrigin: origin,
+          errorCode: err.code,
+          errorMessage: err.message,
+        });
+        err.detail = {
+          ...(err.detail || {}),
+          abort_origin: origin,
+          http_status: trace.http_status,
+          failure_trace: trace,
+        };
+        finalErr = err;
+      } else {
+        const msg = redactMotherPromptMarkers(safeErrorMessage(err));
+        const trace = buildCurrentTrace({
+          abortOrigin: ABORT_ORIGINS.NETWORK,
+          errorCode: ERROR_CODES.PROVIDER_SERVER_ERROR,
+          errorMessage: msg,
+        });
+        finalErr = new GatewayError(ERROR_CODES.PROVIDER_SERVER_ERROR, msg, {
+          status: 502,
+          retryable: true,
+          detail: {
+            abort_origin: ABORT_ORIGINS.NETWORK,
+            http_status: trace.http_status,
+            failure_trace: trace,
+          },
+          cause: err,
+        });
+      }
+
+      if (typeof request.onStreamEvent === 'function') {
+        try {
+          request.onStreamEvent({
+            type: 'failure_trace',
+            step_index: traceState.turnIndex,
+            trace: finalErr.detail.failure_trace,
+          });
+        } catch {
+          // non-fatal callback error
+        }
+      }
+      throw finalErr;
+    } finally {
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      signal?.removeEventListener('abort', onOuterAbort);
+      this._activeControllers.delete(taskId);
+    }
+  }
+}
