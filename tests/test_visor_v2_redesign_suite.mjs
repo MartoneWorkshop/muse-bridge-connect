@@ -19,6 +19,13 @@ import {
 } from '../src/visor/live-hub.mjs';
 import { startVisorServer } from '../src/visor/server.mjs';
 import {
+  parseInlineTokens,
+  parseMarkdownAst,
+} from '../src/visor/public/markdown-safe.js';
+import {
+  parseUnifiedDiffLines,
+} from '../src/visor/public/code-viewer.js';
+import {
   MAX_LIVE_FILE_CONTENT_CHARS,
   MAX_LIVE_FILE_DIFF_CHARS,
   buildFileChangeRecord,
@@ -631,6 +638,60 @@ await test('V2-8: Servidor HTTP expone /api/reports*, /api/live/config v2 y DELE
     fs.rmSync(root, { recursive: true, force: true });
     fs.rmSync(outside, { recursive: true, force: true });
   }
+});
+
+await test('V2-9: markdown-safe parsea REPORT.md (headings, listas, tablas GFM, code blocks) y neutraliza XSS/javascript:', () => {
+  const md = [
+    '# Evaluation Harness Report — `live-100`',
+    '',
+    '- **Pass Rate:** `62.5%`',
+    '- **Estado:** Detenida',
+    '',
+    '| task_id | Pass |',
+    '| --- | ---: |',
+    '| <script>alert(1)</script> | 100.0% |',
+    '',
+    '```js',
+    'const x = "<img src=x onerror=alert(1)>";',
+    '```',
+  ].join('\n');
+  const ast = parseMarkdownAst(md);
+  assert.equal(ast[0].type, 'heading');
+  assert.equal(ast[0].level, 1);
+  assert.equal(ast[1].type, 'list');
+  assert.equal(ast[1].items.length, 2);
+  assert.equal(ast[2].type, 'table');
+  assert.deepEqual(ast[2].align, ['left', 'right']);
+  assert.equal(ast[2].rows[0][0], '<script>alert(1)</script>');
+  assert.equal(ast[3].type, 'code_block');
+  assert.ok(ast[3].code.includes('onerror=alert(1)'));
+
+  const inline = parseInlineTokens('ver **bold** `code` [mal](javascript:alert(1)) [data](data:text/html,1) y [ok](https://example.com/a)');
+  assert.ok(inline.some((t) => t.type === 'strong' && t.text === 'bold'));
+  assert.ok(inline.some((t) => t.type === 'code' && t.text === 'code'));
+  assert.ok(!inline.some((t) => t.type === 'link' && /^(javascript|data):/i.test(String(t.href || ''))));
+  assert.ok(inline.some((t) => t.type === 'link' && t.href === 'https://example.com/a'));
+});
+
+await test('V2-10: code-viewer parseUnifiedDiffLines enumera líneas vieja/nueva y preserva contexto/hunks', () => {
+  const diff = [
+    '--- a/src/pricing.js',
+    '+++ b/src/pricing.js',
+    '@@ -10,3 +10,4 @@',
+    ' const a = 1;',
+    '-const b = 2;',
+    '+const b = 3;',
+    '+const c = 4;',
+    ' const d = 5;',
+  ].join('\n');
+  const lines = parseUnifiedDiffLines(diff);
+  assert.equal(lines.filter((l) => l.kind === 'meta').length, 2);
+  assert.equal(lines.filter((l) => l.kind === 'hunk').length, 1);
+  assert.deepEqual(lines.filter((l) => l.kind === 'del').map((l) => l.oldLine), [11]);
+  assert.deepEqual(lines.filter((l) => l.kind === 'add').map((l) => l.newLine), [11, 12]);
+  const lastCtx = lines.filter((l) => l.kind === 'ctx').pop();
+  assert.equal(lastCtx.oldLine, 12);
+  assert.equal(lastCtx.newLine, 13);
 });
 
 process.stdout.write(`\nTOTAL SUITE VISOR V2: ${passed + failed} tests | PASS: ${passed} | FAIL: ${failed}\n`);
