@@ -694,6 +694,44 @@ await test('V2-10: code-viewer parseUnifiedDiffLines enumera líneas vieja/nueva
   assert.equal(lastCtx.newLine, 13);
 });
 
+await test('V2-11: HTML/CSS Enfoque A elimina cuadros grandes, usa <dialog> + tabs + stepper + visor código y sirve todos los módulos JS', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'inagate-v2-ui-'));
+  const hub = new LiveVisorHub({ localModelsFile: path.join(tmpDir, 'local.json') });
+  const srv = await startVisorServer({ host: '127.0.0.1', port: 0, hub, loadOptions: { evalsResultsDir: tmpDir } });
+  try {
+    const html = await (await fetch(`${srv.origin}/`)).text();
+    assert.equal(html.includes('class="local-models-bar"'), false, 'los 3 cuadros grandes permanentes deben desaparecer');
+    assert.ok(html.includes('<dialog id="connections-dialog"'), 'debe existir <dialog id="connections-dialog">');
+    assert.ok(html.includes('<dialog id="delete-report-dialog"'), 'debe existir <dialog id="delete-report-dialog">');
+    assert.ok(html.includes('role="tablist"'), 'debe existir navegación por tabs');
+    assert.ok(html.includes('id="tab-live"') && html.includes('id="tab-reports"'));
+    assert.ok(html.includes('id="engine-select"'), 'debe existir selector unificado engine-select');
+    assert.ok(html.includes('id="process-stepper"'), 'debe existir stepper de proceso');
+    assert.ok(html.includes('id="live-code-viewer"'), 'debe existir visor de código en vivo');
+    assert.ok(html.includes('id="graph-toggle-btn"') || html.includes('<details'));
+    // Contratos VL-3 preservados
+    for (const reqStr of ['harness.martoneworkshop.com', 'Colab T4', 'Qwen3 14B', 'Kaggle 2xT4', 'Qwen3 32B', 'Activar Kaggle 2xT4', 'Correr prueba contra la banca', 'Estado en vivo de la conexión']) {
+      assert.ok(html.includes(reqStr), `HTML debe preservar '${reqStr}'`);
+    }
+
+    const css = await (await fetch(`${srv.origin}/styles.css`)).text();
+    assert.ok(css.includes('dialog:modal'));
+    assert.ok(css.includes('overscroll-behavior: contain'));
+    assert.ok(css.includes('dialog::backdrop'));
+    assert.ok(css.includes('prefers-reduced-motion'));
+    assert.ok(css.includes(':focus-visible'));
+
+    for (const jsFile of ['app.js', 'markdown-safe.js', 'code-viewer.js', 'reports-view.js']) {
+      const r = await fetch(`${srv.origin}/${jsFile}`);
+      assert.equal(r.status, 200, `/${jsFile} debe responder 200`);
+      assert.ok((r.headers.get('content-type') || '').includes('javascript'));
+    }
+  } finally {
+    await srv.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 process.stdout.write(`\nTOTAL SUITE VISOR V2: ${passed + failed} tests | PASS: ${passed} | FAIL: ${failed}\n`);
 if (failed > 0) {
   for (const f of failures) process.stderr.write(`\nFAIL ${f.name}:\n${f.error}\n`);
