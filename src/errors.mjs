@@ -67,9 +67,11 @@ export const ERROR_CODES = Object.freeze({
   ACCOUNT_SWITCH_DENIED: 'ACCOUNT_SWITCH_DENIED',
   AGY_PROFILE_INVALID: 'AGY_PROFILE_INVALID',
 
-  // Compuertas de corrida (prefijo KV inmutable, checkpoint sin colisión)
+  // Compuertas de corrida (prefijo KV inmutable, checkpoint sin colisión, C10-C12)
   KV_PREFIX_MUTATED: 'KV_PREFIX_MUTATED',
   CHECKPOINT_VERIFICATION_COLLISION: 'CHECKPOINT_VERIFICATION_COLLISION',
+  VERIFICATION_BYPASSED: 'VERIFICATION_BYPASSED',
+  SYNTAX_ERROR_ROLLED_BACK: 'SYNTAX_ERROR_ROLLED_BACK',
 });
 
 export class GatewayError extends Error {

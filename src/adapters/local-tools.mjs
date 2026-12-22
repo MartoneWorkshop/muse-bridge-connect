@@ -184,6 +184,112 @@ function buildToolEnv(sandboxEnv = null) {
   return env;
 }
 
+const JS_SYNTAX_EXT_RE = /\.(?:[mc]?js)$/i;
+
+/**
+ * Extrae nombres de símbolos exportados (ESM + CommonJS) para detectar
+ * borrados accidentales de exports preexistentes (Compuerta C11).
+ */
+export function extractJsExports(source = '') {
+  const src = String(source || '');
+  const names = new Set();
+  for (const m of src.matchAll(/\bexport\s+(?:async\s+)?(?:function|class|const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g)) {
+    names.add(m[1]);
+  }
+  for (const m of src.matchAll(/\bexport\s*\{([^}]+)\}/g)) {
+    for (const part of m[1].split(',')) {
+      const cleaned = part.trim().replace(/^type\s+/, '');
+      if (!cleaned) continue;
+      const asMatch = cleaned.match(/\bas\s+([A-Za-z_$][A-Za-z0-9_$]*)$/);
+      const ident = asMatch ? asMatch[1] : cleaned.match(/^([A-Za-z_$][A-Za-z0-9_$]*)/)?.[1];
+      if (ident) names.add(ident);
+    }
+  }
+  for (const m of src.matchAll(/\bexports\.([A-Za-z_$][A-Za-z0-9_$]*)\s*=/g)) {
+    names.add(m[1]);
+  }
+  for (const m of src.matchAll(/\bmodule\.exports\s*=\s*\{([^}]+)\}/g)) {
+    for (const part of m[1].split(',')) {
+      const ident = part.trim().split(':')[0]?.trim();
+      if (ident && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(ident)) names.add(ident);
+    }
+  }
+  return Array.from(names).sort();
+}
+
+/**
+ * Compuerta C11: verifica sintaxis JS con `node --check` en archivos `.js/.mjs/.cjs`.
+ */
+export function checkJsSyntax(absPath) {
+  if (!JS_SYNTAX_EXT_RE.test(String(absPath || ''))) {
+    return { ok: true, skipped: true };
+  }
+  const res = spawnSync(process.execPath, ['--check', absPath], {
+    encoding: 'utf8',
+    timeout: 5000,
+    maxBuffer: 512 * 1024,
+  });
+  if (!res.error && (res.status ?? 1) === 0) {
+    return { ok: true, skipped: false };
+  }
+  const detail = String(res.stderr || res.stdout || res.error?.message || `exit=${res.status}`).trim();
+  return {
+    ok: false,
+    skipped: false,
+    error: detail.length > 600 ? detail.slice(0, 600) : detail,
+  };
+}
+
+function writeAndValidateMutation({ abs, rel, prevContent, nextContent, matchedBy = null }) {
+  fs.mkdirSync(path.dirname(abs), { recursive: true });
+  fs.writeFileSync(abs, nextContent, 'utf8');
+  if (JS_SYNTAX_EXT_RE.test(abs)) {
+    const syn = checkJsSyntax(abs);
+    if (!syn.ok) {
+      // Rollback atómico: jamás dejar un archivo JS roto por edición parcial.
+      if (prevContent !== null && prevContent !== undefined) {
+        fs.writeFileSync(abs, prevContent, 'utf8');
+      } else {
+        try { fs.rmSync(abs, { force: true }); } catch { /* noop */ }
+      }
+      const baseLines = typeof prevContent === 'string' ? prevContent.split('\n') : [];
+      const excerpt = baseLines.length > 0 && baseLines.length <= 140
+        ? baseLines.map((ln, idx) => `${idx + 1}: ${ln}`).join('\n').slice(0, 8000)
+        : undefined;
+      return {
+        ok: false,
+        code: 'SYNTAX_ERROR_ROLLED_BACK',
+        rolled_back: true,
+        path: rel,
+        syntax_error: syn.error,
+        error: `Edición rechazada y revertida en ${rel}: SyntaxError detectado por node --check (${syn.error.slice(0, 280)}). Corregí llaves/bloques huérfanos y reintentá.`,
+        ...(excerpt ? { file_excerpt: excerpt } : {}),
+      };
+    }
+    const prevExports = typeof prevContent === 'string' ? extractJsExports(prevContent) : [];
+    const nextExports = extractJsExports(nextContent);
+    const nextSet = new Set(nextExports);
+    const removedExports = prevExports.filter((sym) => !nextSet.has(sym));
+    return {
+      ok: true,
+      path: rel,
+      bytes: Buffer.byteLength(nextContent, 'utf8'),
+      syntax_checked: true,
+      ...(matchedBy ? { matched_by: matchedBy } : {}),
+      ...(removedExports.length > 0 ? {
+        removed_exports: removedExports,
+        warning: `ATENCIÓN: eliminaste exports preexistentes en ${rel}: ${removedExports.join(', ')}. Si los tests los importan, restauralos antes de cerrar.`,
+      } : {}),
+    };
+  }
+  return {
+    ok: true,
+    path: rel,
+    bytes: Buffer.byteLength(nextContent, 'utf8'),
+    ...(matchedBy ? { matched_by: matchedBy } : {}),
+  };
+}
+
 export function executeLocalTool(name, rawArgs, { cwd, sandboxEnv = null } = {}) {
   if (!cwd || !fs.existsSync(cwd)) {
     return { ok: false, error: `Workspace inexistente: ${cwd}` };
@@ -342,8 +448,13 @@ export function executeLocalTool(name, rawArgs, { cwd, sandboxEnv = null } = {})
               ...fileLines.slice(matchedStart + oldLines.length),
             ];
             const updated = replacedLines.join('\n');
-            fs.writeFileSync(abs, updated, 'utf8');
-            return { ok: true, path: rel, bytes: Buffer.byteLength(updated, 'utf8'), matched_by: 'line_normalized' };
+            return writeAndValidateMutation({
+              abs,
+              rel,
+              prevContent: content,
+              nextContent: updated,
+              matchedBy: 'line_normalized',
+            });
           }
         }
       }
@@ -363,16 +474,26 @@ export function executeLocalTool(name, rawArgs, { cwd, sandboxEnv = null } = {})
         return { ok: false, error: `old_text aparece múltiples veces en ${rel}; incluí más líneas de contexto.` };
       }
       const updated = content.slice(0, firstIdx) + candidateNew + content.slice(firstIdx + candidateOld.length);
-      fs.writeFileSync(abs, updated, 'utf8');
-      return { ok: true, path: rel, bytes: Buffer.byteLength(updated, 'utf8') };
+      return writeAndValidateMutation({
+        abs,
+        rel,
+        prevContent: content,
+        nextContent: updated,
+      });
     }
 
     if (name === 'write_file') {
       const { abs, rel } = resolveInsideCwd(cwd, args.path);
       const content = String(args.content ?? '');
-      fs.mkdirSync(path.dirname(abs), { recursive: true });
-      fs.writeFileSync(abs, content, 'utf8');
-      return { ok: true, path: rel, bytes: Buffer.byteLength(content, 'utf8') };
+      const prevContent = fs.existsSync(abs) && fs.statSync(abs).isFile()
+        ? fs.readFileSync(abs, 'utf8')
+        : null;
+      return writeAndValidateMutation({
+        abs,
+        rel,
+        prevContent,
+        nextContent: content,
+      });
     }
 
     if (name === 'run_command') {

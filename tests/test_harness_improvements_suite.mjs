@@ -18,14 +18,18 @@ import {
   LOCAL_PROVIDER_TIMEOUT_PROFILE,
   assertImmutableMessagePrefix,
   assertNoCheckpointVerificationCollision,
+  assertPreClosureVerificationNotBypassed,
   compactMessagesWindow,
+  computeBudgetProgress,
   formatBoundedToolContent,
   resolveCompatTimeouts,
   shouldSkipVerificationRetry,
 } from '../src/adapters/openai-compat.mjs';
 import { ERROR_CODES } from '../src/errors.mjs';
 import {
+  checkJsSyntax,
   executeLocalTool,
+  extractJsExports,
   runHarnessVerification,
   selectWorkspaceTools,
 } from '../src/adapters/local-tools.mjs';
@@ -584,6 +588,174 @@ await test('HI-14: compuertas C5 (prefijo KV inmutable) y C6 (checkpoint sin col
     }).ok,
     true
   );
+});
+
+await test('HI-15 (C10): presupuesto multi-eje (tokens 100k + turnos) dispara checkpoint por tokens y fuerza cierre sin tools en último turno', async () => {
+  const prog = computeBudgetProgress({
+    elapsedMs: 10_000,
+    totalTimeoutMs: 1_800_000,
+    tokensUsed: 75_000,
+    maxTotalTokens: 100_000,
+    turn: 3,
+    maxTurns: 16,
+  });
+  assert.equal(prog.dominantAxis, 'tokens');
+  assert.equal(prog.tokenFraction, 0.75);
+  assert.equal(shouldSkipVerificationRetry({ elapsedMs: 10_000, totalTimeoutMs: 1_800_000, tokensUsed: 75_000, maxTotalTokens: 100_000, turn: 3, maxTurns: 16 }).reason, 'budget_tokens_70');
+
+  const dir = tmpWorkspace({ 'a.txt': 'dato\n' });
+  const captured = [];
+  let idx = 0;
+  const adapter = new GenericOpenAICompatAdapter({
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    fetchFn: async (_u, init = {}) => {
+      captured.push(JSON.parse(init.body || '{}'));
+      idx += 1;
+      if (idx === 1) {
+        return new Response(JSON.stringify({
+          model: 'qwen3:14b',
+          choices: [{ message: toolCall('read_file', { path: 'a.txt' }, 'c1'), finish_reason: 'tool_calls' }],
+          usage: { prompt_tokens: 68000, completion_tokens: 4000 },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return jsonResponse({ content: 'Cierre parcial por presupuesto de tokens: leí a.txt (dato).' });
+    },
+  });
+  const { raw } = await collect(adapter, {
+    taskId: 'hi-15-tok',
+    model: 'qwen3:14b',
+    prompt: 'Leé `a.txt` y reportá.',
+    cwd: dir,
+    stream: false,
+    taskCategory: 'research',
+    timeoutMs: 1_800_000,
+    maxTotalTokens: 100_000,
+    maxTurns: 16,
+  });
+  assert.equal(raw.budget_checkpoint_signaled, true);
+  assert.equal(raw.budget_checkpoint_axis, 'tokens');
+  assert.equal(raw.max_turns, 16);
+  assert.equal(raw.max_total_tokens, 100_000);
+
+  const capLast = [];
+  const adapterLast = new GenericOpenAICompatAdapter({
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    fetchFn: scriptedFetch([
+      toolCall('list_dir', { path: '.' }, 'c1'),
+      toolCall('read_file', { path: 'a.txt' }, 'c2'),
+      toolCall('list_dir', { path: '.' }, 'c3'),
+      { content: 'Cierre en último turno 4/4: leí a.txt con dato.' },
+    ], capLast),
+  });
+  const resLast = await collect(adapterLast, {
+    taskId: 'hi-15-last',
+    model: 'qwen3:14b',
+    prompt: 'Leé `a.txt`.',
+    cwd: dir,
+    stream: false,
+    taskCategory: 'research',
+    timeoutMs: 1_800_000,
+    maxTurns: 4,
+  });
+  assert.equal(capLast.length, 4);
+  assert.equal(capLast[3].tools, undefined, 'último turno debe deshabilitar tools para evitar EMPTY_RESPONSE');
+  assert.equal(resLast.raw.forced_closure_no_tools, true);
+  assert.ok(resLast.raw.response.includes('Cierre en último turno'));
+});
+
+await test('HI-16 (C11): edit_file/write_file revierte atómicamente SyntaxError en JS y advierte exports borrados', async () => {
+  const originalAudit = [
+    'export function createAuditLog() { return []; }',
+    'export function appendAuditEvent(log, entry) {',
+    '  log.push(entry);',
+    '  return entry;',
+    '}',
+    '',
+  ].join('\n');
+  const originalMig = [
+    'export function isValidPriority(v) { return Number.isInteger(v) && v >= 1 && v <= 5; }',
+    'export function validatePriorityMigration(sql) { return { ok: false }; }',
+    '',
+  ].join('\n');
+  const dir = tmpWorkspace({ 'src/audit.js': originalAudit, 'src/migrations.js': originalMig });
+
+  const badEdit = executeLocalTool('edit_file', {
+    path: 'src/audit.js',
+    old_text: 'export function appendAuditEvent(log, entry) {',
+    new_text: 'export function appendAuditEvent(log, entry) { log.push(entry); return entry; }\nexport function recordDenial() { return 1; }',
+  }, { cwd: dir });
+  assert.equal(badEdit.ok, false);
+  assert.equal(badEdit.code, ERROR_CODES.SYNTAX_ERROR_ROLLED_BACK);
+  assert.equal(badEdit.rolled_back, true);
+  assert.ok(badEdit.syntax_error.includes('Illegal return statement') || badEdit.syntax_error.includes('SyntaxError'));
+  assert.equal(fs.readFileSync(path.join(dir, 'src/audit.js'), 'utf8'), originalAudit, 'rollback atómico debe dejar archivo original intacto');
+  assert.equal(checkJsSyntax(path.join(dir, 'src/audit.js')).ok, true);
+
+  const dropExport = executeLocalTool('edit_file', {
+    path: 'src/migrations.js',
+    old_text: 'export function isValidPriority(v) { return Number.isInteger(v) && v >= 1 && v <= 5; }\nexport function validatePriorityMigration(sql) { return { ok: false }; }',
+    new_text: 'export function validatePriorityMigration(sql) { return { ok: Boolean(sql) }; }',
+  }, { cwd: dir });
+  assert.equal(dropExport.ok, true);
+  assert.equal(dropExport.syntax_checked, true);
+  assert.deepEqual(dropExport.removed_exports, ['isValidPriority']);
+  assert.ok(dropExport.warning.includes('isValidPriority'));
+  assert.deepEqual(extractJsExports(originalMig), ['isValidPriority', 'validatePriorityMigration']);
+
+  const goodEdit = executeLocalTool('edit_file', {
+    path: 'src/audit.js',
+    old_text: '  return entry;\n}',
+    new_text: '  return entry;\n}\nexport function recordDenial(log, x) { return appendAuditEvent(log, x); }',
+  }, { cwd: dir });
+  assert.equal(goodEdit.ok, true);
+  assert.equal(goodEdit.syntax_checked, true);
+  assert.equal(goodEdit.removed_exports, undefined);
+});
+
+await test('HI-17 (C12): C8 fail-closed jamás reporta verification_ok=true sobre texto vacío o sin verificación ejecutada', async () => {
+  assert.throws(
+    () => assertPreClosureVerificationNotBypassed({ enableTools: true, finalText: '', verificationOk: true }),
+    (err) => err.code === ERROR_CODES.VERIFICATION_BYPASSED
+  );
+  assert.throws(
+    () => assertPreClosureVerificationNotBypassed({ enableTools: true, finalText: 'Listo', verificationOk: true, verifyCommand: 'node test.mjs', harnessVerification: null }),
+    (err) => err.code === ERROR_CODES.VERIFICATION_BYPASSED
+  );
+  assert.equal(
+    assertPreClosureVerificationNotBypassed({
+      enableTools: true,
+      finalText: 'Corregido y verificado.',
+      verificationOk: true,
+      verifyCommand: 'node test.mjs',
+      harnessVerification: { ran: true, ok: true },
+    }).ok,
+    true
+  );
+
+  const dir = tmpWorkspace({ 'a.js': 'export const x = 1;\n', 'check.mjs': 'process.exit(1);\n' });
+  const adapter = new GenericOpenAICompatAdapter({
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    fetchFn: scriptedFetch([
+      toolCall('list_dir', { path: '.' }, 'c1'),
+      toolCall('list_dir', { path: '.' }, 'c2'),
+      toolCall('list_dir', { path: '.' }, 'c3'),
+      { content: '' },
+    ]),
+  });
+  const { raw } = await collect(adapter, {
+    taskId: 'hi-17',
+    model: 'qwen3:14b',
+    prompt: 'Corregí `a.js`.',
+    cwd: dir,
+    stream: false,
+    taskCategory: 'code',
+    verifyCommand: 'node check.mjs',
+    maxTurns: 4,
+    timeoutMs: 30000,
+  });
+  assert.equal(raw.verification_ok, false, 'jamás verification_ok=true ante salida vacía / test en rojo');
+  assert.equal(raw.harness_verification?.ran, true);
+  assert.equal(raw.harness_verification?.ok, false);
 });
 
 console.log(`\nHarness improvements suite: ${passed} passed, ${failed} failed`);

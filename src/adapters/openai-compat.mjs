@@ -282,32 +282,109 @@ export function assertImmutableMessagePrefix(prevMessages, nextMessages, { allow
 }
 
 /**
- * Compuerta C6 (checkpoint sin chocar con verificación):
+ * Compuerta C10 (presupuesto multi-eje en corrida: reloj ∪ tokens ∪ turnos):
+ * calcula la fracción consumida más alta entre los tres ejes para que ni
+ * `maxTotalTokens` (100k) ni `maxTurns` pasen inadvertidos bajo techos largos de 30 min.
+ */
+export function computeBudgetProgress({
+  elapsedMs = 0,
+  totalTimeoutMs = 0,
+  tokensUsed = 0,
+  maxTotalTokens = 0,
+  turn = 1,
+  maxTurns = 12,
+} = {}) {
+  const timeFraction = totalTimeoutMs > 0 ? Math.max(0, elapsedMs) / totalTimeoutMs : 0;
+  const tokenFraction = maxTotalTokens > 0 ? Math.max(0, tokensUsed) / maxTotalTokens : 0;
+  const turnFraction = maxTurns > 0 ? Math.max(0, turn - 1) / maxTurns : 0;
+  const peakFraction = Math.max(timeFraction, tokenFraction, turnFraction);
+  let dominantAxis = 'turns';
+  if (tokenFraction > 0 && tokenFraction >= timeFraction && tokenFraction >= turnFraction) {
+    dominantAxis = 'tokens';
+  } else if (timeFraction > 0 && timeFraction >= turnFraction) {
+    dominantAxis = 'clock';
+  }
+  return {
+    timeFraction,
+    tokenFraction,
+    turnFraction,
+    peakFraction,
+    dominantAxis,
+  };
+}
+
+/**
+ * Compuerta C6 + C10 (checkpoint sin chocar con verificación):
  * decide determinísticamente si debe omitirse el reintento de verificación para
- * preservar entrega parcial verificable cuando el checkpoint 70% o reloj bajo están activos.
+ * preservar entrega parcial verificable cuando el checkpoint 70% o cualquiera
+ * de los ejes (reloj, tokens, turnos) están agotados.
  */
 export function shouldSkipVerificationRetry({
   checkpointSignaled = false,
   elapsedMs = 0,
   totalTimeoutMs = 0,
+  tokensUsed = 0,
+  maxTotalTokens = 0,
   turn = 1,
   maxTurns = 12,
 } = {}) {
-  const closeBudgetFraction = totalTimeoutMs > 0
-    ? elapsedMs / totalTimeoutMs
-    : turn / Math.max(1, maxTurns);
+  const progress = computeBudgetProgress({
+    elapsedMs,
+    totalTimeoutMs,
+    tokensUsed,
+    maxTotalTokens,
+    turn,
+    maxTurns,
+  });
+  const closeBudgetFraction = progress.peakFraction;
   const lowClockRemaining = totalTimeoutMs > 0
     && (totalTimeoutMs - elapsedMs) <= Math.min(60_000, totalTimeoutMs * 0.25);
   if (checkpointSignaled) {
-    return { skip: true, reason: 'budget_checkpoint_70', closeBudgetFraction, lowClockRemaining };
+    return { skip: true, reason: 'budget_checkpoint_70', closeBudgetFraction, lowClockRemaining, dominantAxis: progress.dominantAxis };
   }
-  if (closeBudgetFraction >= 0.7) {
-    return { skip: true, reason: 'budget_fraction_70', closeBudgetFraction, lowClockRemaining };
+  if (progress.tokenFraction >= 0.7) {
+    return { skip: true, reason: 'budget_tokens_70', closeBudgetFraction, lowClockRemaining, dominantAxis: 'tokens' };
+  }
+  if (progress.timeFraction >= 0.7) {
+    return { skip: true, reason: 'budget_fraction_70', closeBudgetFraction, lowClockRemaining, dominantAxis: 'clock' };
+  }
+  if (maxTurns > 0 && turn >= maxTurns) {
+    return { skip: true, reason: 'budget_turns_exhausted', closeBudgetFraction, lowClockRemaining, dominantAxis: 'turns' };
   }
   if (lowClockRemaining) {
-    return { skip: true, reason: 'low_clock_remaining', closeBudgetFraction, lowClockRemaining };
+    return { skip: true, reason: 'low_clock_remaining', closeBudgetFraction, lowClockRemaining, dominantAxis: 'clock' };
   }
-  return { skip: false, reason: null, closeBudgetFraction, lowClockRemaining };
+  return { skip: false, reason: null, closeBudgetFraction, lowClockRemaining, dominantAxis: progress.dominantAxis };
+}
+
+/**
+ * Compuerta C12 (C8 fail-closed sin bypass por maxTurns ni EMPTY_RESPONSE):
+ * rechaza cualquier resultado que reporte `verification_ok=true` habiendo salido
+ * con texto vacío o sin ejecutar la verificación del harness cuando había `verifyCommand`.
+ */
+export function assertPreClosureVerificationNotBypassed({
+  enableTools = true,
+  finalText = '',
+  verificationOk = false,
+  harnessVerification = null,
+  verifyCommand = null,
+} = {}) {
+  if (!enableTools) return { ok: true, skipped: true };
+  if (verificationOk === true && String(finalText || '').trim().length === 0) {
+    throw new GatewayError(
+      ERROR_CODES.VERIFICATION_BYPASSED,
+      'Bypass de verificación C8 detectado: verification_ok=true con respuesta final vacía.',
+      { status: 500, detail: { reason: 'empty_final_text' } }
+    );
+  }
+  if (verificationOk === true && verifyCommand && !(harnessVerification && harnessVerification.ran === true && harnessVerification.ok === true)) {
+    throw new GatewayError(
+      ERROR_CODES.VERIFICATION_BYPASSED,
+      `Bypass de verificación C8 detectado: verification_ok=true sin ejecución verde de verifyCommand (${verifyCommand}).`,
+      { status: 500, detail: { reason: 'missing_harness_verification', verify_command: verifyCommand } }
+    );
+  }
+  return { ok: true };
 }
 
 /**
@@ -1455,7 +1532,10 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
         headers['Cache-Control'] = 'no-cache';
       }
       const enableTools = Boolean(request.cwd && request.enableTools !== false);
-      const maxTurns = enableTools ? Math.max(4, Math.min(16, Number(request.maxTurns || 12))) : 1;
+      const maxTurns = enableTools ? Math.max(4, Math.min(20, Number(request.maxTurns || 12))) : 1;
+      const maxTotalTokens = Number.isFinite(Number(request.maxTotalTokens)) && Number(request.maxTotalTokens) > 0
+        ? Math.trunc(Number(request.maxTotalTokens))
+        : 0;
       const maxRetries = enableTools ? Math.max(0, Math.min(3, Number(request.maxVerificationRetries ?? 2))) : 0;
 
       const systemContent = enableTools
@@ -1479,11 +1559,17 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
       let kvPrefixMutations = 0;
       let prevSentMessages = null;
       let checkpointSignaled = false;
+      let checkpointAxis = null;
       let checkpointTurnIndex = null;
       let forcedClosureNoTools = false;
+      let exhaustedMaxTurns = false;
+      let reachedVerification = false;
       let verificationRetrySkippedReason = null;
       let harnessVerification = null;
-      let lastVerification = { ok: true, issues: [] };
+      // Compuerta C12: fail-closed por defecto (jamás ok=true antes de verificar cierre real).
+      let lastVerification = enableTools
+        ? { ok: false, issues: ['sin_verificacion_ejecutada'] }
+        : { ok: true, issues: [] };
       let finalText = '';
       let finalFinishReason = 'stop';
 
@@ -1491,21 +1577,33 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
         if (controller.signal.aborted) {
           throw controller.signal.reason || new DOMException('This operation was aborted', 'AbortError');
         }
-        // Señal de presupuesto + checkpoint al 70% (reloj o turnos): el
-        // modelo debe cerrar con entrega parcial verificable, no abrir
-        // frentes nuevos hasta morir por timeout total (caso code-04).
+        // Compuerta C10: presupuesto multi-eje (reloj ∪ tokens 100k ∪ turnos)
+        // para que ni tokens ni turnos pasen inadvertidos bajo techo de 30 min.
         const elapsedMs = Date.now() - execStartedMs;
-        const budgetFraction = totalCfg.ms > 0
-          ? elapsedMs / totalCfg.ms
-          : (turn - 1) / maxTurns;
+        const tokensUsedSoFar = Number(totalUsage.input_tokens || 0) + Number(totalUsage.output_tokens || 0);
+        const progress = computeBudgetProgress({
+          elapsedMs,
+          totalTimeoutMs: totalCfg.ms,
+          tokensUsed: tokensUsedSoFar,
+          maxTotalTokens,
+          turn,
+          maxTurns,
+        });
+        const budgetFraction = progress.peakFraction;
         if (!checkpointSignaled && turn > 1 && budgetFraction >= 0.7) {
           checkpointSignaled = true;
+          checkpointAxis = progress.dominantAxis;
           checkpointTurnIndex = turn;
+          const axisDetail = checkpointAxis === 'tokens'
+            ? `(${tokensUsedSoFar} de ${maxTotalTokens} tokens).`
+            : (checkpointAxis === 'clock' && totalCfg.ms > 0
+              ? `(${Math.round(elapsedMs / 1000)}s de ${Math.round(totalCfg.ms / 1000)}s).`
+              : `(turno ${turn} de ${maxTurns}).`);
           messages.push({
             role: 'user',
             content: [
               `[CHECKPOINT DE PRESUPUESTO] Consumiste ~${Math.round(budgetFraction * 100)}% del presupuesto`,
-              totalCfg.ms > 0 ? `(${Math.round(elapsedMs / 1000)}s de ${Math.round(totalCfg.ms / 1000)}s).` : `(turno ${turn} de ${maxTurns}).`,
+              axisDetail,
               'No abras frentes nuevos: cerrá con lo hecho, corré la verificación disponible y entregá resultado parcial verificable si no llegás al total.',
             ].join(' '),
           });
@@ -1513,27 +1611,33 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
             request.onStreamEvent({
               type: 'thought',
               step_index: turn,
-              thinking: `[CHECKPOINT 70%] presupuesto consumido ~${Math.round(budgetFraction * 100)}%: cierre con entrega parcial verificable.`,
+              thinking: `[CHECKPOINT 70%:${checkpointAxis}] presupuesto consumido ~${Math.round(budgetFraction * 100)}%: cierre con entrega parcial verificable.`,
               tool_calls: [],
             });
           }
         }
-        // Si tras el checkpoint 70% el modelo sigue en bucle de tools o el reloj llega >=85%,
-        // deshabilitar tools en el turno final para forzar cierre textual verificable antes del timeout.
-        const shouldForceNoToolsClosure = enableTools && checkpointSignaled && !forcedClosureNoTools && (
-          budgetFraction >= 0.85 || (checkpointTurnIndex !== null && turn > checkpointTurnIndex)
+        // Compuerta C10: deshabilitar tools en el último turno (turn === maxTurns) o al llegar >=85%
+        // de cualquier eje / tras ignorar el checkpoint 70%, evitando salir en EMPTY_RESPONSE por continue;.
+        const isFinalTurn = enableTools && turn === maxTurns;
+        const shouldForceNoToolsClosure = enableTools && !forcedClosureNoTools && (
+          isFinalTurn ||
+          (checkpointSignaled && (
+            budgetFraction >= 0.85 || (checkpointTurnIndex !== null && turn > checkpointTurnIndex)
+          ))
         );
         if (shouldForceNoToolsClosure) {
           forcedClosureNoTools = true;
+          const forceReason = isFinalTurn ? `último turno (${turn}/${maxTurns})` : `presupuesto ~${Math.round(budgetFraction * 100)}% (${progress.dominantAxis})`;
+          const forceTag = (!isFinalTurn && progress.dominantAxis === 'clock') ? '[CIERRE FORZADO POR RELOJ]' : '[CIERRE FORZADO POR PRESUPUESTO]';
           messages.push({
             role: 'user',
-            content: '[CIERRE FORZADO POR RELOJ] Queda poco tiempo: herramientas deshabilitadas para este turno final. Respondé AHORA en español con resumen concreto y evidencia verificada de lo hecho y lo pendiente.',
+            content: `${forceTag} Alcanzaste ${forceReason}: herramientas deshabilitadas para este turno final. Respondé AHORA en español con resumen concreto y evidencia verificada de lo hecho y lo pendiente.`,
           });
           if (typeof request.onStreamEvent === 'function') {
             request.onStreamEvent({
               type: 'thought',
               step_index: turn,
-              thinking: `[CIERRE FORZADO] presupuesto ~${Math.round(budgetFraction * 100)}%: tools deshabilitadas en turno final para garantizar respuesta antes del timeout.`,
+              thinking: `[CIERRE FORZADO] ${forceReason}: tools deshabilitadas en turno final para garantizar respuesta antes del límite.`,
               tool_calls: [],
             });
           }
@@ -1592,7 +1696,7 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
         }
         yield { type: 'inference_trace', trace: turnTrace };
 
-        if (enableTools && turnRes.toolCalls.length > 0) {
+        if (enableTools && !forcedClosureNoTools && turnRes.toolCalls.length > 0) {
           traceState.phase = TRACE_PHASES.TOOL;
           messages.push({
             role: 'assistant',
@@ -1765,6 +1869,7 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
         }
 
         finalText = turnRes.text;
+        reachedVerification = true;
         traceState.phase = TRACE_PHASES.VERIFICATION;
         lastVerification = verifyCandidateClosure({
           cwd: request.cwd,
@@ -1809,10 +1914,13 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
         }
 
         const postVerifyElapsedMs = Date.now() - execStartedMs;
+        const postVerifyTokens = Number(totalUsage.input_tokens || 0) + Number(totalUsage.output_tokens || 0);
         const retryDecision = shouldSkipVerificationRetry({
           checkpointSignaled,
           elapsedMs: postVerifyElapsedMs,
           totalTimeoutMs: totalCfg.ms,
+          tokensUsed: postVerifyTokens,
+          maxTotalTokens,
           turn,
           maxTurns,
         });
@@ -1860,6 +1968,33 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
         break;
       }
 
+      // Compuerta C12: si el loop agotó maxTurns sin pasar por verificación (ej. tool_call en turno final),
+      // correr igual la verificación del harness y marcar fail-closed (jamás verification_ok=true sobre vacío).
+      if (enableTools && !reachedVerification) {
+        exhaustedMaxTurns = true;
+        traceState.phase = TRACE_PHASES.VERIFICATION;
+        const mutated = toolHistory.some((h) => h.ok && (h.name === 'edit_file' || h.name === 'write_file'));
+        const candVerif = verifyCandidateClosure({
+          cwd: request.cwd,
+          prompt: request.prompt,
+          responseText: finalText,
+          toolHistory,
+        });
+        const issues = [...(candVerif.issues || []), `Límite de turnos agotado (${maxTurns}) sin respuesta textual final.`];
+        if (request.harnessVerification !== false && (request.verifyCommand || mutated)) {
+          harnessVerification = runHarnessVerification({
+            cwd: request.cwd,
+            verifyCommand: request.verifyCommand || null,
+            sandboxEnv: request.sandboxEnv,
+            timeoutMs: request.verifyTimeoutMs || 60000,
+          });
+          if (harnessVerification.ran && !harnessVerification.ok) {
+            issues.push(`La verificación del harness FALLÓ: \`${harnessVerification.command}\` exit=${harnessVerification.exit_code}.`);
+          }
+        }
+        lastVerification = { ok: false, issues: [...new Set(issues)] };
+      }
+
       traceState.phase = TRACE_PHASES.CLOSURE;
       if (!lastVerification.ok && harnessVerification?.ran && !harnessVerification.ok) {
         finalText = `${finalText}\n\n[Verificación del harness: FALLÓ \`${harnessVerification.command}\` exit=${harnessVerification.exit_code} tras ${retriesUsed} reintento(s)${verificationRetrySkippedReason ? ` (cierre prioritario: ${verificationRetrySkippedReason})` : ''}. La entrega NO está verificada.]`;
@@ -1873,6 +2008,8 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
           model: request.model || traceState.finalModel || null,
           response: finalText,
           num_turns: inferenceTurns,
+          max_turns: maxTurns,
+          max_total_tokens: maxTotalTokens || null,
           tool_calls: executedToolCount,
           verification_retries: retriesUsed,
           verification_retries_after_checkpoint: retriesAfterCheckpoint,
@@ -1881,7 +2018,9 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
           kv_prefix_mutations: kvPrefixMutations,
           harness_verification: harnessVerification,
           budget_checkpoint_signaled: checkpointSignaled,
+          budget_checkpoint_axis: checkpointAxis,
           forced_closure_no_tools: forcedClosureNoTools,
+          exhausted_max_turns: exhaustedMaxTurns,
           keep_alive: effectiveKeepAlive,
           tools_offered: enableTools ? selectWorkspaceTools(request.taskCategory || request.category).map((t) => t.function.name) : [],
           usage: totalUsage,
