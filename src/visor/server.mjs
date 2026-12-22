@@ -10,8 +10,15 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildGraphViewModel, loadRecordedRuns } from './data-loader.mjs';
-import { LiveVisorHub, listAvailableBankTasks } from './live-hub.mjs';
+import { DEFAULT_EVALS_RESULTS_DIR, buildGraphViewModel, loadRecordedRuns } from './data-loader.mjs';
+import { HARNESS_LIMITS, LiveVisorHub, listAvailableBankTasks } from './live-hub.mjs';
+import {
+  deleteReport,
+  getReportDetail,
+  getReportRawMarkdown,
+  getReportTaskTranscript,
+  listReports,
+} from './reports-store.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -88,8 +95,17 @@ function readJsonBody(req, maxBytes = 1024 * 1024) {
   });
 }
 
-export function createVisorApp({ loadOptions = {}, hub = null, getOrigin = () => 'http://127.0.0.1:3010' } = {}) {
+function safeDecodeSegment(raw) {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
+export function createVisorApp({ loadOptions = {}, hub = null, getOrigin = () => 'http://127.0.0.1:3010', reportsDir = null } = {}) {
   const liveHub = hub || new LiveVisorHub();
+  const effectiveReportsDir = reportsDir || loadOptions.evalsResultsDir || DEFAULT_EVALS_RESULTS_DIR;
   const dataset = loadRecordedRuns(loadOptions);
   const runsById = new Map(dataset.runs.map((r) => [r.run_id, r]));
   const availableTasks = listAvailableBankTasks(liveHub.stagingDir);
@@ -98,6 +114,28 @@ export function createVisorApp({ loadOptions = {}, hub = null, getOrigin = () =>
     const method = (req.method || 'GET').toUpperCase();
     const u = new URL(req.url || '/', 'http://127.0.0.1');
     const pathname = u.pathname;
+
+    if (method === 'DELETE') {
+      const delReportMatch = pathname.match(/^\/api\/reports\/([^/]+)$/);
+      if (delReportMatch) {
+        const runId = safeDecodeSegment(delReportMatch[1]);
+        if (!runId) {
+          sendJson(res, 400, { ok: false, error: 'invalid_run_id' });
+          return;
+        }
+        const out = deleteReport(runId, {
+          resultsDir: effectiveReportsDir,
+          activeRunIds: liveHub.getActiveRunIds(),
+        });
+        if (out.ok) {
+          liveHub.notifyReportsUpdated({ action: 'deleted', run_id: runId });
+        }
+        sendJson(res, out.status || (out.ok ? 200 : 400), out);
+        return;
+      }
+      sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
+      return;
+    }
 
     if (method === 'POST') {
       if (pathname === '/api/live/event') {
@@ -112,16 +150,19 @@ export function createVisorApp({ loadOptions = {}, hub = null, getOrigin = () =>
       if (pathname === '/api/live/launch') {
         readJsonBody(req)
           .then((body) => {
-            const launched = body.parallel
+            const tasksSelector = body.tasks || 'all';
+            const launched = (body.parallel || body.engine === 'parallel_14b_32b')
               ? liveHub.launchDualParallel({
                 visorOrigin: getOrigin(),
-                tasksSelector: body.tasks || 'eval-code-01',
+                tasksSelector,
                 mode: body.mode || 'v2_gateway',
                 trials: body.trials || 1,
+                timeoutMs: body.timeout_ms ?? null,
               })
               : liveHub.launchBancaRun({
                 visorOrigin: getOrigin(),
-                tasksSelector: body.tasks || 'eval-code-01',
+                engine: body.engine || null,
+                tasksSelector,
                 modelPolicy: body.model_policy || 'calibrated',
                 model: body.model || 'gemini-4-hydrogen-low',
                 cheapModel: body.cheap_model || 'gemini-4-carbon-low',
@@ -129,6 +170,7 @@ export function createVisorApp({ loadOptions = {}, hub = null, getOrigin = () =>
                 openaiCompatUrl: body.openai_compat_url || null,
                 mode: body.mode || 'v2_gateway',
                 trials: body.trials || 1,
+                timeoutMs: body.timeout_ms ?? null,
               });
             sendJson(res, 202, launched);
           })
@@ -140,9 +182,10 @@ export function createVisorApp({ loadOptions = {}, hub = null, getOrigin = () =>
           .then((body) => {
             const launched = liveHub.launchDualParallel({
               visorOrigin: getOrigin(),
-              tasksSelector: body.tasks || 'eval-code-01',
+              tasksSelector: body.tasks || 'all',
               mode: body.mode || 'v2_gateway',
               trials: body.trials || 1,
+              timeoutMs: body.timeout_ms ?? null,
             });
             sendJson(res, 202, launched);
           })
@@ -211,13 +254,80 @@ export function createVisorApp({ loadOptions = {}, hub = null, getOrigin = () =>
         runtime_bin: liveHub.runtimeBin,
         runtime_available: fs.existsSync(liveHub.runtimeBin),
         staging_available: fs.existsSync(path.join(liveHub.stagingDir, 'evals', 'run-eval.mjs')),
+        default_tasks: 'all',
+        harness_limits: HARNESS_LIMITS,
         tasks: availableTasks,
+        engines: [
+          { id: 'agy_calibrated', label: 'agy · Calibrado (carbon + hydrogen)', kind: 'agy', model: 'gemini-4-hydrogen-low', cheap_model: 'gemini-4-carbon-low', policy: 'calibrated' },
+          { id: 'agy_chico', label: 'agy · Solo chico (gemini-4-carbon-low)', kind: 'agy', model: 'gemini-4-carbon-low', cheap_model: null, policy: 'single' },
+          { id: 'agy_grande', label: 'agy · Solo grande (gemini-4-hydrogen-low)', kind: 'agy', model: 'gemini-4-hydrogen-low', cheap_model: null, policy: 'single' },
+          { id: 'colab_t4', label: 'Colab T4 · Qwen3 14B', kind: 'remote', target: 'colab_t4' },
+          { id: 'kaggle_2xt4', label: 'Kaggle 2xT4 · Qwen3 32B', kind: 'remote', target: 'kaggle_2xt4' },
+          { id: 'parallel_14b_32b', label: 'Paralelo · Colab 14B + Kaggle 32B', kind: 'parallel' },
+        ],
         models: [
           { id: 'calibrated', label: 'Calibrado (chico carbon + grande hydrogen)', model: 'gemini-4-hydrogen-low', cheap_model: 'gemini-4-carbon-low', policy: 'calibrated' },
           { id: 'chico', label: 'Solo modelo chico (gemini-4-carbon-low)', model: 'gemini-4-carbon-low', cheap_model: null, policy: 'single' },
           { id: 'grande', label: 'Solo modelo grande (gemini-4-hydrogen-low)', model: 'gemini-4-hydrogen-low', cheap_model: null, policy: 'single' },
         ],
       });
+      return;
+    }
+
+    if (pathname === '/api/reports') {
+      const reports = listReports({
+        resultsDir: effectiveReportsDir,
+        activeRunIds: liveHub.getActiveRunIds(),
+      });
+      sendJson(res, 200, { ok: true, reports });
+      return;
+    }
+
+    const reportTaskMatch = pathname.match(/^\/api\/reports\/([^/]+)\/tasks\/([^/]+)$/);
+    if (reportTaskMatch) {
+      const runId = safeDecodeSegment(reportTaskMatch[1]);
+      const taskId = safeDecodeSegment(reportTaskMatch[2]);
+      if (!runId || !taskId) {
+        sendJson(res, 400, { ok: false, error: 'invalid_identifier' });
+        return;
+      }
+      const out = getReportTaskTranscript(runId, taskId, { resultsDir: effectiveReportsDir });
+      sendJson(res, out.status || (out.ok ? 200 : 404), out);
+      return;
+    }
+
+    const reportRawMatch = pathname.match(/^\/api\/reports\/([^/]+)\/raw$/);
+    if (reportRawMatch) {
+      const runId = safeDecodeSegment(reportRawMatch[1]);
+      if (!runId) {
+        sendJson(res, 400, { ok: false, error: 'invalid_run_id' });
+        return;
+      }
+      const out = getReportRawMarkdown(runId, { resultsDir: effectiveReportsDir });
+      if (!out.ok) {
+        sendJson(res, out.status || 404, out);
+        return;
+      }
+      const buf = Buffer.from(out.markdown, 'utf8');
+      setSecurityHeaders(res, 'text/markdown; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${out.filename}"`);
+      res.writeHead(200, { 'Content-Length': buf.length });
+      res.end(buf);
+      return;
+    }
+
+    const reportMatch = pathname.match(/^\/api\/reports\/([^/]+)$/);
+    if (reportMatch) {
+      const runId = safeDecodeSegment(reportMatch[1]);
+      if (!runId) {
+        sendJson(res, 400, { ok: false, error: 'invalid_run_id' });
+        return;
+      }
+      const out = getReportDetail(runId, {
+        resultsDir: effectiveReportsDir,
+        activeRunIds: liveHub.getActiveRunIds(),
+      });
+      sendJson(res, out.status || (out.ok ? 200 : 404), out);
       return;
     }
 
@@ -298,7 +408,7 @@ export function createVisorApp({ loadOptions = {}, hub = null, getOrigin = () =>
     }
 
     const safeRel = pathname.replace(/^\/+/, '');
-    if (!safeRel.includes('..') && ['styles.css', 'app.js'].includes(safeRel)) {
+    if (!safeRel.includes('..') && ['styles.css', 'app.js', 'markdown-safe.js', 'code-viewer.js', 'reports-view.js'].includes(safeRel)) {
       sendFile(res, path.join(PUBLIC_DIR, safeRel));
       return;
     }

@@ -17,6 +17,7 @@ import {
   LiveVisorHub,
   PROCESS_PHASES,
 } from '../src/visor/live-hub.mjs';
+import { startVisorServer } from '../src/visor/server.mjs';
 import {
   MAX_LIVE_FILE_CONTENT_CHARS,
   MAX_LIVE_FILE_DIFF_CHARS,
@@ -567,6 +568,69 @@ await test('V2-7: run.aborted registra error visible y stopBancaRun da ventana d
   fakeChild.emit('close', 0);
   await new Promise((r) => setTimeout(r, 90));
   assert.deepEqual(signals, ['SIGTERM'], 'si cerró tras SIGTERM no debe mandar SIGKILL');
+});
+
+await test('V2-8: Servidor HTTP expone /api/reports*, /api/live/config v2 y DELETE emite reports_updated por SSE', async () => {
+  const { root, outside } = createMockReportsFixture();
+  const hub = new LiveVisorHub({ localModelsFile: path.join(root, 'local-models.json') });
+  const srv = await startVisorServer({ host: '127.0.0.1', port: 0, hub, loadOptions: { evalsResultsDir: root } });
+  try {
+    const cfg = await (await fetch(`${srv.origin}/api/live/config`)).json();
+    assert.equal(cfg.default_tasks, 'all');
+    assert.equal(cfg.harness_limits.task_timeout_ms, 1_800_000);
+    assert.equal(cfg.harness_limits.task_budget_max_tokens, 100_000);
+    assert.ok(Array.isArray(cfg.engines) && cfg.engines.length >= 6);
+
+    const listRes = await fetch(`${srv.origin}/api/reports`);
+    assert.equal(listRes.status, 200);
+    const listJson = await listRes.json();
+    assert.equal(listJson.ok, true);
+    assert.equal(listJson.reports.length, 4);
+    assert.equal(listJson.reports.find((r) => r.run_id === 'baseline-v0').protected, true);
+
+    const detRes = await fetch(`${srv.origin}/api/reports/live-100`);
+    assert.equal(detRes.status, 200);
+    const detJson = await detRes.json();
+    assert.equal(detJson.ok, true);
+    assert.equal(detJson.report.meta.run_id, 'live-100');
+    assert.equal(detJson.report.files_summary.length, 1);
+
+    const trRes = await fetch(`${srv.origin}/api/reports/live-100/tasks/eval-code-01`);
+    assert.equal(trRes.status, 200);
+    const trJson = await trRes.json();
+    assert.equal(trJson.ok, true);
+    assert.equal(trJson.transcript.file_changes.length, 1);
+
+    const rawRes = await fetch(`${srv.origin}/api/reports/live-100/raw`);
+    assert.equal(rawRes.status, 200);
+    assert.ok((rawRes.headers.get('content-type') || '').includes('text/markdown'));
+    const rawMd = await rawRes.text();
+    assert.ok(rawMd.includes('live-100'));
+
+    assert.equal((await fetch(`${srv.origin}/api/reports/baseline-v0`, { method: 'DELETE' })).status, 403);
+    assert.equal((await fetch(`${srv.origin}/api/reports/..%2Fetc`, { method: 'DELETE' })).status, 400);
+
+    // Conectar SSE y verificar que DELETE emite reports_updated
+    const ac = new AbortController();
+    const sseRes = await fetch(`${srv.origin}/api/live/stream`, { signal: ac.signal });
+    const reader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+    await reader.read(); // snapshot inicial
+
+    const delRes = await fetch(`${srv.origin}/api/reports/live-100`, { method: 'DELETE' });
+    assert.equal(delRes.status, 200);
+    const delJson = await delRes.json();
+    assert.equal(delJson.deleted, 'live-100');
+
+    const nextChunk = await reader.read();
+    const sseText = decoder.decode(nextChunk.value || new Uint8Array());
+    assert.ok(sseText.includes('event: reports_updated'), `esperaba reports_updated en SSE, recibido: ${sseText.slice(0, 120)}`);
+    ac.abort();
+  } finally {
+    await srv.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
 });
 
 process.stdout.write(`\nTOTAL SUITE VISOR V2: ${passed + failed} tests | PASS: ${passed} | FAIL: ${failed}\n`);
