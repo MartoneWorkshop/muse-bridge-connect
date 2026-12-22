@@ -25,7 +25,10 @@ export const STALL_THRESHOLD_MS = Number(process.env.INAGATE_VISOR_STALL_MS || 4
 export const FIRST_TOKEN_STALL_MS = Number(process.env.INAGATE_VISOR_FIRST_TOKEN_STALL_MS || 90_000);
 export const DEFAULT_COLAB_T4_URL = process.env.INAGATE_COLAB_T4_URL || process.env.INAGATE_OPENAI_COMPAT_URL || '';
 export const DEFAULT_KAGGLE_2XT4_URL = process.env.INAGATE_KAGGLE_2XT4_URL || '';
-const buildCompatSnippet = (modelId) => `!curl -fsSL https://ollama.com/install.sh | sh && curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared && (OLLAMA_HOST=0.0.0.0:11434 OLLAMA_ORIGINS="*" nohup ollama serve >/tmp/ollama.log 2>&1 &) && for i in $(seq 1 15); do curl -sf http://127.0.0.1:11434/api/tags >/dev/null && break; sleep 1; done && ollama pull ${modelId} && cloudflared tunnel --url http://127.0.0.1:11434 --http-host-header="localhost:11434"`;
+export const LOCAL_OLLAMA_CONTEXT_LENGTH = 16384;
+export const LOCAL_OLLAMA_KEEP_ALIVE = '30m';
+const buildCompatSnippet = (modelId, numCtx = LOCAL_OLLAMA_CONTEXT_LENGTH, keepAlive = LOCAL_OLLAMA_KEEP_ALIVE) =>
+  `!curl -fsSL https://ollama.com/install.sh | sh && curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared && (OLLAMA_HOST=0.0.0.0:11434 OLLAMA_ORIGINS="*" OLLAMA_CONTEXT_LENGTH=${numCtx} OLLAMA_KEEP_ALIVE=${keepAlive} OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 nohup ollama serve >/tmp/ollama.log 2>&1 &) && for i in $(seq 1 15); do curl -sf http://127.0.0.1:11434/api/tags >/dev/null && break; sleep 1; done && ollama pull ${modelId} && curl -sf http://127.0.0.1:11434/api/generate -d '{"model":"${modelId}","prompt":"","keep_alive":"${keepAlive}"}' >/dev/null && curl -sf http://127.0.0.1:11434/api/ps && cloudflared tunnel --url http://127.0.0.1:11434 --http-host-header="localhost:11434"`;
 export const COLAB_T4_SNIPPET = buildCompatSnippet('qwen3:14b');
 export const KAGGLE_2XT4_SNIPPET = buildCompatSnippet('qwen3:32b');
 // Pensamiento acumulado append-only: nunca ventana deslizante (slice(-N))

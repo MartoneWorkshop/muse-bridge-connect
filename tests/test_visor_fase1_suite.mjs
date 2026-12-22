@@ -1001,7 +1001,7 @@ try {
   // cleanup
 }
 
-await test('VL-13: reintento 524 con effort low + recomendaciones con estado (ninguna ignorada)', async () => {
+await test('VL-13: reintento 524 sin alterar reasoning_effort + recomendaciones con estado (ninguna ignorada)', async () => {
     const { GenericOpenAICompatAdapter, RETRYABLE_TUNNEL_STATUS } = await import('../src/adapters/openai-compat.mjs');
     assert.ok(RETRYABLE_TUNNEL_STATUS.has(524) && !RETRYABLE_TUNNEL_STATUS.has(530));
     const bodies = [];
@@ -1015,10 +1015,10 @@ await test('VL-13: reintento 524 con effort low + recomendaciones con estado (ni
       }});
       return new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
     };
-    const adapter = new GenericOpenAICompatAdapter({ fetchFn: mockFetch, baseUrl: 'https://mock-kaggle.trycloudflare.com/v1' });
+    const adapter = new GenericOpenAICompatAdapter({ fetchFn: mockFetch, baseUrl: 'https://mock-kaggle.trycloudflare.com/v1', retryDelayMs: 5 });
     for await (const _e of adapter.execute({ model: 'qwen3:32b', prompt: 'test', maxTurns: 1 })) {}
     assert.equal(calls, 2, '524 debe reintentar una vez');
-    assert.equal(bodies[1].reasoning_effort, 'low');
+    assert.equal(bodies[1].reasoning_effort, undefined, 'retry 524 no debe inyectar reasoning_effort=low/none');
 
     const hub = new LiveVisorHub({});
     hub.ingestEvent({ type: 'run.started', run_id: 'vl13', tasks_total: 1, model: 'qwen3:32b' });

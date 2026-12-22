@@ -13,13 +13,21 @@ import path from 'node:path';
 
 import {
   GenericOpenAICompatAdapter,
+  LOCAL_PROVIDER_KEEP_ALIVE,
+  LOCAL_PROVIDER_REQUIRED_NUM_CTX,
   LOCAL_PROVIDER_TIMEOUT_PROFILE,
+  compactMessagesWindow,
+  formatBoundedToolContent,
   resolveCompatTimeouts,
 } from '../src/adapters/openai-compat.mjs';
 import {
   runHarnessVerification,
   selectWorkspaceTools,
 } from '../src/adapters/local-tools.mjs';
+import {
+  COLAB_T4_SNIPPET,
+  KAGGLE_2XT4_SNIPPET,
+} from '../src/visor/live-hub.mjs';
 
 let passed = 0;
 let failed = 0;
@@ -246,25 +254,228 @@ await test('HI-7: checkpoint de presupuesto al 70% inyecta cierre parcial', asyn
   assert.deepEqual(raw.tools_offered, ['list_dir', 'read_file', 'search_files']);
 });
 
-await test('HI-8: warmUp pega 1 token y reporta evidencia sin lanzar', async () => {
-  let body = null;
-  const adapter = new GenericOpenAICompatAdapter({
-    baseUrl: 'http://127.0.0.1:11434/v1',
-    fetchFn: async (_url, init = {}) => {
-      body = JSON.parse(init.body);
-      return new Response('{}', { status: 200 });
+await test('HI-8: warmUp resiliente (Ollama /api/ps ya cargado, /api/generate+524+polling /api/ps, fallback stream=true nunca stream=false)', async () => {
+  // 8a. Ollama ya cargado en /api/ps -> 1 sola llamada, retorna context_length real
+  const callsLoaded = [];
+  const adapterLoaded = new GenericOpenAICompatAdapter({
+    baseUrl: 'https://demo.trycloudflare.com/v1',
+    fetchFn: async (url) => {
+      callsLoaded.push(String(url));
+      assert.equal(String(url), 'https://demo.trycloudflare.com/api/ps');
+      return new Response(JSON.stringify({
+        models: [{ name: 'qwen3:14b', context_length: 16384, size_vram: 10500000000 }],
+      }), { status: 200 });
     },
   });
-  const res = await adapter.warmUp({ model: 'qwen3:14b' });
-  assert.equal(res.ok, true);
-  assert.equal(body.max_tokens, 1);
-  assert.equal(body.model, 'qwen3:14b');
+  const resLoaded = await adapterLoaded.warmUp({ model: 'qwen3:14b' });
+  assert.equal(resLoaded.ok, true);
+  assert.equal(resLoaded.strategy, 'ollama_ps_already_loaded');
+  assert.equal(resLoaded.context_length, 16384);
+  assert.equal(callsLoaded.length, 1);
+
+  // 8b. Ollama frío + /api/generate da 524 -> sobrevive haciendo polling a /api/ps sin fallar 524
+  let psCount = 0;
+  let generateBody = null;
+  const adapterPoll = new GenericOpenAICompatAdapter({
+    baseUrl: 'https://demo.trycloudflare.com/v1',
+    fetchFn: async (url, init = {}) => {
+      const u = String(url);
+      if (u.endsWith('/api/ps')) {
+        psCount += 1;
+        const models = psCount >= 3 ? [{ name: 'qwen3:14b', context_length: 16384 }] : [];
+        return new Response(JSON.stringify({ models }), { status: 200 });
+      }
+      if (u.endsWith('/api/generate')) {
+        generateBody = JSON.parse(init.body || '{}');
+        return new Response('<html><title>524: A timeout occurred</title></html>', { status: 524 });
+      }
+      throw new Error(`URL inesperada: ${u}`);
+    },
+  });
+  const resPoll = await adapterPoll.warmUp({ model: 'qwen3:14b', pollIntervalMs: 10, timeoutMs: 5000 });
+  assert.equal(resPoll.ok, true);
+  assert.equal(resPoll.strategy, 'ollama_ps_poll_after_preload');
+  assert.equal(resPoll.preload_timed_out, true);
+  assert.equal(resPoll.context_length, 16384);
+  assert.equal(generateBody.prompt, '');
+  assert.equal(generateBody.keep_alive, LOCAL_PROVIDER_KEEP_ALIVE);
+
+  // 8c. Backend no-Ollama (/api/ps 404) -> fallback /chat/completions con stream=true (nunca stream=false) y sin reasoning_effort
+  let compatBody = null;
+  const adapterCompat = new GenericOpenAICompatAdapter({
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    fetchFn: async (url, init = {}) => {
+      if (String(url).endsWith('/api/ps')) return new Response('not found', { status: 404 });
+      compatBody = JSON.parse(init.body || '{}');
+      return new Response('data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n', {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+    },
+  });
+  const resCompat = await adapterCompat.warmUp({ model: 'qwen3:14b' });
+  assert.equal(resCompat.ok, true);
+  assert.equal(resCompat.strategy, 'compat_stream_ping');
+  assert.equal(compatBody.stream, true, 'warm-up jamás debe mandar stream:false');
+  assert.equal(compatBody.max_tokens, 1);
+  assert.equal(compatBody.reasoning_effort, undefined, 'no inyectar reasoning_effort');
+
+  // 8d. Error de red no lanza
   const failing = new GenericOpenAICompatAdapter({
     baseUrl: 'http://127.0.0.1:11434/v1',
     fetchFn: async () => { throw new Error('túnel caído'); },
   });
-  const res2 = await failing.warmUp({ model: 'qwen3:14b' });
-  assert.equal(res2.ok, false);
+  const resFail = await failing.warmUp({ model: 'qwen3:14b' });
+  assert.equal(resFail.ok, false);
+});
+
+await test('HI-9: snippet Colab/Kaggle exige OLLAMA_CONTEXT_LENGTH=16384, keep_alive 30m y precarga antes del túnel; payload local manda keep_alive y nunca inyecta reasoning_effort en 524', async () => {
+  for (const snippet of [COLAB_T4_SNIPPET, KAGGLE_2XT4_SNIPPET]) {
+    assert.ok(snippet.includes(`OLLAMA_CONTEXT_LENGTH=${LOCAL_PROVIDER_REQUIRED_NUM_CTX}`));
+    assert.ok(snippet.includes(`OLLAMA_KEEP_ALIVE=${LOCAL_PROVIDER_KEEP_ALIVE}`));
+    assert.ok(snippet.includes('OLLAMA_FLASH_ATTENTION=1'));
+    assert.ok(snippet.includes('OLLAMA_KV_CACHE_TYPE=q8_0'));
+    assert.ok(snippet.includes('/api/generate'), 'precarga local en Colab');
+    assert.ok(snippet.indexOf('/api/generate') < snippet.indexOf('cloudflared tunnel'), 'precarga debe ocurrir ANTES de cloudflared tunnel');
+  }
+
+  const payloads = [];
+  let attempt = 0;
+  const adapter = new GenericOpenAICompatAdapter({
+    baseUrl: 'https://demo.trycloudflare.com/v1',
+    retryDelayMs: 5,
+    fetchFn: async (_url, init = {}) => {
+      payloads.push(JSON.parse(init.body || '{}'));
+      attempt += 1;
+      if (attempt === 1) return new Response('524', { status: 524 });
+      return jsonResponse({ content: 'Respuesta verificada sin tocar reasoning_effort.' });
+    },
+  });
+  const { raw } = await collect(adapter, {
+    taskId: 'hi-9',
+    model: 'qwen3:14b',
+    prompt: 'Respondé breve.',
+    localProfile: true,
+    stream: false,
+    timeoutMs: 10000,
+  });
+  assert.equal(payloads.length, 2);
+  assert.equal(payloads[0].keep_alive, '30m');
+  assert.equal(payloads[1].keep_alive, '30m');
+  assert.equal(payloads[0].reasoning_effort, undefined);
+  assert.equal(payloads[1].reasoning_effort, undefined, 'retry 524 NO debe inyectar reasoning_effort=low/none');
+  assert.equal(raw.keep_alive, '30m');
+});
+
+await test('HI-10: compactMessagesWindow preserva 100% el prefijo histórico (KV cache) y ante desborde recorta cola sin mutar prefijo', async () => {
+  // Simulación multi-turno (10 turnos) con tools > 800c: prefijo debe permanecer byte-a-byte idéntico
+  const history = [
+    { role: 'system', content: 'S'.repeat(1700) },
+    { role: 'user', content: 'U'.repeat(3000) },
+  ];
+  let prevSerialized = null;
+  let prefixMutations = 0;
+  for (let turn = 1; turn <= 10; turn++) {
+    const out = compactMessagesWindow(history);
+    const curPrefix = JSON.stringify(out.slice(0, prevSerialized ? history.length - 2 : out.length));
+    if (prevSerialized !== null && curPrefix !== prevSerialized) {
+      prefixMutations += 1;
+    }
+    prevSerialized = JSON.stringify(out);
+    history.push({
+      role: 'assistant',
+      content: '',
+      tool_calls: [{ id: `c_${turn}`, type: 'function', function: { name: 'read_file', arguments: `{"path":"src/f${turn}.js"}` } }],
+    });
+    history.push({
+      role: 'tool',
+      tool_call_id: `c_${turn}`,
+      content: formatBoundedToolContent({ ok: true, content: `L_${turn}_` + 'x'.repeat(1800) }),
+    });
+  }
+  assert.equal(prefixMutations, 0, 'cero mutaciones de prefijo histórico en 10 turnos dentro de 16k ctx');
+
+  // Desborde por cola nueva gigante: recorta SOLO último mensaje tool, preservando prefijo [0..N-2] intacto
+  const baseMsgs = [
+    { role: 'system', content: 'S'.repeat(1000) },
+    { role: 'user', content: 'U'.repeat(1000) },
+    { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'c1', content: 'A'.repeat(1500) },
+    { role: 'assistant', content: '', tool_calls: [{ id: 'c2', type: 'function', function: { name: 'read_file', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'c2', content: 'B'.repeat(4000) },
+  ];
+  const compactedTail = compactMessagesWindow(baseMsgs, { maxContextChars: 5000 });
+  assert.deepEqual(compactedTail.slice(0, 5), baseMsgs.slice(0, 5), 'prefijo [0..4] queda intacto para KV hit');
+  assert.ok(compactedTail[5].content.includes('[cola_compactada_kv]'));
+
+  // Integración con adapter: en ejecución de 5 tool calls (>6 mensajes con tool >800c), el mensaje tool #1 NO se reescribe
+  const dir = tmpWorkspace({ 'big.js': '// ' + 'z'.repeat(1400) + '\nexport const x = 1;\n' });
+  const captured = [];
+  const adapter = new GenericOpenAICompatAdapter({
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    fetchFn: scriptedFetch([
+      toolCall('read_file', { path: 'big.js' }, 'c1'),
+      toolCall('list_dir', { path: '.' }, 'c2'),
+      toolCall('list_dir', { path: '.' }, 'c3'),
+      toolCall('list_dir', { path: '.' }, 'c4'),
+      { content: 'Leí big.js y verifiqué el contenido completo del archivo.' },
+    ], captured),
+  });
+  await collect(adapter, {
+    taskId: 'hi-10',
+    model: 'qwen3:14b',
+    prompt: 'Leé `big.js` y reportá.',
+    cwd: dir,
+    stream: false,
+    taskCategory: 'research',
+    timeoutMs: 30000,
+  });
+  assert.equal(captured.length, 5);
+  assert.deepEqual(captured[4].messages.slice(0, 4), captured[1].messages.slice(0, 4), 'tool #1 de >1400c no debe mutar al crecer el historial');
+});
+
+await test('HI-11: checkpoint 70% no choca con verificación retry — prioriza cierre verificable sin quemar reloj', async () => {
+  const dir = tmpWorkspace({
+    'src/value.js': 'export const value = 1;\n',
+    'check.mjs': 'console.error("fail"); process.exit(1);\n',
+  });
+  const captured = [];
+  const thoughts = [];
+  const steps = [
+    async () => {
+      await new Promise((r) => setTimeout(r, 1450));
+      return jsonResponse(toolCall('read_file', { path: 'src/value.js' }));
+    },
+    { content: 'Entrega parcial verificable: leí src/value.js (value=1), presupuesto al 73%, cierro sin abrir frentes.' },
+    // Si disparara retry entraría acá y fallaría la aserción de captured.length === 2
+    { content: 'NO DEBERIA EJECUTARSE' },
+  ];
+  const adapter = new GenericOpenAICompatAdapter({
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    fetchFn: scriptedFetch(steps, captured),
+  });
+  const { events, raw } = await collect(adapter, {
+    taskId: 'hi-11',
+    model: 'qwen3:14b',
+    prompt: 'Corregí `src/value.js` para que value sea 2.',
+    cwd: dir,
+    stream: false,
+    taskCategory: 'code',
+    verifyCommand: 'node check.mjs',
+    maxVerificationRetries: 2,
+    timeoutMs: 2000,
+    onStreamEvent: (ev) => { if (ev.type === 'thought') thoughts.push(ev.thinking); },
+  });
+  assert.equal(captured.length, 2, 'NO debe lanzar turno 3 de retry tras checkpoint 70%');
+  assert.equal(raw.budget_checkpoint_signaled, true);
+  assert.equal(raw.verification_retries, 0);
+  assert.equal(raw.verification_retry_skipped_reason, 'budget_checkpoint_70');
+  assert.equal(raw.harness_verification.ran, true);
+  assert.equal(raw.harness_verification.ok, false);
+  const text = events.filter((e) => e.type === 'text').map((e) => e.text).join('\n');
+  assert.ok(text.includes('Entrega parcial verificable'), 'preserva respuesta parcial del modelo');
+  assert.ok(text.includes('cierre prioritario: budget_checkpoint_70'), 'marca cierre prioritario honesto');
+  assert.ok(thoughts.some((t) => t.includes('CIERRE PRIORITARIO')));
 });
 
 console.log(`\nHarness improvements suite: ${passed} passed, ${failed} failed`);

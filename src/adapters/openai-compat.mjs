@@ -59,6 +59,147 @@ export const LOCAL_PROVIDER_TIMEOUT_PROFILE = Object.freeze({
   idleMs: 120_000,
 });
 
+export const LOCAL_PROVIDER_REQUIRED_NUM_CTX = 16384;
+export const LOCAL_PROVIDER_KEEP_ALIVE = '30m';
+export const MAX_TOOL_MESSAGE_CHARS = 10_000;
+export const DEFAULT_MAX_CONTEXT_CHARS = 44_000;
+
+export function deriveOllamaOrigin(baseUrl) {
+  const clean = String(baseUrl || 'http://127.0.0.1:11434/v1').replace(/\/+$/, '');
+  return clean.replace(/\/v1$/i, '');
+}
+
+function matchOllamaPsModel(models, targetModel) {
+  if (!Array.isArray(models) || !targetModel) return null;
+  const norm = String(targetModel).trim().toLowerCase();
+  const withLatest = norm.includes(':') ? norm : `${norm}:latest`;
+  for (const m of models) {
+    const n1 = String(m?.name || '').trim().toLowerCase();
+    const n2 = String(m?.model || '').trim().toLowerCase();
+    if (n1 === norm || n2 === norm || n1 === withLatest || n2 === withLatest) {
+      const ctx = Number(m?.context_length);
+      return {
+        name: m?.name || m?.model || targetModel,
+        context_length: Number.isFinite(ctx) && ctx > 0 ? Math.trunc(ctx) : null,
+        size_vram: Number.isFinite(Number(m?.size_vram)) ? Number(m.size_vram) : null,
+        expires_at: m?.expires_at || null,
+      };
+    }
+  }
+  return null;
+}
+
+export async function probeOllamaPs({
+  baseUrl,
+  model = null,
+  timeoutMs = 8000,
+  fetchFn = globalThis.fetch,
+  headers = {},
+} = {}) {
+  const origin = deriveOllamaOrigin(baseUrl);
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), Math.max(200, Number(timeoutMs) || 8000));
+  timer.unref?.();
+  try {
+    const res = await fetchFn(`${origin}/api/ps`, {
+      method: 'GET',
+      headers,
+      signal: ac.signal,
+    });
+    if (res.status === 530) {
+      await res.text().catch(() => '');
+      return { isOllama: null, status: 530, tunnelDown: true, models: [], match: null, error: 'HTTP 530: túnel/origen caído' };
+    }
+    if (res.status === 404 || res.status === 405) {
+      await res.text().catch(() => '');
+      return { isOllama: false, status: res.status, tunnelDown: false, models: [], match: null };
+    }
+    const raw = await res.text().catch(() => '');
+    if (!res.ok) {
+      return { isOllama: null, status: res.status, tunnelDown: false, models: [], match: null, error: summarizeHttpErrorBody(res.status, raw) };
+    }
+    let parsed = null;
+    try { parsed = JSON.parse(raw); } catch { parsed = null; }
+    if (!parsed || !Array.isArray(parsed.models)) {
+      return { isOllama: false, status: res.status, tunnelDown: false, models: [], match: null };
+    }
+    return {
+      isOllama: true,
+      status: res.status,
+      tunnelDown: false,
+      models: parsed.models,
+      match: model ? matchOllamaPsModel(parsed.models, model) : null,
+    };
+  } catch (err) {
+    return { isOllama: null, status: null, tunnelDown: false, models: [], match: null, error: safeErrorMessage(err) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function formatBoundedToolContent(result, maxChars = MAX_TOOL_MESSAGE_CHARS) {
+  const serialized = typeof result === 'string' ? result : JSON.stringify(result);
+  if (serialized.length <= maxChars) return serialized;
+  const suffix = '...[recortado_al_ingresar]';
+  return `${serialized.slice(0, Math.max(0, maxChars - suffix.length))}${suffix}`;
+}
+
+/**
+ * Preservación estricta del prefijo KV cache (fix P0 latencia 14B):
+ *  - Nunca mutar retrospectivamente mensajes históricos `role=tool` en régimen
+ *    normal: cada cambio en `msgs[0..N-2]` invalida el prefijo KV en llama.cpp
+ *    y fuerza re-prefill completo (+6-8s/turno).
+ *  - Si el total entra en `maxContextChars`, devuelve `msgs` intacto.
+ *  - Ante desborde real, primero recorta SOLO la cola recién agregada (no cacheada)
+ *    manteniendo intacto `[0..N-2]`; solo como último recurso inserta un resumen
+ *    intermedio preservando siempre `headCount` (system + consigna inicial).
+ */
+export function compactMessagesWindow(msgs, { maxContextChars = DEFAULT_MAX_CONTEXT_CHARS, headCount = 2 } = {}) {
+  if (!Array.isArray(msgs) || msgs.length === 0) return msgs;
+  const measureMsg = (m) => {
+    let n = typeof m?.content === 'string' ? m.content.length : 0;
+    if (Array.isArray(m?.tool_calls)) {
+      for (const tc of m.tool_calls) {
+        n += String(tc?.function?.name || '').length + String(tc?.function?.arguments || '').length;
+      }
+    }
+    return n;
+  };
+  const totalChars = msgs.reduce((sum, m) => sum + measureMsg(m), 0);
+  if (totalChars <= maxContextChars) return msgs;
+
+  const lastIdx = msgs.length - 1;
+  if (lastIdx >= headCount && msgs[lastIdx]?.role === 'tool' && typeof msgs[lastIdx].content === 'string') {
+    const prefixChars = totalChars - msgs[lastIdx].content.length;
+    const budgetForTail = Math.max(800, maxContextChars - prefixChars);
+    if (msgs[lastIdx].content.length > budgetForTail) {
+      const suffix = '...[cola_compactada_kv]';
+      const trimmed = `${msgs[lastIdx].content.slice(0, Math.max(0, budgetForTail - suffix.length))}${suffix}`;
+      if (prefixChars + trimmed.length <= maxContextChars) {
+        return msgs.slice(0, lastIdx).concat([{ ...msgs[lastIdx], content: trimmed }]);
+      }
+    }
+  }
+
+  const keepHead = Math.min(headCount, msgs.length);
+  const keepTailCount = Math.min(4, Math.max(1, msgs.length - keepHead));
+  const tailStart = msgs.length - keepTailCount;
+  if (tailStart <= keepHead) return msgs;
+  const dropped = msgs.slice(keepHead, tailStart);
+  const droppedTools = dropped
+    .filter((m) => m.role === 'assistant' && Array.isArray(m.tool_calls))
+    .flatMap((m) => m.tool_calls.map((tc) => tc.function?.name).filter(Boolean));
+  const summaryMsg = {
+    role: 'user',
+    content: `[RESUMEN DE CONTEXTO] Se compactaron ${dropped.length} mensajes intermedios para respetar el límite de contexto (tools previas: ${droppedTools.length ? [...new Set(droppedTools)].join(', ') : 'ninguna'}). Continuá desde el estado actual sin reabrir pasos completados.`,
+  };
+  return [
+    ...msgs.slice(0, keepHead),
+    summaryMsg,
+    ...msgs.slice(tailStart),
+  ];
+}
+
 export const DEFAULT_OPENAI_COMPAT_TIMEOUTS = Object.freeze({
   totalMs: Number(process.env.INAGATE_OPENAI_COMPAT_TIMEOUT_MS || DEFAULT_ADAPTER_TIMEOUTS.TOTAL_MS),
   firstTokenMs: Number(process.env.INAGATE_FIRST_TOKEN_TIMEOUT_MS || DEFAULT_ADAPTER_TIMEOUTS.FIRST_TOKEN_MS),
@@ -326,32 +467,262 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
   }
 
   /**
-   * Warm-up: carga el modelo en VRAM antes de la primera tarea real para que
-   * el cold start no lo pague la tarea 1. No fatal: devuelve evidencia.
+   * Warm-up resiliente a túnel Cloudflare (fix P0 latencia 14B):
+   *  1) Verifica `/api/ps` (0.5s): si el modelo ya está en VRAM, retorna de inmediato con `context_length` real.
+   *  2) Si es Ollama y no está cargado, dispara precarga nativa `POST /api/generate` (`prompt:""`, `keep_alive`)
+   *     acotada bajo el corte de ~100s del quick tunnel, y si hay 524/timeout espera con polling a `/api/ps`.
+   *  3) Nunca usa `stream: false` contra `/chat/completions`; si el backend no es Ollama, usa `stream: true`
+   *     con `max_tokens: 1` sin tocar `reasoning_effort`.
    */
-  async warmUp({ model = null, baseUrl = null, timeoutMs = 300000 } = {}) {
+  async warmUp({
+    model = null,
+    baseUrl = null,
+    timeoutMs = 180_000,
+    keepAlive = LOCAL_PROVIDER_KEEP_ALIVE,
+    pollIntervalMs = 3000,
+    preloadTimeoutMs = 90_000,
+    psTimeoutMs = 8000,
+  } = {}) {
     const base = String(baseUrl || this.baseUrl).replace(/\/+$/, '');
+    const origin = deriveOllamaOrigin(base);
+    const targetModel = model || 'llama3.2';
     const started = Date.now();
+    const totalBudgetMs = Math.max(1000, Number(timeoutMs) || 180_000);
+    const remainingMs = () => Math.max(0, totalBudgetMs - (Date.now() - started));
+    const key = this._resolveApiKey({});
+    const authHeaders = key ? { Authorization: `Bearer ${key}` } : {};
+
+    const ps1 = await probeOllamaPs({
+      baseUrl: base,
+      model: targetModel,
+      timeoutMs: Math.min(psTimeoutMs, remainingMs() || 200),
+      fetchFn: this.fetchFn,
+      headers: authHeaders,
+    });
+
+    if (ps1.tunnelDown) {
+      return {
+        ok: false,
+        status: ps1.status,
+        strategy: 'ollama_ps',
+        ollama_detected: null,
+        already_loaded: false,
+        context_length: null,
+        keep_alive: keepAlive,
+        elapsed_ms: Date.now() - started,
+        model: targetModel,
+        error: ps1.error,
+      };
+    }
+
+    if (ps1.isOllama && ps1.match) {
+      return {
+        ok: true,
+        status: 200,
+        strategy: 'ollama_ps_already_loaded',
+        ollama_detected: true,
+        already_loaded: true,
+        context_length: ps1.match.context_length,
+        size_vram: ps1.match.size_vram,
+        expires_at: ps1.match.expires_at,
+        keep_alive: keepAlive,
+        elapsed_ms: Date.now() - started,
+        model: targetModel,
+      };
+    }
+
+    if (ps1.isOllama) {
+      let preloadStatus = null;
+      let preloadTimedOut = false;
+      let preloadErr = null;
+      const preBudget = Math.min(preloadTimeoutMs, remainingMs());
+      if (preBudget > 0) {
+        const ac = new AbortController();
+        const timer = setTimeout(() => ac.abort(), preBudget);
+        timer.unref?.();
+        try {
+          const res = await this.fetchFn(`${origin}/api/generate`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...authHeaders },
+            body: JSON.stringify({ model: targetModel, prompt: '', keep_alive: keepAlive }),
+            signal: ac.signal,
+          });
+          preloadStatus = res.status;
+          await res.text().catch(() => '');
+          if (res.status === 530) {
+            return {
+              ok: false,
+              status: 530,
+              strategy: 'ollama_native_preload',
+              ollama_detected: true,
+              already_loaded: false,
+              context_length: null,
+              keep_alive: keepAlive,
+              elapsed_ms: Date.now() - started,
+              model: targetModel,
+              error: 'HTTP 530: origen/túnel caído durante precarga',
+            };
+          }
+          if (res.ok) {
+            const psAfter = await probeOllamaPs({
+              baseUrl: base,
+              model: targetModel,
+              timeoutMs: Math.min(psTimeoutMs, Math.max(500, remainingMs())),
+              fetchFn: this.fetchFn,
+              headers: authHeaders,
+            });
+            return {
+              ok: true,
+              status: 200,
+              strategy: 'ollama_native_preload',
+              ollama_detected: true,
+              already_loaded: false,
+              context_length: psAfter.match?.context_length ?? null,
+              size_vram: psAfter.match?.size_vram ?? null,
+              expires_at: psAfter.match?.expires_at ?? null,
+              keep_alive: keepAlive,
+              elapsed_ms: Date.now() - started,
+              model: targetModel,
+            };
+          }
+          if (RETRYABLE_TUNNEL_STATUS.has(res.status)) {
+            preloadTimedOut = true;
+          } else {
+            preloadErr = `HTTP ${res.status} en /api/generate`;
+          }
+        } catch (err) {
+          preloadTimedOut = true;
+          preloadErr = safeErrorMessage(err);
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+
+      if (preloadTimedOut) {
+        const stepMs = Math.max(10, Number(pollIntervalMs) || 3000);
+        while (remainingMs() > 0) {
+          const psPoll = await probeOllamaPs({
+            baseUrl: base,
+            model: targetModel,
+            timeoutMs: Math.min(psTimeoutMs, remainingMs()),
+            fetchFn: this.fetchFn,
+            headers: authHeaders,
+          });
+          if (psPoll.tunnelDown) {
+            return {
+              ok: false,
+              status: 530,
+              strategy: 'ollama_ps_poll_after_preload',
+              ollama_detected: true,
+              already_loaded: false,
+              context_length: null,
+              keep_alive: keepAlive,
+              elapsed_ms: Date.now() - started,
+              model: targetModel,
+              error: psPoll.error,
+            };
+          }
+          if (psPoll.isOllama && psPoll.match) {
+            return {
+              ok: true,
+              status: 200,
+              strategy: 'ollama_ps_poll_after_preload',
+              ollama_detected: true,
+              already_loaded: false,
+              preload_timed_out: true,
+              context_length: psPoll.match.context_length,
+              size_vram: psPoll.match.size_vram,
+              expires_at: psPoll.match.expires_at,
+              keep_alive: keepAlive,
+              elapsed_ms: Date.now() - started,
+              model: targetModel,
+            };
+          }
+          if (remainingMs() <= stepMs) break;
+          await new Promise((r) => setTimeout(r, stepMs));
+        }
+      }
+
+      return {
+        ok: false,
+        status: preloadStatus,
+        strategy: preloadTimedOut ? 'ollama_ps_poll_timeout' : 'ollama_native_preload',
+        ollama_detected: true,
+        already_loaded: false,
+        context_length: null,
+        keep_alive: keepAlive,
+        elapsed_ms: Date.now() - started,
+        model: targetModel,
+        error: preloadErr || 'modelo no apareció cargado en /api/ps',
+      };
+    }
+
+    if (ps1.isOllama === null) {
+      return {
+        ok: false,
+        status: ps1.status,
+        strategy: 'ollama_ps',
+        ollama_detected: null,
+        already_loaded: false,
+        context_length: null,
+        keep_alive: keepAlive,
+        elapsed_ms: Date.now() - started,
+        model: targetModel,
+        error: ps1.error || 'no se pudo consultar /api/ps',
+      };
+    }
+
+    // Backend OpenAI-compat no-Ollama: stream=true (nunca stream=false) y sin alterar reasoning_effort.
     const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), Math.max(1000, Number(timeoutMs) || 300000));
+    const timer = setTimeout(() => ac.abort(), Math.max(200, remainingMs() || 1000));
     timer.unref?.();
     try {
-      const key = this._resolveApiKey({});
       const res = await this.fetchFn(`${base}/chat/completions`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: `Bearer ${key}` } : {}) },
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream, application/json',
+          ...authHeaders,
+        },
         body: JSON.stringify({
-          model: model || 'llama3.2',
+          model: targetModel,
           messages: [{ role: 'user', content: 'ok' }],
           max_tokens: 1,
-          stream: false,
+          stream: true,
         }),
         signal: ac.signal,
       });
-      await res.text().catch(() => '');
-      return { ok: res.ok, status: res.status, elapsed_ms: Date.now() - started, model: model || null };
+      if (res.ok && res.body?.getReader) {
+        const reader = res.body.getReader();
+        await reader.read().catch(() => {});
+        await reader.cancel().catch(() => {});
+      } else {
+        await res.text().catch(() => '');
+      }
+      return {
+        ok: res.ok,
+        status: res.status,
+        strategy: 'compat_stream_ping',
+        ollama_detected: false,
+        already_loaded: false,
+        context_length: null,
+        keep_alive: keepAlive,
+        elapsed_ms: Date.now() - started,
+        model: targetModel,
+      };
     } catch (err) {
-      return { ok: false, status: null, elapsed_ms: Date.now() - started, model: model || null, error: safeErrorMessage(err) };
+      return {
+        ok: false,
+        status: null,
+        strategy: 'compat_stream_ping',
+        ollama_detected: false,
+        already_loaded: false,
+        context_length: null,
+        keep_alive: keepAlive,
+        elapsed_ms: Date.now() - started,
+        model: targetModel,
+        error: safeErrorMessage(err),
+      };
     } finally {
       clearTimeout(timer);
     }
@@ -379,7 +750,13 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
       signal?.addEventListener('abort', onOuterAbort, { once: true });
     }
 
-    const { totalCfg, firstTokenCfg, idleCfg } = resolveCompatTimeouts(request, this);
+    const { totalCfg, firstTokenCfg, idleCfg, localProfile } = resolveCompatTimeouts(request, this);
+    const effectiveKeepAlive = request.keepAlive !== undefined
+      ? request.keepAlive
+      : (localProfile ? LOCAL_PROVIDER_KEEP_ALIVE : null);
+    const maxContextChars = Number.isFinite(Number(request.maxContextChars)) && Number(request.maxContextChars) > 0
+      ? Number(request.maxContextChars)
+      : DEFAULT_MAX_CONTEXT_CHARS;
     const wantStream = request.stream !== false;
     const timeoutsSummary = {
       total_ms: totalCfg.ms > 0 ? totalCfg.ms : null,
@@ -507,6 +884,7 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
         model,
         messages,
         ...(effort ? { reasoning_effort: effort } : {}),
+        ...(effectiveKeepAlive ? { keep_alive: effectiveKeepAlive } : {}),
         ...(withTools ? { tools: selectWorkspaceTools(request.taskCategory || request.category), tool_choice: 'auto' } : {}),
         ...(wantStream ? { stream: true, stream_options: { include_usage: true } } : {}),
       };
@@ -598,16 +976,15 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
       try {
         let res;
         // Tunel Cloudflare (quick tunnel): 524 = origen sin primer byte en ~100s.
-        // El streaming fluye una vez que Ollama emite; el riesgo es el think
-        // previo al primer token en modelos grandes. Reintento unico con
-        // reasoning_effort=low acorta ese think. 530 no se reintenta aca:
+        // Reintento unico con el mismo payload (sin tocar reasoning_effort: cambiarlo
+        // altera criterio de banca y en Qwen3 'low' es no-op). 530 no se reintenta:
         // origen muerto, lo corta el circuit-breaker de la banca.
         for (let attemptIdx = 0; attemptIdx <= 1; attemptIdx++) {
           traceState.attempt = attemptIdx + 1;
           traceState.phase = TRACE_PHASES.CONNECT;
           traceState.httpStatus = null;
           const attemptStartMs = Date.now();
-          const attemptPayload = attemptIdx === 0 ? payload : { ...payload, reasoning_effort: 'low' };
+          const attemptPayload = payload;
           armFirstTokenTimer();
           try {
             res = await self.fetchFn(url, {
@@ -856,18 +1233,6 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
       throw new Error('invokeTurnWithFirstTokenRetry: sin intentos');
     }
 
-    function compactMessagesWindow(msgs) {
-      if (msgs.length <= 6) return msgs;
-      const headCount = 2;
-      const tailStart = msgs.length - 4;
-      return msgs.map((m, idx) => {
-        if (idx >= headCount && idx < tailStart && m.role === 'tool' && typeof m.content === 'string' && m.content.length > 800) {
-          return { ...m, content: `${m.content.slice(0, 800)}...[recortado]` };
-        }
-        return m;
-      });
-    }
-
     async function* inner() {
       const key = self._resolveApiKey(request);
       const url = `${base}/chat/completions`;
@@ -900,6 +1265,7 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
       let inferenceTurns = 0;
       let retriesUsed = 0;
       let checkpointSignaled = false;
+      let verificationRetrySkippedReason = null;
       let harnessVerification = null;
       let lastVerification = { ok: true, issues: [] };
       let finalText = '';
@@ -941,7 +1307,7 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
           url,
           headers,
           model: requestedModel,
-          messages: compactMessagesWindow(messages),
+          messages: compactMessagesWindow(messages, { maxContextChars }),
           effort: request.effort || null,
           withTools: enableTools,
           stepIndex: turn,
@@ -1068,7 +1434,7 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
             messages.push({
               role: 'tool',
               tool_call_id: tcId,
-              content: JSON.stringify(result),
+              content: formatBoundedToolContent(result),
             });
           }
           continue;
@@ -1100,12 +1466,17 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
         // hubo mutación). El modelo ya no puede declarar «verificado» con
         // tests en rojo: el rojo vuelve como issue con la salida real.
         const mutated = toolHistory.some((h) => h.ok && (h.name === 'edit_file' || h.name === 'write_file'));
-        if (request.harnessVerification !== false && (request.verifyCommand || mutated)) {
+        const preVerifyElapsedMs = Date.now() - execStartedMs;
+        const preVerifyRemainingMs = totalCfg.ms > 0 ? Math.max(0, totalCfg.ms - preVerifyElapsedMs) : null;
+        if (request.harnessVerification !== false && (request.verifyCommand || mutated) && (preVerifyRemainingMs === null || preVerifyRemainingMs >= 400)) {
+          const boundedVerifyTimeoutMs = preVerifyRemainingMs !== null
+            ? Math.min(request.verifyTimeoutMs || 60000, Math.max(300, preVerifyRemainingMs - 150))
+            : (request.verifyTimeoutMs || 60000);
           harnessVerification = runHarnessVerification({
             cwd: request.cwd,
             verifyCommand: request.verifyCommand || null,
             sandboxEnv: request.sandboxEnv,
-            timeoutMs: request.verifyTimeoutMs || 60000,
+            timeoutMs: boundedVerifyTimeoutMs,
           });
           if (harnessVerification.ran && harnessVerification.ok) {
             // La evidencia del harness satisface el requisito de comando
@@ -1126,7 +1497,32 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
           }
         }
 
+        const postVerifyElapsedMs = Date.now() - execStartedMs;
+        const closeBudgetFraction = totalCfg.ms > 0
+          ? postVerifyElapsedMs / totalCfg.ms
+          : turn / maxTurns;
+        const lowClockRemaining = totalCfg.ms > 0
+          && (totalCfg.ms - postVerifyElapsedMs) <= Math.min(60_000, totalCfg.ms * 0.25);
+        const prioritizeClosure = checkpointSignaled || closeBudgetFraction >= 0.7 || lowClockRemaining;
+
         if (!lastVerification.ok && retriesUsed < maxRetries && turn < maxTurns) {
+          if (prioritizeClosure) {
+            verificationRetrySkippedReason = checkpointSignaled
+              ? 'budget_checkpoint_70'
+              : (closeBudgetFraction >= 0.7 ? 'budget_fraction_70' : 'low_clock_remaining');
+            if (typeof request.onStreamEvent === 'function') {
+              request.onStreamEvent({
+                type: 'thought',
+                step_index: turn,
+                thinking: `[CIERRE PRIORITARIO] Presupuesto ≥70% o reloj bajo (${verificationRetrySkippedReason}): se omite reintento de verificación para preservar entrega parcial verificable.`,
+                tool_calls: [],
+                tokens_in: totalUsage.input_tokens,
+                tokens_out: totalUsage.output_tokens,
+                cache_read_tokens: totalUsage.cache_read_tokens,
+              });
+            }
+            break;
+          }
           retriesUsed += 1;
           messages.push({ role: 'assistant', content: finalText });
           messages.push({
@@ -1155,7 +1551,7 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
 
       traceState.phase = TRACE_PHASES.CLOSURE;
       if (!lastVerification.ok && harnessVerification?.ran && !harnessVerification.ok) {
-        finalText = `${finalText}\n\n[Verificación del harness: FALLÓ \`${harnessVerification.command}\` exit=${harnessVerification.exit_code} tras ${retriesUsed} reintento(s). La entrega NO está verificada.]`;
+        finalText = `${finalText}\n\n[Verificación del harness: FALLÓ \`${harnessVerification.command}\` exit=${harnessVerification.exit_code} tras ${retriesUsed} reintento(s)${verificationRetrySkippedReason ? ` (cierre prioritario: ${verificationRetrySkippedReason})` : ''}. La entrega NO está verificada.]`;
       }
       if (finalText) yield { type: 'text', text: finalText };
       yield { type: 'usage', usage: totalUsage };
@@ -1169,8 +1565,10 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
           tool_calls: executedToolCount,
           verification_retries: retriesUsed,
           verification_ok: lastVerification.ok,
+          verification_retry_skipped_reason: verificationRetrySkippedReason,
           harness_verification: harnessVerification,
           budget_checkpoint_signaled: checkpointSignaled,
+          keep_alive: effectiveKeepAlive,
           tools_offered: enableTools ? selectWorkspaceTools(request.taskCategory || request.category).map((t) => t.function.name) : [],
           usage: totalUsage,
         }),
