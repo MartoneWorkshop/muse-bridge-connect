@@ -27,6 +27,40 @@ export const DEFAULT_COLAB_T4_URL = process.env.INAGATE_COLAB_T4_URL || process.
 export const DEFAULT_KAGGLE_2XT4_URL = process.env.INAGATE_KAGGLE_2XT4_URL || '';
 export const LOCAL_OLLAMA_CONTEXT_LENGTH = 16384;
 export const LOCAL_OLLAMA_KEEP_ALIVE = '30m';
+export const HARNESS_LIMITS = Object.freeze({
+  task_timeout_ms: 1_800_000,
+  task_budget_max_tokens: 100_000,
+  tasks_in_full_bank: 24,
+});
+export const PROCESS_PHASES = Object.freeze([
+  'warmup',
+  'prompt',
+  'thinking',
+  'editing',
+  'verifying',
+  'closed',
+]);
+
+function createInitialPhaseStates(runWarmup = null) {
+  const warmupState = runWarmup
+    ? {
+      status: runWarmup.skipped ? 'skipped' : (runWarmup.ok === false ? 'error' : 'done'),
+      detail: runWarmup.skipped
+        ? 'Omitido (motor agy)'
+        : (runWarmup.ok === false
+          ? String(runWarmup.error || 'Fallo warm-up')
+          : `${runWarmup.strategy || 'VRAM OK'}${runWarmup.context_length ? ` · ctx=${runWarmup.context_length}` : ''}`),
+    }
+    : { status: 'pending', detail: 'En espera' };
+  return {
+    warmup: warmupState,
+    prompt: { status: 'pending', detail: 'En espera' },
+    thinking: { status: 'pending', detail: 'En espera' },
+    editing: { status: 'pending', detail: 'Sin ediciones aún' },
+    verifying: { status: 'pending', detail: 'Pendiente' },
+    closed: { status: 'pending', detail: 'En curso' },
+  };
+}
 const buildCompatSnippet = (modelId, numCtx = LOCAL_OLLAMA_CONTEXT_LENGTH, keepAlive = LOCAL_OLLAMA_KEEP_ALIVE) =>
   `!curl -fsSL https://ollama.com/install.sh | sh && curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared && (OLLAMA_HOST=0.0.0.0:11434 OLLAMA_ORIGINS="*" OLLAMA_CONTEXT_LENGTH=${numCtx} OLLAMA_KEEP_ALIVE=${keepAlive} OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 nohup ollama serve >/tmp/ollama.log 2>&1 &) && for i in $(seq 1 15); do curl -sf http://127.0.0.1:11434/api/tags >/dev/null && break; sleep 1; done && ollama pull ${modelId} && curl -sf http://127.0.0.1:11434/api/generate -d '{"model":"${modelId}","prompt":"","keep_alive":"${keepAlive}"}' >/dev/null && curl -sf http://127.0.0.1:11434/api/ps && cloudflared tunnel --url http://127.0.0.1:11434 --http-host-header="localhost:11434"`;
 export const COLAB_T4_SNIPPET = buildCompatSnippet('qwen3:14b');
@@ -248,6 +282,40 @@ export class LiveVisorHub {
   get _activeChild() {
     const first = this._activeChildren.values().next();
     return first.done ? null : first.value.child;
+  }
+
+  getActiveRunIds() {
+    return new Set(this._activeChildren.keys());
+  }
+
+  _setPhase(task, phase, status, detail = null) {
+    if (!task || !task.phase_states || !task.phase_states[phase]) return;
+    task.phase_states[phase] = {
+      status,
+      detail: detail !== null ? String(detail).slice(0, 140) : task.phase_states[phase].detail,
+    };
+    if (status === 'active' || status === 'stalled' || phase === 'closed') {
+      task.process_phase = phase;
+    }
+  }
+
+  _pushStep(task, step) {
+    if (!task) return;
+    if (!Array.isArray(task.steps)) task.steps = [];
+    task.steps.push({
+      seq: task.steps.length + 1,
+      ts: new Date().toISOString(),
+      elapsed_ms: Math.max(0, Date.now() - (task.started_ms || Date.now())),
+      kind: step.kind || 'event',
+      name: String(step.name || 'step').slice(0, 60),
+      target: step.target ? String(step.target).slice(0, 100) : null,
+      status: step.status || 'ok',
+      exit_code: step.exit_code ?? null,
+      detail: step.detail ? String(step.detail).slice(0, 160) : '',
+    });
+    if (task.steps.length > 120) {
+      task.steps.splice(0, task.steps.length - 120);
+    }
   }
 
   _initLocalModelsState() {
@@ -709,6 +777,7 @@ export class LiveVisorHub {
         finished_at: null,
         active_task_id: null,
         effective_config: evt.effective_config || null,
+        warmup: null,
       };
       this.state.runsById.set(runId, runObj);
       if (!this.state.run) {
@@ -720,6 +789,65 @@ export class LiveVisorHub {
       }
       this._startWatchdog();
       this._broadcast('run.started', evt);
+      return this.getSnapshot();
+    }
+
+    if (type === 'run.warmup') {
+      const runId = evt.run_id || this.state.run?.run_id || null;
+      const warmup = evt.warmup || null;
+      const runObj = runId ? this.state.runsById.get(runId) : null;
+      if (runObj) runObj.warmup = warmup;
+      if (this.state.run && (!runId || this.state.run.run_id === runId)) {
+        this.state.run.warmup = warmup;
+      }
+      const wStatus = warmup?.skipped ? 'skipped' : (warmup?.ok === false ? 'error' : 'done');
+      const wDetail = warmup?.skipped
+        ? 'Omitido (motor agy)'
+        : (warmup?.ok === false
+          ? String(warmup?.error || 'Error en warm-up')
+          : `${warmup?.strategy || 'VRAM OK'}${warmup?.context_length ? ` · ctx=${warmup.context_length}` : ''}`);
+      for (const t of this.state.tasks) {
+        if (!runId || t.run_id === runId) {
+          this._setPhase(t, 'warmup', wStatus, wDetail);
+        }
+      }
+      const gw = this._piece('gateway_local');
+      if (gw) {
+        gw.status = wStatus === 'error' ? 'fail' : 'ok';
+        gw.last_detail = `Warmup: ${wDetail}`;
+      }
+      this._broadcast('run.warmup', evt);
+      return this.getSnapshot();
+    }
+
+    if (type === 'run.aborted') {
+      const runId = evt.run_id || this.state.run?.run_id || null;
+      const reason = String(evt.reason || 'Corrida abortada');
+      const runObj = runId ? this.state.runsById.get(runId) : null;
+      if (runObj) {
+        runObj.error_message = reason;
+        runObj.status = 'error';
+      }
+      if (this.state.run) {
+        this.state.run.error_message = reason;
+      }
+      const gw = this._piece('gateway_local');
+      if (gw) {
+        gw.status = 'fail';
+        gw.failures_count += 1;
+        gw.last_detail = `ABORTADA: ${reason}`;
+        if (!gw.where_it_fails.includes(reason)) gw.where_it_fails.push(reason);
+      }
+      this._recordLeak({
+        task_id: evt.task_id || null,
+        piece_id: 'gateway_local',
+        edge_id: 'e_emp_gw',
+        severity: 'critical',
+        kind: 'run_aborted',
+        title: `Corrida abortada (${runId || 'live'})`,
+        detail: reason,
+      });
+      this._broadcast('run.aborted', evt);
       return this.getSnapshot();
     }
 
@@ -777,7 +905,20 @@ export class LiveVisorHub {
         error: null,
         error_detail: null,
         failure_trace: null,
+        process_phase: 'thinking',
+        phase_states: createInitialPhaseStates(runObj?.warmup || this.state.run?.warmup || null),
+        steps: [],
+        filesMap: new Map(),
       };
+      this._setPhase(task, 'prompt', 'done', `${evt.prompt_total_chars || 0}c · ${evt.bridge_tools_stats?.count || 0} tools`);
+      this._setPhase(task, 'thinking', 'active', `Esperando ${task.model_key}`);
+      this._pushStep(task, {
+        kind: 'prompt',
+        name: 'task.arrived',
+        target: task.task_id,
+        status: 'ok',
+        detail: `prompt=${evt.prompt_total_chars || 0}c · modelo=${task.model_key}`,
+      });
       this.state.tasks.push(task);
       this.state.tasksById.set(taskKey, task);
       if (!this.state.tasksById.has(evt.task_id)) {
@@ -857,6 +998,30 @@ export class LiveVisorHub {
       if (task) {
         task.last_progress_ms = Date.now();
         task.current_piece_id = evt.piece_id || task.current_piece_id;
+        const evName = String(evt.name || '');
+        const isEditTool = /^(edit_file|write_file)\b/i.test(evName);
+        const isVerifyTool = /^(run_command|verify_closure)\b/i.test(evName) || evt.piece_id === 'ep1_verifier';
+        if (isEditTool) {
+          if (task.phase_states?.thinking?.status === 'active') {
+            this._setPhase(task, 'thinking', 'done', `${task.inference_calls} inferencias`);
+          }
+          this._setPhase(task, 'editing', evt.status === 'error' ? 'error' : 'active', evt.detail || evName);
+        } else if (isVerifyTool) {
+          if (task.phase_states?.thinking?.status === 'active') {
+            this._setPhase(task, 'thinking', 'done', `${task.inference_calls} inferencias`);
+          }
+          if (task.phase_states?.editing?.status === 'active') {
+            this._setPhase(task, 'editing', 'done', `${task.filesMap?.size || 0} archivo(s)`);
+          }
+          this._setPhase(task, 'verifying', evt.status === 'error' ? 'error' : (evt.status === 'ok' ? 'done' : 'active'), evt.detail || evName);
+        }
+        this._pushStep(task, {
+          kind: evt.packet_kind === 'tool' ? 'tool' : (evt.piece_id === 'governance' ? 'guardrail' : 'event'),
+          name: evName || evt.piece_id || 'event',
+          target: evt.badge || null,
+          status: evt.status || 'ok',
+          detail: evt.detail || evt.badge || '',
+        });
       }
       const recoveredFromStall = this._recoverStall(task);
       if (p) {
@@ -911,12 +1076,81 @@ export class LiveVisorHub {
       return this.getSnapshot();
     }
 
+    if (type === 'file.changed') {
+      const task = this._findTask(evt);
+      const relPath = String(evt.rel_path || '').replace(/\\/g, '/').trim();
+      if (!relPath) return this.getSnapshot();
+      let fileRec = null;
+      if (task) {
+        task.last_progress_ms = Date.now();
+        task.current_piece_id = 'bridge';
+        this._recoverStall(task);
+        if (!task.filesMap) task.filesMap = new Map();
+        const prev = task.filesMap.get(relPath);
+        fileRec = {
+          rel_path: relPath,
+          action: evt.action || (prev ? 'edited' : 'created'),
+          binary: Boolean(evt.binary),
+          bytes: Number(evt.bytes || 0),
+          sha256: evt.sha256 || null,
+          content: evt.binary ? null : (evt.content ?? null),
+          diff: evt.binary ? null : (evt.diff ?? ''),
+          lines_added: Number(evt.lines_added || 0),
+          lines_removed: Number(evt.lines_removed || 0),
+          truncated: Boolean(evt.truncated),
+          source: evt.source || 'local_tool',
+          updated_at: evt.ts || nowIso,
+          revisions: (prev?.revisions || 0) + 1,
+        };
+        task.filesMap.set(relPath, fileRec);
+        if (task.phase_states?.thinking?.status === 'active') {
+          this._setPhase(task, 'thinking', 'done', `${task.inference_calls} inferencias`);
+        }
+        this._setPhase(
+          task,
+          'editing',
+          'active',
+          `${fileRec.action}: ${relPath} (+${fileRec.lines_added} -${fileRec.lines_removed})`
+        );
+        this._pushStep(task, {
+          kind: 'file',
+          name: fileRec.action === 'created' ? 'write_file' : (fileRec.action === 'deleted' ? 'delete_file' : 'edit_file'),
+          target: relPath,
+          status: 'ok',
+          detail: fileRec.binary
+            ? `binario (${fileRec.bytes} B)`
+            : `+${fileRec.lines_added} -${fileRec.lines_removed} líneas (${fileRec.source})`,
+        });
+      }
+      const br = this._piece('bridge');
+      if (br) {
+        br.status = 'active';
+        br.ops_count += 1;
+        br.active_task_id = evt.task_id || br.active_task_id;
+        br.last_detail = `${evt.action || 'edited'}: ${relPath}`;
+        this._pushOp('bridge', `${evt.task_id || 'run'}: ${relPath} (+${evt.lines_added || 0} -${evt.lines_removed || 0})`);
+      }
+      this._updateEdge('e_gw_bridge', {
+        active: true,
+        badge: `${relPath.split('/').pop()} +${evt.lines_added || 0}/-${evt.lines_removed || 0}`,
+        packetLabel: relPath.split('/').pop() || 'file',
+        packetKind: 'tool',
+      });
+      if (task && fileRec) {
+        this._broadcastFileChanged(task, fileRec);
+      }
+      return this.getSnapshot();
+    }
+
     if (type === 'llm.waiting') {
       const task = this._findTask(evt);
       const waitSec = Math.max(1, Math.round(Number(evt.wait_ms || 0) / 1000));
       if (task) {
         task.current_piece_id = 'gateway_local';
         task.elapsed_ms = Math.max(task.elapsed_ms, Date.now() - (task.started_ms || Date.now()));
+        if (task.phase_states?.thinking?.status !== 'done') {
+          this._setPhase(task, 'thinking', 'active', `Esperando 1er token (${waitSec}s)`);
+        }
       }
       const gw = this._piece('gateway_local');
       if (gw && gw.status !== 'stalled') {
@@ -957,6 +1191,14 @@ export class LiveVisorHub {
         if (!isDeltaOnly || task.inference_calls === 0) {
           task.inference_calls += 1;
         }
+        this._setPhase(
+          task,
+          'thinking',
+          'active',
+          evt.tool_calls?.length
+            ? `Tool: ${evt.tool_calls.join(', ')}`
+            : `Paso #${evt.step_index ?? 1} · ${task.tokens_in + task.tokens_out} tok`
+        );
         // UN solo pensamiento continuo por tarea: los pasos/turnos se fusionan
         // con deduplicación de solapes, nunca fragmentos #1/#2/#3 repetidos.
         let entry = task.thoughts[0];
@@ -1045,6 +1287,7 @@ export class LiveVisorHub {
           reason: evt.reason || `Se trabó en ${pieceId}`,
           since_ts: nowIso,
         };
+        this._setPhase(task, task.process_phase || 'thinking', 'stalled', task.stall.reason);
       }
       const p = this._piece(pieceId);
       if (p) {
@@ -1122,6 +1365,30 @@ export class LiveVisorHub {
         if (evt.error_detail) task.error_detail = evt.error_detail;
         if (evt.failure_trace) task.failure_trace = evt.failure_trace;
         task.response_excerpt = evt.response_excerpt || '';
+        if (task.phase_states) {
+          for (const ph of ['warmup', 'prompt', 'thinking', 'editing']) {
+            const st = task.phase_states[ph]?.status;
+            if (st === 'active' || st === 'stalled') {
+              this._setPhase(task, ph, 'done');
+            }
+          }
+          if (task.phase_states.editing?.status === 'pending' && (task.filesMap?.size || 0) === 0) {
+            this._setPhase(task, 'editing', 'skipped', 'Solo lectura / sin cambios');
+          }
+          const verifyStatus = evt.pass ? 'done' : (isProviderFailure ? 'skipped' : 'error');
+          const verifyDetail = evt.pass
+            ? `PASS (${det.checks?.length || 0} checks)`
+            : (isProviderFailure ? 'Sin entrega (error proveedor)' : (failedChecks.map((c) => c.id).join(', ') || 'Fallo EP-1'));
+          this._setPhase(task, 'verifying', verifyStatus, verifyDetail);
+          this._setPhase(task, 'closed', evt.pass ? 'done' : 'error', evt.pass ? 'Completada PASS' : (evt.error || 'Falló'));
+        }
+        this._pushStep(task, {
+          kind: 'closure',
+          name: 'task.completed',
+          target: task.task_id,
+          status: evt.pass ? 'ok' : 'error',
+          detail: evt.pass ? `PASS (${durMs}ms)` : (evt.error || failedChecks.map((c) => c.id).join(', ') || 'FAIL'),
+        });
 
         if (!evt.pass) {
           task.hallucination = {
@@ -1335,6 +1602,7 @@ export class LiveVisorHub {
         });
       }
       this._broadcast('run.finished', evt);
+      this.notifyReportsUpdated({ run_id: evt.run_id || this.state.run?.run_id || null, status: this.state.status });
       return this.getSnapshot();
     }
 
@@ -1404,6 +1672,7 @@ export class LiveVisorHub {
     return {
       mode: 'live',
       status: this.state.status,
+      harness_limits: HARNESS_LIMITS,
       parallel_mode: Boolean(this.state.parallel_mode || parallelRuns.length > 1),
       parallel_runs: parallelRuns,
       last_event_at: this.state.last_event_at,
@@ -1457,6 +1726,12 @@ export class LiveVisorHub {
         error: t.error || null,
         error_detail: t.error_detail || null,
         failure_trace: t.failure_trace || null,
+        process_phase: t.process_phase || 'thinking',
+        phase_states: t.phase_states || createInitialPhaseStates(null),
+        steps: Array.isArray(t.steps) ? t.steps : [],
+        files: t.filesMap
+          ? Array.from(t.filesMap.values()).sort((a, b) => Date.parse(b.updated_at || 0) - Date.parse(a.updated_at || 0))
+          : [],
         started_at: t.started_at,
         finished_at: t.finished_at,
       })),
@@ -1538,12 +1813,50 @@ export class LiveVisorHub {
         tool_calls: task.tool_calls,
         inference_calls: task.inference_calls,
         stall: task.stall,
+        process_phase: task.process_phase || 'thinking',
+        phase_states: task.phase_states || null,
+        steps_tail: Array.isArray(task.steps) ? task.steps.slice(-1) : [],
         thoughts_tail: task.thoughts.slice(-1),
       } : null,
       piece_patch: piece ? { ...piece, micro_decision: deriveMicroDecision(piece) } : null,
       edge_patch: edge ? { ...edge } : null,
     };
     const msg = `event: delta\ndata: ${JSON.stringify(payload)}\n\n`;
+    for (const res of Array.from(this._sseClients)) {
+      try {
+        res.write(msg);
+      } catch {
+        this._sseClients.delete(res);
+      }
+    }
+  }
+
+  _broadcastFileChanged(task, fileRec) {
+    this.events.emit('live_event', { eventName: 'file.changed', detail: { task_id: task?.task_id || null, rel_path: fileRec?.rel_path || null } });
+    if (this._sseClients.size === 0) return;
+    const payload = {
+      run_id: task?.run_id || this.state.run?.run_id || null,
+      task_key: task?.task_key || task?.task_id || null,
+      task_id: task?.task_id || null,
+      process_phase: task?.process_phase || 'editing',
+      phase_states: task?.phase_states || null,
+      step: Array.isArray(task?.steps) && task.steps.length ? task.steps[task.steps.length - 1] : null,
+      file: fileRec,
+    };
+    const msg = `event: file_changed\ndata: ${JSON.stringify(payload)}\n\n`;
+    for (const res of Array.from(this._sseClients)) {
+      try {
+        res.write(msg);
+      } catch {
+        this._sseClients.delete(res);
+      }
+    }
+  }
+
+  notifyReportsUpdated(detail = {}) {
+    this.events.emit('live_event', { eventName: 'reports_updated', detail });
+    if (this._sseClients.size === 0) return;
+    const msg = `event: reports_updated\ndata: ${JSON.stringify({ ts: new Date().toISOString(), ...detail })}\n\n`;
     for (const res of Array.from(this._sseClients)) {
       try {
         res.write(msg);
@@ -1565,6 +1878,7 @@ export class LiveVisorHub {
     openaiCompatUrl,
     mode,
     trials,
+    timeoutMs = null,
     spawnFn,
     engineLabel,
     preserveState = false,
@@ -1581,13 +1895,16 @@ export class LiveVisorHub {
       '--runtime-bin', this.runtimeBin,
     ];
     if (openaiCompatUrl) {
-      args.push('--openai-compat-url', openaiCompatUrl, '--timeout-ms', '300000');
+      args.push('--openai-compat-url', openaiCompatUrl);
+    }
+    if (timeoutMs !== null && timeoutMs !== undefined && Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0) {
+      args.push('--timeout-ms', String(Math.round(Number(timeoutMs))));
     }
     if (modelPolicy === 'calibrated' && cheapModel) {
       args.push('--model-policy', 'calibrated', '--cheap-model', cheapModel);
     }
 
-    const tasksCount = tasksSelector === 'all' ? 24 : tasksSelector.split(',').length;
+    const tasksCount = tasksSelector === 'all' ? HARNESS_LIMITS.tasks_in_full_bank : tasksSelector.split(',').length;
     this.ingestEvent({
       type: 'run.started',
       run_id: runId,
@@ -1614,7 +1931,8 @@ export class LiveVisorHub {
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    this._activeChildren.set(runId, { child, model, engineLabel });
+    const entry = { child, model, engineLabel, killTimer: null, stopping: false };
+    this._activeChildren.set(runId, entry);
 
     const pushLog = (line) => {
       const clean = String(line || '').trim();
@@ -1627,6 +1945,10 @@ export class LiveVisorHub {
     child.stderr?.on('data', (c) => c.toString('utf8').split('\n').forEach(pushLog));
 
     child.once('close', (code) => {
+      if (entry.killTimer) {
+        clearTimeout(entry.killTimer);
+        entry.killTimer = null;
+      }
       this._activeChildren.delete(runId);
       const runObj = this.state.runsById.get(runId);
       if (this.state.status === 'running' && (!runObj || !runObj.finished_at)) {
@@ -1634,10 +1956,12 @@ export class LiveVisorHub {
         this.ingestEvent({
           type: 'run.finished',
           run_id: runId,
-          status: code === 0 ? 'completed' : 'error',
+          status: entry.stopping ? 'stopped' : (code === 0 ? 'completed' : 'error'),
           exit_code: code,
-          error_message: code === 0 ? null : (lastLogs || `run-eval salió con código ${code}`),
+          error_message: (entry.stopping || code === 0) ? null : (lastLogs || `run-eval salió con código ${code}`),
         });
+      } else if (entry.stopping) {
+        this.notifyReportsUpdated({ run_id: runId, status: 'stopped' });
       }
     });
 
@@ -1646,7 +1970,8 @@ export class LiveVisorHub {
 
   launchBancaRun({
     visorOrigin,
-    tasksSelector = 'eval-code-01',
+    engine = null,
+    tasksSelector = 'all',
     modelPolicy = 'calibrated',
     model = 'gemini-4-hydrogen-low',
     cheapModel = 'gemini-4-carbon-low',
@@ -1654,8 +1979,12 @@ export class LiveVisorHub {
     openaiCompatUrl = null,
     mode = 'v2_gateway',
     trials = 1,
+    timeoutMs = null,
     spawnFn = spawn,
   } = {}) {
+    if (engine === 'parallel_14b_32b') {
+      return this.launchDualParallel({ visorOrigin, tasksSelector, mode, trials, timeoutMs, spawnFn });
+    }
     if (this._activeChildren.size > 0) {
       throw new Error('Ya hay una corrida en vivo en ejecución. Detenela antes de lanzar otra.');
     }
@@ -1664,18 +1993,48 @@ export class LiveVisorHub {
       throw new Error(`Runner de banca no encontrado en ${evalScript}`);
     }
 
+    let effProvider = provider;
+    let effModel = model;
+    let effCheap = cheapModel;
+    let effPolicy = modelPolicy;
+    let effCompatUrl = openaiCompatUrl;
+    let explicitRemoteTarget = null;
+
+    if (engine === 'agy_calibrated') {
+      effProvider = 'antigravity';
+      effPolicy = 'calibrated';
+      effModel = 'gemini-4-hydrogen-low';
+      effCheap = 'gemini-4-carbon-low';
+    } else if (engine === 'agy_chico') {
+      effProvider = 'antigravity';
+      effPolicy = 'single';
+      effModel = 'gemini-4-carbon-low';
+      effCheap = null;
+    } else if (engine === 'agy_grande') {
+      effProvider = 'antigravity';
+      effPolicy = 'single';
+      effModel = 'gemini-4-hydrogen-low';
+      effCheap = null;
+    } else if (engine === 'colab_t4' || engine === 'kaggle_2xt4') {
+      effProvider = 'openai_compat';
+      effPolicy = 'single';
+      explicitRemoteTarget = engine;
+    }
+
     const isRemoteActive = this.localModels.active_target === 'colab_t4' || this.localModels.active_target === 'kaggle_2xt4';
-    const useCompat = provider === 'openai_compat' || (provider === null && isRemoteActive);
-    const remoteTargetId = this.localModels.active_target === 'kaggle_2xt4' ? 'kaggle_2xt4' : 'colab_t4';
+    const useCompat = effProvider === 'openai_compat' || (effProvider === null && isRemoteActive);
+    const remoteTargetId = explicitRemoteTarget || (this.localModels.active_target === 'kaggle_2xt4' ? 'kaggle_2xt4' : 'colab_t4');
     const remoteNode = this.localModels[remoteTargetId];
-    if (useCompat && !openaiCompatUrl && remoteNode.status !== 'connected') {
-      throw new Error(`${remoteNode.name} no está conectado. Pegá la URL del túnel y pulsá "Activar ${COMPAT_TARGETS[remoteTargetId].label}" primero.`);
+    if (useCompat && !effCompatUrl && remoteNode.status !== 'connected') {
+      throw new Error(`${remoteNode.name} no está conectado. Abrí "Conexiones", pegá la URL del túnel y pulsá "Activar ${COMPAT_TARGETS[remoteTargetId].label}" primero.`);
     }
 
     const effectiveProvider = useCompat ? 'openai_compat' : 'antigravity';
-    const effectiveModel = useCompat ? (model && /qwen|llama|mistral|deepseek|gemma|phi|ollama/i.test(model) ? model : remoteNode.model_id) : model;
-    const effectiveCompatUrl = useCompat ? (openaiCompatUrl || remoteNode.endpoint_url) : null;
-    const effectivePolicy = useCompat ? 'single' : modelPolicy;
+    const effectiveModel = useCompat
+      ? (explicitRemoteTarget ? remoteNode.model_id : (effModel && /qwen|llama|mistral|deepseek|gemma|phi|ollama/i.test(effModel) ? effModel : remoteNode.model_id))
+      : effModel;
+    const effectiveCompatUrl = useCompat ? (effCompatUrl || remoteNode.endpoint_url) : null;
+    const effectivePolicy = useCompat ? 'single' : effPolicy;
     const engineLabel = useCompat ? COMPAT_TARGETS[remoteTargetId].label : 'agy';
 
     return this._spawnBancaProcess({
@@ -1685,11 +2044,12 @@ export class LiveVisorHub {
       tasksSelector,
       modelPolicy: effectivePolicy,
       model: effectiveModel,
-      cheapModel: effectivePolicy === 'calibrated' ? cheapModel : null,
+      cheapModel: effectivePolicy === 'calibrated' ? effCheap : null,
       provider: effectiveProvider,
       openaiCompatUrl: effectiveCompatUrl,
       mode,
       trials,
+      timeoutMs,
       spawnFn,
       engineLabel,
     });
@@ -1697,9 +2057,10 @@ export class LiveVisorHub {
 
   launchDualParallel({
     visorOrigin,
-    tasksSelector = 'eval-code-01',
+    tasksSelector = 'all',
     mode = 'v2_gateway',
     trials = 1,
+    timeoutMs = null,
     spawnFn = spawn,
   } = {}) {
     if (this._activeChildren.size > 0) {
@@ -1728,6 +2089,7 @@ export class LiveVisorHub {
       openaiCompatUrl: colab.endpoint_url,
       mode,
       trials,
+      timeoutMs,
       spawnFn,
       engineLabel: 'Colab 14B',
       preserveState: false,
@@ -1746,6 +2108,7 @@ export class LiveVisorHub {
       openaiCompatUrl: kaggle.endpoint_url,
       mode,
       trials,
+      timeoutMs,
       spawnFn,
       engineLabel: 'Kaggle 32B',
       preserveState: true,
@@ -1755,20 +2118,36 @@ export class LiveVisorHub {
     return { ok: true, parallel: true, runs: [r14, r32] };
   }
 
-  stopBancaRun({ runId = null } = {}) {
+  stopBancaRun({ runId = null, graceMs = 4000 } = {}) {
     if (this._activeChildren.size === 0) return { ok: true, alreadyStopped: true };
     const targets = runId
       ? (this._activeChildren.has(runId) ? [[runId, this._activeChildren.get(runId)]] : [])
       : Array.from(this._activeChildren.entries());
-    for (const [id, entry] of targets) {
-      const child = entry?.child;
+    const sendSignal = (child, sig) => {
       try {
-        if (child && process.platform !== 'win32' && child.pid) process.kill(-child.pid, 'SIGTERM');
-        else child?.kill('SIGTERM');
+        if (child && process.platform !== 'win32' && child.pid) process.kill(-child.pid, sig);
+        else child?.kill?.(sig);
       } catch {
-        try { child?.kill('SIGTERM'); } catch { /* ignore */ }
+        try { child?.kill?.(sig); } catch { /* ignore */ }
       }
-      this._activeChildren.delete(id);
+    };
+    for (const [id, entry] of targets) {
+      if (!entry) continue;
+      entry.stopping = true;
+      const child = entry.child;
+      sendSignal(child, 'SIGTERM');
+      if (graceMs > 0) {
+        if (entry.killTimer) clearTimeout(entry.killTimer);
+        entry.killTimer = setTimeout(() => {
+          if (!this._activeChildren.has(id)) return;
+          sendSignal(child, 'SIGKILL');
+          this._activeChildren.delete(id);
+          this.notifyReportsUpdated({ run_id: id, status: 'stopped' });
+        }, graceMs);
+        entry.killTimer.unref?.();
+      } else {
+        this._activeChildren.delete(id);
+      }
       this.ingestEvent({ type: 'run.finished', run_id: id, status: 'stopped' });
     }
     return { ok: true, stopped: true };

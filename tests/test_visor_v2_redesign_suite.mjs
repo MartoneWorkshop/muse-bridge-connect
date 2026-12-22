@@ -6,10 +6,17 @@
  */
 
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { GenericOpenAICompatAdapter } from '../src/adapters/openai-compat.mjs';
+import {
+  HARNESS_LIMITS,
+  LiveVisorHub,
+  PROCESS_PHASES,
+} from '../src/visor/live-hub.mjs';
 import {
   MAX_LIVE_FILE_CONTENT_CHARS,
   MAX_LIVE_FILE_DIFF_CHARS,
@@ -388,6 +395,178 @@ await test('V2-4: deleteReport bloquea traversal (400), symlinks (400), protegid
     fs.rmSync(root, { recursive: true, force: true });
     fs.rmSync(outside, { recursive: true, force: true });
   }
+});
+
+await test('V2-5: LiveVisorHub rastrea 6 fases, steps, file.changed y emite SSE file_changed sin inflar event: delta (<3072B)', () => {
+  assert.equal(HARNESS_LIMITS.task_timeout_ms, 1_800_000);
+  assert.equal(HARNESS_LIMITS.task_budget_max_tokens, 100_000);
+  assert.equal(HARNESS_LIMITS.tasks_in_full_bank, 24);
+  assert.deepEqual(PROCESS_PHASES, ['warmup', 'prompt', 'thinking', 'editing', 'verifying', 'closed']);
+
+  const hub = new LiveVisorHub({ localModelsFile: path.join(os.tmpdir(), `v2-5-${Date.now()}.json`) });
+  const sseChunks = [];
+  const fakeSseRes = { write(chunk) { sseChunks.push(String(chunk)); }, end() {} };
+  hub.addSseClient(fakeSseRes);
+
+  hub.ingestEvent({ type: 'run.started', run_id: 'v2-run-5', model: 'qwen3:14b', tasks_total: 24 });
+  hub.ingestEvent({ type: 'run.warmup', run_id: 'v2-run-5', warmup: { ok: true, strategy: 'ollama_ps_already_loaded', context_length: 16384, elapsed_ms: 42 } });
+  hub.ingestEvent({ type: 'task.arrived', run_id: 'v2-run-5', task_id: 'eval-code-01', category: 'code', complexity: 'simple', model_key: 'qwen3:14b', prompt_total_chars: 2800 });
+  hub.ingestEvent({ type: 'llm.thought', run_id: 'v2-run-5', task_id: 'eval-code-01', step_index: 1, thinking: 'Revisando pricing.js...', tokens_in: 500, tokens_out: 40 });
+  hub.ingestEvent({
+    type: 'file.changed',
+    run_id: 'v2-run-5',
+    task_id: 'eval-code-01',
+    rel_path: 'src/pricing.js',
+    action: 'edited',
+    binary: false,
+    bytes: 4096,
+    sha256: 'abc123',
+    content: 'export const x = 1;\n'.repeat(200),
+    diff: '--- a/src/pricing.js\n+++ b/src/pricing.js\n@@ -1,1 +1,1 @@\n-old\n+new',
+    lines_added: 1,
+    lines_removed: 1,
+    truncated: false,
+    source: 'local_tool',
+  });
+  hub.ingestEvent({
+    type: 'component.event',
+    run_id: 'v2-run-5',
+    task_id: 'eval-code-01',
+    piece_id: 'ep1_verifier',
+    edge_id: 'e_gov_ep1',
+    name: 'run_command(node --test)',
+    status: 'ok',
+    detail: 'run_command -> node --test (exit=0)',
+  });
+
+  // Un llm.thought posterior debe seguir emitiendo event: delta liviano (<3072B) sin el archivo de 4KB
+  sseChunks.length = 0;
+  hub.ingestEvent({ type: 'llm.thought', run_id: 'v2-run-5', task_id: 'eval-code-01', step_index: 2, text_delta: 'Tests OK.', tokens_in: 600, tokens_out: 60 });
+  const deltaFrame = sseChunks.find((c) => c.includes('event: delta'));
+  assert.ok(deltaFrame, 'llm.thought debe emitir event: delta');
+  assert.ok(Buffer.byteLength(deltaFrame, 'utf8') < 3072, `delta excedió 3072B (${Buffer.byteLength(deltaFrame, 'utf8')}B)`);
+  assert.ok(!deltaFrame.includes('export const x = 1;'));
+
+  // Emitir segundo file.changed y verificar SSE dedicado event: file_changed
+  sseChunks.length = 0;
+  hub.ingestEvent({
+    type: 'file.changed',
+    run_id: 'v2-run-5',
+    task_id: 'eval-code-01',
+    rel_path: 'src/pricing.js',
+    action: 'edited',
+    binary: false,
+    bytes: 120,
+    sha256: 'def456',
+    content: 'export const x = 2;\n',
+    diff: '@@ -1,1 +1,1 @@\n-export const x = 1;\n+export const x = 2;',
+    lines_added: 1,
+    lines_removed: 1,
+    truncated: false,
+    source: 'local_tool',
+  });
+  const fileFrame = sseChunks.find((c) => c.includes('event: file_changed'));
+  assert.ok(fileFrame, 'file.changed debe emitir frame SSE dedicado event: file_changed');
+  assert.ok(fileFrame.includes('src/pricing.js'));
+
+  hub.ingestEvent({
+    type: 'task.completed',
+    run_id: 'v2-run-5',
+    task_id: 'eval-code-01',
+    pass: true,
+    ep2_verified: true,
+    deterministic: { pass: true, checks: [{ id: 'unit_tests_pass', pass: true }] },
+    efficiency_metrics: { invocation_duration_v1: 5000, tool_call_count_v1: 3, inference_call_count_v1: 2, token_usage_v1: { in: 600, out: 60 } },
+  });
+
+  const snap = hub.getSnapshot();
+  const task = snap.tasks[0];
+  assert.equal(task.process_phase, 'closed');
+  assert.equal(task.phase_states.warmup.status, 'done');
+  assert.equal(task.phase_states.prompt.status, 'done');
+  assert.equal(task.phase_states.thinking.status, 'done');
+  assert.equal(task.phase_states.editing.status, 'done');
+  assert.equal(task.phase_states.verifying.status, 'done');
+  assert.equal(task.phase_states.closed.status, 'done');
+  assert.equal(task.files.length, 1);
+  assert.equal(task.files[0].rel_path, 'src/pricing.js');
+  assert.equal(task.files[0].revisions, 2);
+  assert.ok(task.steps.length >= 2);
+
+  sseChunks.length = 0;
+  hub.ingestEvent({ type: 'run.finished', run_id: 'v2-run-5', status: 'completed' });
+  assert.ok(sseChunks.some((c) => c.includes('event: reports_updated')), 'run.finished debe notificar reports_updated');
+  hub.removeSseClient(fakeSseRes);
+});
+
+await test('V2-6: Launcher unificado usa tasks=all por defecto, omite --timeout-ms 300000 y soporta engine unificado', async () => {
+  const tmpFile = path.join(os.tmpdir(), `v2-6-${Date.now()}.json`);
+  try {
+    const hub = new LiveVisorHub({
+      localModelsFile: tmpFile,
+      fetchFn: async () => new Response(JSON.stringify({ data: [{ id: 'qwen3:14b' }] }), { status: 200 }),
+    });
+    await hub.activateLocalModel({ target: 'colab_t4', endpointUrl: 'https://mock-colab-v26.trycloudflare.com/v1', modelId: 'qwen3:14b' });
+
+    const spawned = [];
+    const fakeSpawn = (_bin, args) => {
+      const child = new EventEmitter();
+      child.pid = 77777;
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => {};
+      spawned.push({ args, child });
+      return child;
+    };
+
+    const launched = hub.launchBancaRun({ visorOrigin: 'http://127.0.0.1:3010', engine: 'colab_t4', spawnFn: fakeSpawn });
+    assert.equal(launched.ok, true);
+    const args = spawned[0].args;
+    const tasksIdx = args.indexOf('--tasks');
+    assert.ok(tasksIdx >= 0 && args[tasksIdx + 1] === 'all', 'default debe lanzar tanda completa all (24 tareas)');
+    assert.equal(args.includes('--timeout-ms'), false, 'no debe inyectar --timeout-ms 300000 pisando techo de 30m');
+    assert.equal(hub.getActiveRunIds().has(launched.run_id), true);
+
+    spawned[0].child.emit('close', 0);
+    assert.equal(hub.getActiveRunIds().size, 0);
+
+    // Probar engine agy_chico sin desconectar colab_t4
+    const agyLaunched = hub.launchBancaRun({ visorOrigin: 'http://127.0.0.1:3010', engine: 'agy_chico', spawnFn: fakeSpawn });
+    const agyArgs = spawned[1].args;
+    assert.equal(agyArgs[agyArgs.indexOf('--provider') + 1], 'antigravity');
+    assert.equal(agyArgs[agyArgs.indexOf('--model') + 1], 'gemini-4-carbon-low');
+    assert.equal(agyArgs[agyArgs.indexOf('--tasks') + 1], 'all');
+    spawned[1].child.emit('close', 0);
+  } finally {
+    try { fs.unlinkSync(tmpFile); } catch {}
+  }
+});
+
+await test('V2-7: run.aborted registra error visible y stopBancaRun da ventana de gracia antes de SIGKILL', async () => {
+  const hub = new LiveVisorHub({ localModelsFile: path.join(os.tmpdir(), `v2-7-${Date.now()}.json`) });
+  hub.ingestEvent({ type: 'run.started', run_id: 'v2-abort', model: 'qwen3:14b', tasks_total: 24 });
+  hub.ingestEvent({ type: 'run.aborted', run_id: 'v2-abort', reason: 'Context gate: 4096 < 16384' });
+  const snap = hub.getSnapshot();
+  assert.ok(snap.run.error_message.includes('16384'));
+  assert.ok(snap.leaks.some((l) => l.kind === 'run_aborted'));
+
+  // Probar stopBancaRun gracia: envía SIGTERM y NO SIGKILL inmediato
+  const signals = [];
+  const fakeChild = new EventEmitter();
+  fakeChild.pid = null; // fuerza child.kill para test seguro sin tocar process group del test
+  fakeChild.stdout = new PassThrough();
+  fakeChild.stderr = new PassThrough();
+  fakeChild.kill = (sig) => { signals.push(sig); };
+
+  hub.resetState();
+  hub.launchBancaRun({ visorOrigin: 'http://127.0.0.1:3010', engine: 'agy_calibrated', spawnFn: () => fakeChild });
+  const stopRes = hub.stopBancaRun({ graceMs: 60 });
+  assert.equal(stopRes.ok, true);
+  assert.deepEqual(signals, ['SIGTERM'], 'debe enviar solo SIGTERM inicialmente');
+  // Si el proceso cierra limpiamente dentro de la gracia, jamás debe recibir SIGKILL
+  fakeChild.emit('close', 0);
+  await new Promise((r) => setTimeout(r, 90));
+  assert.deepEqual(signals, ['SIGTERM'], 'si cerró tras SIGTERM no debe mandar SIGKILL');
 });
 
 process.stdout.write(`\nTOTAL SUITE VISOR V2: ${passed + failed} tests | PASS: ${passed} | FAIL: ${failed}\n`);
