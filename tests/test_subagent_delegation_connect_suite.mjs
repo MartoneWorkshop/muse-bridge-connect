@@ -318,6 +318,54 @@ try {
       await srv.close();
     }
   });
+
+  // 5. Ajuste 3 — C11 determinístico en Node v20 y Node v26 (ESM .js sin package.json, CJS .js y .mjs)
+  await test('C11-CROSS-NODE: edit_file/write_file revierte ESM roto en .js sin package.json, CJS roto y .mjs roto; permite válidos', () => {
+    const ws = path.join(tmpRoot, 'ws-c11-cross');
+    fs.mkdirSync(ws, { recursive: true });
+
+    // ESM en archivo .js sin package.json (el caso que Node v20 dejaba pasar con exit=0)
+    const esmBase = 'export function append(log, x) {\n  log.push(x);\n  return x;\n}\n';
+    fs.writeFileSync(path.join(ws, 'audit.js'), esmBase, 'utf8');
+    const esmFail = executeLocalTool('edit_file', {
+      path: 'audit.js',
+      old_text: 'export function append(log, x) {',
+      new_text: 'export function append(log, x) { log.push(x); return x; }\nexport function extra() { return 1; }',
+    }, { cwd: ws });
+    assert.equal(esmFail.ok, false, `ESM .js roto debe fallar bajo ${process.version}`);
+    assert.equal(esmFail.code, ERROR_CODES.SYNTAX_ERROR_ROLLED_BACK);
+    assert.equal(esmFail.rolled_back, true);
+    assert.equal(fs.readFileSync(path.join(ws, 'audit.js'), 'utf8'), esmBase);
+
+    // ESM válido en .js sin package.json
+    const esmOk = executeLocalTool('edit_file', {
+      path: 'audit.js',
+      old_text: 'return x;',
+      new_text: 'return x ?? null;',
+    }, { cwd: ws });
+    assert.equal(esmOk.ok, true);
+    assert.equal(esmOk.syntax_checked, true);
+
+    // CJS roto con llave huérfana
+    const cjsBase = 'function sum(a, b) {\n  return a + b;\n}\nmodule.exports = { sum };\n';
+    fs.writeFileSync(path.join(ws, 'cjs.js'), cjsBase, 'utf8');
+    const cjsFail = executeLocalTool('write_file', {
+      path: 'cjs.js',
+      content: 'function sum(a, b) { return a + b; }\n}\nmodule.exports = { sum };\n',
+    }, { cwd: ws });
+    assert.equal(cjsFail.ok, false);
+    assert.equal(cjsFail.code, ERROR_CODES.SYNTAX_ERROR_ROLLED_BACK);
+    assert.equal(fs.readFileSync(path.join(ws, 'cjs.js'), 'utf8'), cjsBase);
+
+    // .mjs roto
+    const mjsFail = executeLocalTool('write_file', {
+      path: 'broken.mjs',
+      content: 'export const x = (\n',
+    }, { cwd: ws });
+    assert.equal(mjsFail.ok, false);
+    assert.equal(mjsFail.code, ERROR_CODES.SYNTAX_ERROR_ROLLED_BACK);
+    assert.equal(fs.existsSync(path.join(ws, 'broken.mjs')), false);
+  });
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 }

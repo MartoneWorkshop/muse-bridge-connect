@@ -319,25 +319,68 @@ export function extractJsExports(source = '') {
   return Array.from(names).sort();
 }
 
+const ESM_SYNTAX_HINT_RE = /(?:^|\n)\s*(?:export\s+(?:default\b|const\b|let\b|var\b|function\b|async\s+function\b|class\b|\{|\*)|import\s+(?:[\w*{}\s,]+\s+from\s+)?['"])/;
+
+function detectJsInputType(absPath, source = '') {
+  const lower = String(absPath || '').toLowerCase();
+  if (lower.endsWith('.mjs')) return 'module';
+  if (lower.endsWith('.cjs')) return 'commonjs';
+  // Para `.js`: revisar package.json más cercano (si declara "type": "module")
+  // o presencia explícita de sintaxis ESM (`import`/`export`), evitando el bug
+  // de Node v20 donde `node --check archivo.js` retorna exit=0 sobre ESM roto.
+  let dir = path.dirname(path.resolve(String(absPath || '.')));
+  for (let i = 0; i < 12; i++) {
+    const pkgPath = path.join(dir, 'package.json');
+    if (fs.existsSync(pkgPath)) {
+      try {
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+        if (pkg?.type === 'module') return 'module';
+        if (pkg?.type === 'commonjs') return 'commonjs';
+      } catch {
+        // continuar con heurística sintáctica
+      }
+      break;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return ESM_SYNTAX_HINT_RE.test(String(source || '')) ? 'module' : 'commonjs';
+}
+
 /**
- * Compuerta C11: verifica sintaxis JS con `node --check` en archivos `.js/.mjs/.cjs`.
+ * Compuerta C11: verifica sintaxis JS con `node --check --input-type=<module|commonjs>`
+ * en archivos `.js/.mjs/.cjs`. Determinístico tanto en Node v20 como en Node v22+/v26.
  */
 export function checkJsSyntax(absPath) {
   if (!JS_SYNTAX_EXT_RE.test(String(absPath || ''))) {
     return { ok: true, skipped: true };
   }
-  const res = spawnSync(process.execPath, ['--check', absPath], {
+  let source = '';
+  try {
+    source = fs.readFileSync(absPath, 'utf8');
+  } catch (readErr) {
+    return {
+      ok: false,
+      skipped: false,
+      error: readErr?.message || String(readErr),
+    };
+  }
+  const inputType = detectJsInputType(absPath, source);
+  const res = spawnSync(process.execPath, ['--check', `--input-type=${inputType}`], {
+    input: source,
     encoding: 'utf8',
     timeout: 5000,
     maxBuffer: 512 * 1024,
   });
   if (!res.error && (res.status ?? 1) === 0) {
-    return { ok: true, skipped: false };
+    return { ok: true, skipped: false, input_type: inputType };
   }
   const detail = String(res.stderr || res.stdout || res.error?.message || `exit=${res.status}`).trim();
   return {
     ok: false,
     skipped: false,
+    input_type: inputType,
     error: detail.length > 600 ? detail.slice(0, 600) : detail,
   };
 }
