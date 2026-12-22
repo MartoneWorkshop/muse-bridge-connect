@@ -8,7 +8,9 @@
  * Implementado bajo gobernanza INAGATE.
  */
 
+import fs from 'node:fs';
 import { GatewayError, ERROR_CODES, safeErrorMessage } from '../errors.mjs';
+import { buildFileChangeRecord } from '../visor/diff-utils.mjs';
 import {
   ABORT_ORIGINS,
   DEFAULT_ADAPTER_TIMEOUTS,
@@ -1514,6 +1516,20 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
             }
 
             const allowedToolNames = new Set(selectWorkspaceTools(request.taskCategory || request.category).map((t) => t.function.name));
+            const isFileMutationTool = tName === 'edit_file' || tName === 'write_file';
+            let prevFileBuf = null;
+            let resolvedMutTarget = null;
+            if (isFileMutationTool && request.cwd && parsedArgs.path) {
+              try {
+                resolvedMutTarget = resolveInsideCwd(request.cwd, String(parsedArgs.path));
+                if (fs.existsSync(resolvedMutTarget.abs) && fs.statSync(resolvedMutTarget.abs).isFile()) {
+                  prevFileBuf = fs.readFileSync(resolvedMutTarget.abs);
+                }
+              } catch {
+                resolvedMutTarget = null;
+                prevFileBuf = null;
+              }
+            }
             const toolStart = Date.now();
             const result = allowedToolNames.has(tName) ? executeLocalTool(tName, tArgs, {
               cwd: request.cwd,
@@ -1521,6 +1537,29 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
             }) : { ok: false, error: `Tool '${tName}' no permitida para la categoría '${request.taskCategory || request.category || 'sin_categoria'}'. Permitidas: ${[...allowedToolNames].join(', ')}.` };
             const toolDurationMs = Date.now() - toolStart;
             let relPath = result.path || previewPath;
+            if (isFileMutationTool && result.ok && typeof request.onStreamEvent === 'function' && request.cwd && relPath) {
+              try {
+                const targetInfo = resolvedMutTarget || resolveInsideCwd(request.cwd, relPath);
+                if (fs.existsSync(targetInfo.abs) && fs.statSync(targetInfo.abs).isFile()) {
+                  const nextFileBuf = fs.readFileSync(targetInfo.abs);
+                  const changeRec = buildFileChangeRecord({
+                    relPath: targetInfo.rel,
+                    prevBuffer: prevFileBuf,
+                    nextBuffer: nextFileBuf,
+                    action: prevFileBuf === null ? 'created' : 'edited',
+                    source: 'local_tool',
+                  });
+                  request.onStreamEvent({
+                    type: 'file_changed',
+                    step_index: turn,
+                    tool_name: tName,
+                    ...changeRec,
+                  });
+                }
+              } catch {
+                // Non-fatal: live file event capture never interrupts tool execution
+              }
+            }
             traceState.toolsExecuted.push({
               turn_index: turn,
               name: tName,
