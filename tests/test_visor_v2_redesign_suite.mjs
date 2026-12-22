@@ -17,6 +17,15 @@ import {
   buildUnifiedDiff,
   isBinaryBuffer,
 } from '../src/visor/diff-utils.mjs';
+import {
+  deleteReport,
+  getReportDetail,
+  getReportRawMarkdown,
+  getReportTaskTranscript,
+  isProtectedReport,
+  isValidRunId,
+  listReports,
+} from '../src/visor/reports-store.mjs';
 
 let passed = 0;
 let failed = 0;
@@ -232,6 +241,152 @@ await test('V2-2: GenericOpenAICompatAdapter emite file_changed con diff y conte
     assert.equal(writeEv.content, 'export const mul = (a, b) => a * b;\n');
   } finally {
     fs.rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
+function createMockReportsFixture() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'inagate-v2-reports-'));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'inagate-v2-outside-'));
+  fs.writeFileSync(path.join(outside, 'keep.txt'), 'NO BORRAR', 'utf8');
+
+  const writeRun = (runId, { createdAt, model = 'qwen3:14b', passed = 1, total = 1, runStatus = 'completed', withFileChanges = false, r02Leak = false } = {}) => {
+    const dir = path.join(root, runId);
+    fs.mkdirSync(path.join(dir, 'transcripts'), { recursive: true });
+    const summary = {
+      run_id: runId,
+      harness_version: 'harness-v2',
+      model_key: model,
+      mode: 'v2_gateway',
+      db_target: 'bridge_staging',
+      created_at: createdAt,
+      run_status: runStatus,
+      planned_tasks: 24,
+      total_tasks: total,
+      total_trials: total,
+      passed_trials: passed,
+      outcome_pass_rate: total ? passed / total : 0,
+      efficiency_totals: { total_tokens: 12000, total_duration_ms: 45000, avg_duration_ms: 45000, total_tool_calls: 4, total_inference_calls: 3, total_cost_usd: null },
+      by_category: { code: { tasks: total, trials: total, passed_trials: passed, outcome_pass_rate: total ? passed / total : 0 } },
+      tasks: [{ task_id: 'eval-code-01', category: 'code', complexity: 'simple', trials: 1, passed, pass_at_1: passed, pass_pow_k: passed, total_duration_ms: 45000, max_duration_ms: 45000, exceeded_task_timeout: false }],
+    };
+    const evalRun = {
+      ...summary,
+      results: [{
+        task_id: 'eval-code-01',
+        title: 'Pricing fix',
+        category: 'code',
+        complexity: 'simple',
+        trials: [{
+          task_id: 'eval-code-01',
+          trial: 1,
+          pass: passed > 0,
+          model_key: model,
+          error: passed > 0 ? null : 'FAIL_CHECK',
+          deterministic: { pass: passed > 0, checks: [{ id: 'unit_tests_pass', pass: passed > 0, detail: 'ok' }] },
+          efficiency_metrics: { invocation_duration_v1: 45000, tool_call_count_v1: 4, inference_call_count_v1: 3, token_usage_v1: { in: 10000, out: 2000, total: 12000 } },
+        }],
+      }],
+    };
+    const md = `# Evaluation Harness Report — \`${runId}\`\n\n- **Model:** \`${model}\`\n${r02Leak ? 'BLOQUE DE PLATAFORMA EP-1 leak\n' : ''}`;
+    fs.writeFileSync(path.join(dir, 'summary.json'), JSON.stringify(summary, null, 2), 'utf8');
+    fs.writeFileSync(path.join(dir, 'eval_run.json'), JSON.stringify(evalRun, null, 2), 'utf8');
+    fs.writeFileSync(path.join(dir, 'REPORT.md'), md, 'utf8');
+    const transcript = {
+      task_id: 'eval-code-01',
+      mode: 'v2_gateway',
+      trial: 1,
+      pass: passed > 0,
+      model_key: model,
+      task_prompt: 'Corregí `src/pricing.js`.',
+      response_text: r02Leak ? 'Listo standing_instructions' : 'Corregido y verificado.',
+      deterministic: { pass: passed > 0, checks: [{ id: 'unit_tests_pass', pass: passed > 0, detail: 'exit=0' }] },
+      ...(withFileChanges ? {
+        file_changes: [{
+          rel_path: 'src/pricing.js',
+          action: 'edited',
+          binary: false,
+          bytes: 42,
+          lines_added: 2,
+          lines_removed: 1,
+          truncated: false,
+          diff: '--- a/src/pricing.js\n+++ b/src/pricing.js\n@@ -1,1 +1,2 @@\n-old\n+new\n+line2',
+          content: 'new\nline2\n',
+        }],
+      } : {}),
+    };
+    fs.writeFileSync(path.join(dir, 'transcripts', 'eval-code-01-v2_gateway-t1.json'), JSON.stringify(transcript, null, 2), 'utf8');
+  };
+
+  writeRun('baseline-v0', { createdAt: '2026-12-10T10:00:00.000Z', model: 'carbon' });
+  writeRun('fase9-cuentas', { createdAt: '2026-12-19T12:00:00.000Z', model: 'calibrated' });
+  writeRun('live-100', { createdAt: '2026-12-22T12:00:00.000Z', model: 'qwen3:14b', withFileChanges: true, r02Leak: true });
+  writeRun('live-active', { createdAt: '2026-12-22T14:00:00.000Z', model: 'qwen3:32b', runStatus: 'running', passed: 0 });
+  fs.symlinkSync(outside, path.join(root, 'bad-symlink'));
+  return { root, outside };
+}
+
+await test('V2-3: reports-store lista corridas ordenadas, marca protected/is_running, lee detalle, raw y transcript con R-02', () => {
+  const { root, outside } = createMockReportsFixture();
+  try {
+    assert.equal(isValidRunId('live-100'), true);
+    assert.equal(isValidRunId('../escape'), false);
+    assert.equal(isValidRunId('..'), false);
+    assert.equal(isProtectedReport('baseline-v0'), true);
+    assert.equal(isProtectedReport('fase9-cuentas'), true);
+    assert.equal(isProtectedReport('live-100'), false);
+
+    const active = new Set(['live-active']);
+    const list = listReports({ resultsDir: root, activeRunIds: active });
+    assert.equal(list.length, 4, 'symlink apuntando afuera no debe listarse como informe válido');
+    assert.equal(list[0].run_id, 'live-active');
+    assert.equal(list[1].run_id, 'live-100');
+    assert.equal(list.find((r) => r.run_id === 'baseline-v0').protected, true);
+    assert.equal(list.find((r) => r.run_id === 'fase9-cuentas').protected, true);
+    assert.equal(list.find((r) => r.run_id === 'live-100').protected, false);
+    assert.equal(list.find((r) => r.run_id === 'live-active').is_running, true);
+
+    const detail = getReportDetail('live-100', { resultsDir: root, activeRunIds: active });
+    assert.equal(detail.ok, true);
+    assert.ok(!detail.report.report_md.includes('BLOQUE DE PLATAFORMA EP-1'));
+    assert.equal(detail.report.tasks.length, 1);
+    assert.equal(detail.report.files_summary.length, 1);
+    assert.equal(detail.report.files_summary[0].rel_path, 'src/pricing.js');
+
+    const tr = getReportTaskTranscript('live-100', 'eval-code-01', { resultsDir: root });
+    assert.equal(tr.ok, true);
+    assert.ok(!tr.transcript.response_text.includes('standing_instructions'));
+    assert.equal(tr.transcript.file_changes.length, 1);
+
+    const raw = getReportRawMarkdown('live-100', { resultsDir: root });
+    assert.equal(raw.ok, true);
+    assert.equal(raw.filename, 'live-100-REPORT.md');
+    assert.ok(!raw.markdown.includes('BLOQUE DE PLATAFORMA EP-1'));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+await test('V2-4: deleteReport bloquea traversal (400), symlinks (400), protegidas (403) y activas (409), y borra live-100 (200)', () => {
+  const { root, outside } = createMockReportsFixture();
+  try {
+    const active = new Set(['live-active']);
+    assert.equal(deleteReport('../escape', { resultsDir: root, activeRunIds: active }).status, 400);
+    assert.equal(deleteReport('bad-symlink', { resultsDir: root, activeRunIds: active }).status, 400);
+    assert.equal(fs.existsSync(path.join(outside, 'keep.txt')), true, 'symlink target externo jamás debe tocarse');
+    assert.equal(deleteReport('baseline-v0', { resultsDir: root, activeRunIds: active }).status, 403);
+    assert.equal(deleteReport('fase9-cuentas', { resultsDir: root, activeRunIds: active }).status, 403);
+    assert.equal(deleteReport('live-active', { resultsDir: root, activeRunIds: active }).status, 409);
+
+    const delOk = deleteReport('live-100', { resultsDir: root, activeRunIds: active });
+    assert.equal(delOk.ok, true);
+    assert.equal(delOk.status, 200);
+    assert.equal(delOk.deleted, 'live-100');
+    assert.equal(fs.existsSync(path.join(root, 'live-100')), false);
+    assert.equal(deleteReport('live-100', { resultsDir: root, activeRunIds: active }).status, 404);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
   }
 });
 
