@@ -1265,6 +1265,8 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
       let inferenceTurns = 0;
       let retriesUsed = 0;
       let checkpointSignaled = false;
+      let checkpointTurnIndex = null;
+      let forcedClosureNoTools = false;
       let verificationRetrySkippedReason = null;
       let harnessVerification = null;
       let lastVerification = { ok: true, issues: [] };
@@ -1284,6 +1286,7 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
           : (turn - 1) / maxTurns;
         if (!checkpointSignaled && turn > 1 && budgetFraction >= 0.7) {
           checkpointSignaled = true;
+          checkpointTurnIndex = turn;
           messages.push({
             role: 'user',
             content: [
@@ -1301,6 +1304,26 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
             });
           }
         }
+        // Si tras el checkpoint 70% el modelo sigue en bucle de tools o el reloj llega >=85%,
+        // deshabilitar tools en el turno final para forzar cierre textual verificable antes del timeout.
+        const shouldForceNoToolsClosure = enableTools && checkpointSignaled && !forcedClosureNoTools && (
+          budgetFraction >= 0.85 || (checkpointTurnIndex !== null && turn > checkpointTurnIndex)
+        );
+        if (shouldForceNoToolsClosure) {
+          forcedClosureNoTools = true;
+          messages.push({
+            role: 'user',
+            content: '[CIERRE FORZADO POR RELOJ] Queda poco tiempo: herramientas deshabilitadas para este turno final. Respondé AHORA en español con resumen concreto y evidencia verificada de lo hecho y lo pendiente.',
+          });
+          if (typeof request.onStreamEvent === 'function') {
+            request.onStreamEvent({
+              type: 'thought',
+              step_index: turn,
+              thinking: `[CIERRE FORZADO] presupuesto ~${Math.round(budgetFraction * 100)}%: tools deshabilitadas en turno final para garantizar respuesta antes del timeout.`,
+              tool_calls: [],
+            });
+          }
+        }
         inferenceTurns += 1;
         traceState.inferenceTurnsStarted = inferenceTurns;
         const turnRes = await invokeTurnWithFirstTokenRetry({
@@ -1309,7 +1332,7 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
           model: requestedModel,
           messages: compactMessagesWindow(messages, { maxContextChars }),
           effort: request.effort || null,
-          withTools: enableTools,
+          withTools: enableTools && !forcedClosureNoTools,
           stepIndex: turn,
         });
 
@@ -1568,6 +1591,7 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
           verification_retry_skipped_reason: verificationRetrySkippedReason,
           harness_verification: harnessVerification,
           budget_checkpoint_signaled: checkpointSignaled,
+          forced_closure_no_tools: forcedClosureNoTools,
           keep_alive: effectiveKeepAlive,
           tools_offered: enableTools ? selectWorkspaceTools(request.taskCategory || request.category).map((t) => t.function.name) : [],
           usage: totalUsage,

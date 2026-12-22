@@ -21,6 +21,7 @@ import {
   resolveCompatTimeouts,
 } from '../src/adapters/openai-compat.mjs';
 import {
+  executeLocalTool,
   runHarnessVerification,
   selectWorkspaceTools,
 } from '../src/adapters/local-tools.mjs';
@@ -476,6 +477,64 @@ await test('HI-11: checkpoint 70% no choca con verificación retry — prioriza 
   assert.ok(text.includes('Entrega parcial verificable'), 'preserva respuesta parcial del modelo');
   assert.ok(text.includes('cierre prioritario: budget_checkpoint_70'), 'marca cierre prioritario honesto');
   assert.ok(thoughts.some((t) => t.includes('CIERRE PRIORITARIO')));
+});
+
+await test('HI-12: edit_file tolera diferencias de espacios/indentación con match único y rechaza ambiguo fail-closed', async () => {
+  const dir = tmpWorkspace({
+    'src/tasks.js': 'export function transitionTask(task, nextStatus) {\n  if (!task) {\n    throw new Error("INVALID_TASK");\n  }\n  return { ...task, status: nextStatus };\n}\n',
+    'src/dup.js': 'function a() {\n  return 1;\n}\nfunction b() {\n  return 1;\n}\n',
+  });
+  // Indentación distinta (4 espacios en vez de 2) pero match único en el archivo -> aplica limpio
+  const okRes = executeLocalTool('edit_file', {
+    path: 'src/tasks.js',
+    old_text: '    if (!task) {  \n      throw new Error("INVALID_TASK");\n    }',
+    new_text: '  if (!task || !task.status) {\n    throw new Error("INVALID_TASK");\n  }',
+  }, { cwd: dir });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.matched_by, 'line_normalized');
+  assert.ok(fs.readFileSync(path.join(dir, 'src/tasks.js'), 'utf8').includes('!task.status'));
+
+  // Bloque repetido 2 veces -> fail-closed (no edita a ciegas)
+  const ambRes = executeLocalTool('edit_file', {
+    path: 'src/dup.js',
+    old_text: '    return 1;',
+    new_text: '  return 2;',
+  }, { cwd: dir });
+  assert.equal(ambRes.ok, false);
+  assert.ok(ambRes.error.includes('múltiples veces'));
+});
+
+await test('HI-13: cierre forzado sin tools si el modelo ignora checkpoint 70% y vuelve a llamar tools', async () => {
+  const dir = tmpWorkspace({ 'a.txt': 'hola\n' });
+  const captured = [];
+  const steps = [
+    async () => {
+      await new Promise((r) => setTimeout(r, 1450));
+      return jsonResponse(toolCall('read_file', { path: 'a.txt' }, 'c1'));
+    },
+    // Turno 2 (ya pasó 70%): modelo ignora checkpoint e intenta llamar otra tool
+    toolCall('list_dir', { path: '.' }, 'c2'),
+    // Turno 3: harness deshabilita tools -> modelo entrega cierre textual verificable
+    { content: 'Cierre forzado cumplido: leí a.txt (hola) y detengo frentes nuevos.' },
+  ];
+  const adapter = new GenericOpenAICompatAdapter({
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    fetchFn: scriptedFetch(steps, captured),
+  });
+  const { raw } = await collect(adapter, {
+    taskId: 'hi-13',
+    model: 'qwen3:14b',
+    prompt: 'Leé `a.txt` y resumí.',
+    cwd: dir,
+    stream: false,
+    taskCategory: 'research',
+    timeoutMs: 2000,
+  });
+  assert.equal(captured.length, 3);
+  assert.ok(Array.isArray(captured[1].tools), 'turno de checkpoint 70% aún ofrece tools');
+  assert.equal(captured[2].tools, undefined, 'turno final post-checkpoint deshabilita tools');
+  assert.ok(JSON.stringify(captured[2].messages).includes('CIERRE FORZADO POR RELOJ'));
+  assert.equal(raw.forced_closure_no_tools, true);
 });
 
 console.log(`\nHarness improvements suite: ${passed} passed, ${failed} failed`);

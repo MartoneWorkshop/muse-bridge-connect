@@ -1034,6 +1034,63 @@ await test('VL-13: reintento 524 sin alterar reasoning_effort + recomendaciones 
     hub.ingestEvent({ type: 'run.finished', run_id: 'vl13', status: 'error' });
   });
 
+await test('VL-14: Skills refleja by_tier/implementada, Gateway no cuadriplica timeout, EP-1 no culpa error de proveedor y deltas no inflan inference_calls', async () => {
+  const { RECOMMENDATION_REGISTRY } = await import('../src/visor/live-hub.mjs');
+  assert.equal(RECOMMENDATION_REGISTRY.skills.estado, 'implementada');
+  assert.ok(!RECOMMENDATION_REGISTRY.gateway_local.motivo.includes('con reasoning_effort=low'));
+  assert.ok(RECOMMENDATION_REGISTRY.gateway_local.motivo.includes('16384'));
+
+  const hub = new LiveVisorHub({});
+  hub.ingestEvent({ type: 'run.started', run_id: 'vl14', tasks_total: 2, model: 'qwen3:14b' });
+  hub.ingestEvent({
+    type: 'task.arrived', run_id: 'vl14', task_id: 'eval-code-01', model_key: 'qwen3:14b',
+    bridge_tools_stats: { count: 6, def_chars: 2514, profile: 'hot_worker' },
+  });
+  // 10 deltas de streaming -> no deben inflar inference_calls a 10
+  for (let i = 0; i < 10; i++) {
+    hub.ingestEvent({ type: 'llm.thought', run_id: 'vl14', task_id: 'eval-code-01', step_index: 1, text_delta: `tok${i} ` });
+  }
+  assert.equal(hub.getSnapshot().tasks[0].inference_calls, 1, 'deltas de stream no inflan inference_calls');
+  hub.ingestEvent({
+    type: 'task.completed', run_id: 'vl14', task_id: 'eval-code-01', pass: true,
+    deterministic: { pass: true, checks: [{ id: 'ok', pass: true }] },
+    efficiency_metrics: { tool_call_count_v1: 3, inference_call_count_v1: 3, invocation_duration_v1: 10000, token_usage_v1: { in: 5000, out: 1000 } },
+  });
+
+  // Tarea 2: falla por local_total_timeout (emite gateway_error + task.completed con error)
+  hub.ingestEvent({
+    type: 'task.arrived', run_id: 'vl14', task_id: 'eval-code-03', model_key: 'qwen3:14b',
+    bridge_tools_stats: { count: 6, def_chars: 2514, profile: 'hot_worker' },
+  });
+  hub.ingestEvent({
+    type: 'component.event', run_id: 'vl14', task_id: 'eval-code-03',
+    piece_id: 'gateway_local', edge_id: 'e_emp_gw', name: 'gateway_error', status: 'error',
+    detail: 'PROVIDER_ABORTED [local_total_timeout]',
+    error_detail: { code: 'PROVIDER_ABORTED', abort_origin: 'local_total_timeout' },
+  });
+  hub.ingestEvent({
+    type: 'task.completed', run_id: 'vl14', task_id: 'eval-code-03', pass: false,
+    error: 'PROVIDER_ABORTED [local_total_timeout]: Timeout total local excedido',
+    error_detail: { code: 'PROVIDER_ABORTED', abort_origin: 'local_total_timeout' },
+    deterministic: { pass: false, empty_closure_detected: true, checks: [{ id: 'unit_tests_pass', type: 'exit_code', pass: false }] },
+    efficiency_metrics: { tool_call_count_v1: 6, inference_call_count_v1: 7, invocation_duration_v1: 600000, token_usage_v1: { in: 28000, out: 6000 } },
+  });
+
+  const snap = hub.getSnapshot();
+  const skillsPiece = snap.pieces.find((p) => p.id === 'skills');
+  assert.equal(skillsPiece.by_tier.chico.tasks, 2, 'Skills debe contabilizar tareas en by_tier.chico');
+  assert.equal(skillsPiece.by_tier.chico.passed, 1);
+
+  const gwRec = snap.recommendations.find((r) => r.piece_id === 'gateway_local');
+  assert.equal(gwRec.hallazgos, 1, '1 timeout no debe cuadriplicarse a 4 hallazgos en Gateway local');
+
+  const ep1Piece = snap.pieces.find((p) => p.id === 'ep1_verifier');
+  assert.equal(ep1Piece.failures_count, 0, 'error de proveedor no debe inflar hallazgos de EP-1');
+  assert.equal(ep1Piece.where_it_fails.length, 0);
+
+  hub.ingestEvent({ type: 'run.finished', run_id: 'vl14', status: 'completed' });
+});
+
 process.stdout.write(`\n====================================================\n`);
 process.stdout.write(`TOTAL SUITE VISOR EN VIVO FASE 1: ${passed + failed} tests | PASS: ${passed} | FAIL: ${failed}\n`);
 process.stdout.write(`====================================================\n`);

@@ -291,6 +291,62 @@ export function executeLocalTool(name, rawArgs, { cwd, sandboxEnv = null } = {})
           firstIdx = content.indexOf(candidateOld);
         }
       }
+      // Fallback seguro por líneas (trimEnd -> trim -> puntuación Unicode, igual que fs-patch.mjs):
+      // solo aplica cuando el bloque aparece UNA sola vez en todo el archivo (fail-closed si ambiguo).
+      if (firstIdx < 0) {
+        const cleanOld = /^\d{1,5}:\s/m.test(oldText) ? stripNumPrefix(normCr(oldText)) : normCr(oldText);
+        const cleanNew = /^\d{1,5}:\s/m.test(newText) ? stripNumPrefix(normCr(newText)) : normCr(newText);
+        const mapPunct = (s) => s
+          .replace(/[\u2010-\u2015\u2212]/g, '-')
+          .replace(/[\u2018-\u201B]/g, "'")
+          .replace(/[\u201C-\u201F]/g, '"')
+          .replace(/[\u00A0\u2002-\u200A\u202F\u205F\u3000]/g, ' ');
+        const eqPass = (a, b, pass) => {
+          if (pass === 1) return a.trimEnd() === b.trimEnd();
+          if (pass === 2) return a.trim() === b.trim();
+          return mapPunct(a.trim()) === mapPunct(b.trim());
+        };
+        const fileLines = normCr(content).split('\n');
+        const oldLines = cleanOld.split('\n');
+        if (oldLines.length > 0 && oldLines.some((l) => l.trim().length > 0) && oldLines.length <= fileLines.length) {
+          let matchedStart = -1;
+          let matchCount = 0;
+          for (let pass = 1; pass <= 3; pass++) {
+            const hits = [];
+            const maxStart = fileLines.length - oldLines.length;
+            for (let i = 0; i <= maxStart; i++) {
+              let ok = true;
+              for (let j = 0; j < oldLines.length; j++) {
+                if (!eqPass(fileLines[i + j], oldLines[j], pass)) { ok = false; break; }
+              }
+              if (ok) hits.push(i);
+            }
+            if (hits.length === 1) {
+              matchedStart = hits[0];
+              matchCount = 1;
+              break;
+            }
+            if (hits.length > 1) {
+              matchCount = hits.length;
+              break;
+            }
+          }
+          if (matchCount > 1) {
+            return { ok: false, error: `old_text aparece múltiples veces en ${rel}; incluí más líneas de contexto.` };
+          }
+          if (matchCount === 1 && matchedStart >= 0) {
+            const newLines = cleanNew.split('\n');
+            const replacedLines = [
+              ...fileLines.slice(0, matchedStart),
+              ...newLines,
+              ...fileLines.slice(matchedStart + oldLines.length),
+            ];
+            const updated = replacedLines.join('\n');
+            fs.writeFileSync(abs, updated, 'utf8');
+            return { ok: true, path: rel, bytes: Buffer.byteLength(updated, 'utf8'), matched_by: 'line_normalized' };
+          }
+        }
+      }
       if (firstIdx < 0) {
         const lines = content.split('\n');
         const excerpt = lines.length <= 140

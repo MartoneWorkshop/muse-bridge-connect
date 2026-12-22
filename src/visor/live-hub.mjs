@@ -138,14 +138,19 @@ function emptyPieceStats(def) {
   };
 }
 
+function countPieceFindings(piece) {
+  return Math.max(Number(piece.failures_count || 0), Number(piece.leaks_count || 0)) + Number(piece.stalls_count || 0);
+}
+
 function deriveMicroDecision(piece) {
-  const fails = piece.failures_count + piece.leaks_count + piece.stalls_count;
+  const fails = countPieceFindings(piece);
   const c = piece.by_tier.chico;
   const g = piece.by_tier.grande;
   const cAvgTok = c.tasks ? Math.round(c.tokens / c.tasks) : 0;
   const gAvgTok = g.tasks ? Math.round(g.tokens / g.tasks) : 0;
+  const avgCharsPerOp = piece.ops_count > 0 ? Math.round(piece.chars_total / piece.ops_count) : piece.chars_total;
 
-  if (piece.id === 'skills' && (piece.chars_total > 4000 || fails > 0)) {
+  if (piece.id === 'skills' && (fails > 0 || avgCharsPerOp > 6500)) {
     return 'Podar definiciones de tools por categoría/perfil para bajar tokens de entrada en modelos chicos y evitar UNKNOWN_TOOL en grandes.';
   }
   if (piece.id === 'subtree_budget' && (piece.leaks_count > 0 || fails > 0)) {
@@ -176,19 +181,43 @@ function deriveMicroDecision(piece) {
 // Registro de recomendaciones (micro-decisiones): ninguna queda ignorada.
 // Cada una lleva estado explicito: implementada | pendiente | no_aplica + motivo.
 export const RECOMMENDATION_REGISTRY = Object.freeze({
-  gateway_local: { estado: 'implementada', motivo: 'Heartbeat llm.waiting, umbral 90s primer token, streaming SSE obligatorio, reintento unico ante 502/503/504/524 con reasoning_effort=low y circuit-breaker de banca ante tunel muerto (2026-12-20).' },
-  skills: { estado: 'pendiente', motivo: 'Podar tools por categoria cambia el contrato del prompt: requiere tanda con compuerta y banca comparativa, no parche en vivo.' },
-  subtree_budget: { estado: 'pendiente', motivo: 'Corte duro pause_for_human es decision de gobernanza de Martone; el visor ya no culpa a presupuesto por stalls ajenos (VL-8).' },
-  ep1_verifier: { estado: 'pendiente', motivo: 'Reforzar ejemplos negativos en PromptAssembler requiere banca A/B para no degradar modelos grandes.' },
-  governance: { estado: 'no_aplica', motivo: 'output_guardrail ok=false ante entrega vacia por error de proveedor es el guardrail funcionando, no una fuga a endurecer.' },
-  trusted_employee: { estado: 'pendiente', motivo: 'Compactar sec_history/sec_instructions requiere medir tokens antes/despues en banca.' },
+  gateway_local: {
+    estado: 'implementada',
+    motivo: 'Perfil local 300s/120s, warm-up resiliente /api/ps+/api/generate (sin stream:false), gate context_length=16384, keep_alive 30m, prefijo KV inmutable, cierre prioritario/forzado 70%/85%, retry 524 sin alterar reasoning_effort y circuit-breaker 530 (2026-12-22).',
+  },
+  skills: {
+    estado: 'implementada',
+    motivo: 'Poda de tools por categoría activa (selectWorkspaceTools: 3 tools read-only en research/governance, 6 en code/coordination) y edit_file tolerante a espacios/indentación con match único (2026-12-22).',
+  },
+  subtree_budget: {
+    estado: 'pendiente',
+    motivo: 'Presupuesto 100k tokens/tarea (8d73ab9) y checkpoint 70% con cierre prioritario activos; corte duro pause_for_human queda bajo decisión de gobernanza de Martone.',
+  },
+  ep1_verifier: {
+    estado: 'pendiente',
+    motivo: 'Verificación pre-cierre determinista por el harness (runHarnessVerification + verifyCandidateClosure) implementada y timeouts de proveedor ya no contaminan EP-1; ejemplos negativos en PromptAssembler quedan pendientes de banca A/B.',
+  },
+  governance: {
+    estado: 'no_aplica',
+    motivo: 'output_guardrail se omite cuando no hay salida por error de proveedor (0 falsos hallazgos en Gobernanza); ante entrega vacía sin error de proveedor bloquea correctamente.',
+  },
+  trusted_employee: {
+    estado: 'pendiente',
+    motivo: 'context_length=16384 y prefijo KV inmutable ya activos; compactar sec_history/sec_instructions requiere medir tokens antes/después en banca.',
+  },
 });
 export function deriveRecommendations(pieces) {
   return pieces.filter((pc) => pc.micro_decision && pc.ops_count + pc.failures_count + pc.leaks_count + pc.stalls_count > 0)
     .map((pc) => {
       const reg = RECOMMENDATION_REGISTRY[pc.id] || { estado: 'pendiente', motivo: 'Sin evaluacion registrada: queda pendiente explicita, no ignorada.' };
-      return { piece_id: pc.id, piece_name: pc.name, recomendacion: pc.micro_decision, estado: reg.estado, motivo: reg.motivo,
-        hallazgos: pc.failures_count + pc.leaks_count + pc.stalls_count };
+      return {
+        piece_id: pc.id,
+        piece_name: pc.name,
+        recomendacion: pc.micro_decision,
+        estado: reg.estado,
+        motivo: reg.motivo,
+        hallazgos: countPieceFindings(pc),
+      };
     });
 }
 
@@ -923,10 +952,11 @@ export class LiveVisorHub {
         if (Array.isArray(evt.tool_calls) && evt.tool_calls.length > 0) {
           task.tool_calls += evt.tool_calls.length;
         }
-        task.inference_calls += 1;
-
         const rawExcerpt = String(evt.thinking || evt.thinking_excerpt || evt.text_delta || '');
         const isDeltaOnly = !evt.thinking && !evt.thinking_excerpt && Boolean(evt.text_delta);
+        if (!isDeltaOnly || task.inference_calls === 0) {
+          task.inference_calls += 1;
+        }
         // UN solo pensamiento continuo por tarea: los pasos/turnos se fusionan
         // con deduplicación de solapes, nunca fragmentos #1/#2/#3 repetidos.
         let entry = task.thoughts[0];
@@ -1105,7 +1135,7 @@ export class LiveVisorHub {
         // Actualizar métricas por modelo chico vs grande en todas las piezas activas del turno
         const tier = task.model_tier || 'chico';
         const totalTok = task.tokens_in + task.tokens_out;
-        for (const pid of ['trusted_employee', 'gateway_local', 'governance', 'ep1_verifier', 'subtree_budget']) {
+        for (const pid of ['trusted_employee', 'skills', 'memory', 'gateway_local', 'governance', 'ep1_verifier', 'subtree_budget']) {
           const p = this._piece(pid);
           if (!p) continue;
           const b = p.by_tier[tier];
@@ -1127,14 +1157,17 @@ export class LiveVisorHub {
         if (evt.pass) runObj.tasks_passed += 1;
       }
 
-      // Actualizar Gateway + EP-1 + Bridge + Leaks al cierre del trial
+      // Actualizar Gateway + EP-1 + Bridge + Leaks al cierre del trial (sin cuadriplicar el mismo error)
+      const gwAlreadyRecordedForTask = Boolean(
+        evt.task_id && this.state.leaksSeen.has(`${evt.task_id}:runtime_error:gateway_local`)
+      );
       const gw = this._piece('gateway_local');
       if (gw) {
         gw.status = evt.error ? 'fail' : 'ok';
         gw.tokens_total += Number(tok.in || 0) + Number(tok.out || 0);
         gw.latency_ms_total += durMs;
         if (evt.error) {
-          gw.failures_count += 1;
+          if (!gwAlreadyRecordedForTask) gw.failures_count += 1;
           if (!gw.where_it_fails.includes(evt.error)) gw.where_it_fails.push(evt.error);
           gw.last_detail = `ERROR: ${evt.error}`;
         } else {
@@ -1149,7 +1182,7 @@ export class LiveVisorHub {
         packetLabel: evt.error ? 'FALLA' : `${evt.task_id}`,
         packetKind: evt.error ? 'leak' : (evt.pass ? 'ok' : 'flow'),
       });
-      if (evt.error) {
+      if (evt.error && !gwAlreadyRecordedForTask) {
         const eGw = this._edge('e_emp_gw');
         if (eGw) eGw.leak_count += 1;
         this._recordLeak({
@@ -1168,14 +1201,19 @@ export class LiveVisorHub {
       const ep1 = this._piece('ep1_verifier');
       if (ep1) {
         ep1.ops_count += 1;
-        ep1.status = evt.pass ? 'ok' : 'fail';
-        if (!evt.pass) {
+        if (evt.pass) {
+          ep1.status = 'ok';
+          ep1.last_detail = `PASS (${det.checks?.length || 0} checks)`;
+        } else if (isProviderFailure) {
+          // Timeout o corte del gateway/túnel: no culpar ni inflar hallazgos en EP-1 Verificación.
+          ep1.status = ep1.failures_count > 0 ? 'fail' : 'ok';
+          ep1.last_detail = `Sin entrega (error de proveedor en ${evt.task_id})`;
+        } else {
+          ep1.status = 'fail';
           ep1.failures_count += 1;
           const reason = failedChecks.map((c) => c.id).join(', ') || evt.error || 'ep2_verified=false';
           if (!ep1.where_it_fails.includes(reason)) ep1.where_it_fails.push(reason);
           ep1.last_detail = `NO PASA: ${reason}`;
-        } else {
-          ep1.last_detail = `PASS (${det.checks?.length || 0} checks)`;
         }
         this._pushOp('ep1_verifier', `${evt.task_id}: ${ep1.last_detail}`);
       }
