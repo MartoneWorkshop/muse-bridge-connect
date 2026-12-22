@@ -507,3 +507,74 @@ export function verifyCandidateClosure({ cwd, prompt = '', responseText = '', to
 
   return { ok: issues.length === 0, issues };
 }
+
+/**
+ * Poda de tools por categoría (mejora banca 14B 2026-12-22): research y
+ * governance son de solo lectura; code/coordination y categorías desconocidas
+ * conservan el set completo (nunca podar a ciegas una tarea que edita).
+ */
+export const READ_ONLY_TOOL_NAMES = Object.freeze(['list_dir', 'read_file', 'search_files']);
+export const TOOL_NAMES_BY_CATEGORY = Object.freeze({
+  research: READ_ONLY_TOOL_NAMES,
+  governance: READ_ONLY_TOOL_NAMES,
+  code: Object.freeze(WORKSPACE_TOOL_SCHEMAS.map((t) => t.function.name)),
+  coordination: Object.freeze(WORKSPACE_TOOL_SCHEMAS.map((t) => t.function.name)),
+});
+
+export function selectWorkspaceTools(category = null) {
+  const names = TOOL_NAMES_BY_CATEGORY[String(category || '').toLowerCase()];
+  if (!names) return [...WORKSPACE_TOOL_SCHEMAS];
+  const wanted = new Set(names);
+  return WORKSPACE_TOOL_SCHEMAS.filter((t) => wanted.has(t.function.name));
+}
+
+export function discoverVerifyCommand(cwd) {
+  try {
+    const pkgPath = path.join(path.resolve(String(cwd || '.')), 'package.json');
+    if (!fs.existsSync(pkgPath)) return null;
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+    const test = pkg?.scripts?.test;
+    if (typeof test === 'string' && test.trim() && !/no test specified/i.test(test)) {
+      return 'npm test --silent';
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Verificación obligatoria pre-cierre ejecutada por el HARNESS (no por el
+ * modelo): corre el comando de tests explícito o el descubierto y devuelve
+ * evidencia. Sin comando no inventa verificación: ran=false.
+ */
+export function runHarnessVerification({ cwd, verifyCommand = null, sandboxEnv = null, timeoutMs = 60000 } = {}) {
+  const command = (typeof verifyCommand === 'string' && verifyCommand.trim())
+    ? verifyCommand.trim()
+    : discoverVerifyCommand(cwd);
+  if (!command) {
+    return { ran: false, ok: null, command: null, exit_code: null, output_tail: '', reason: 'sin_comando_de_verificacion' };
+  }
+  if (!cwd || !fs.existsSync(cwd)) {
+    return { ran: false, ok: false, command, exit_code: null, output_tail: '', reason: 'workspace_inexistente' };
+  }
+  const { root } = resolveInsideCwd(cwd, '.');
+  const boundedTimeout = Math.min(180000, Math.max(1000, Number(timeoutMs) || 60000));
+  const res = spawnSync('/bin/sh', ['-lc', command], {
+    cwd: root,
+    encoding: 'utf8',
+    timeout: boundedTimeout,
+    maxBuffer: 2 * 1024 * 1024,
+    env: buildToolEnv(sandboxEnv),
+  });
+  const exitCode = res.status ?? (res.error ? 1 : 0);
+  const combined = `${res.stdout || ''}\n${res.stderr || ''}${res.error ? `\n${res.error.message}` : ''}`.trim();
+  return {
+    ran: true,
+    ok: exitCode === 0 && !res.error,
+    command,
+    exit_code: exitCode,
+    output_tail: combined.length > 3000 ? combined.slice(-3000) : combined,
+    timed_out: Boolean(res.error && res.error.code === 'ETIMEDOUT'),
+  };
+}

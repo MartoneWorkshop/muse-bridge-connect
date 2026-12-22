@@ -28,10 +28,11 @@ import {
 } from './base.mjs';
 import {
   LOCAL_AGENT_SYSTEM_PROMPT,
-  WORKSPACE_TOOL_SCHEMAS,
   executeLocalTool,
   parseFallbackXmlToolCalls,
   resolveInsideCwd,
+  runHarnessVerification,
+  selectWorkspaceTools,
   verifyCandidateClosure,
 } from './local-tools.mjs';
 
@@ -47,6 +48,16 @@ function extractThinkAndText(rawContent = '', explicitReasoning = '') {
 }
 
 export const RETRYABLE_TUNNEL_STATUS = new Set([502, 503, 504, 524]);
+
+/**
+ * Perfil de proveedor LOCAL (Ollama/T4, mejora banca 14B 2026-12-22): el
+ * arranque en frío y el think previo al primer token no caben en los
+ * defaults pensados para APIs remotas (120s/45s).
+ */
+export const LOCAL_PROVIDER_TIMEOUT_PROFILE = Object.freeze({
+  firstTokenMs: 300_000,
+  idleMs: 120_000,
+});
 
 export const DEFAULT_OPENAI_COMPAT_TIMEOUTS = Object.freeze({
   totalMs: Number(process.env.INAGATE_OPENAI_COMPAT_TIMEOUT_MS || DEFAULT_ADAPTER_TIMEOUTS.TOTAL_MS),
@@ -71,6 +82,27 @@ function resolveTimeoutSetting(reqVal, reqSource, ctorVal, envVal, defaultVal) {
     return { ms: Math.max(1, Math.round(Number(envVal))), source: 'env' };
   }
   return { ms: defaultVal, source: 'adapter_default' };
+}
+
+export function resolveCompatTimeouts(request = {}, adapter = {}) {
+  const localProfile = request.localProfile === true || request.providerProfile === 'local';
+  const totalCfg = resolveTimeoutSetting(
+    request.timeoutMs, request.timeoutSource, adapter.timeoutMs,
+    process.env.INAGATE_OPENAI_COMPAT_TIMEOUT_MS, DEFAULT_ADAPTER_TIMEOUTS.TOTAL_MS
+  );
+  const firstTokenCfg = (localProfile && request.firstTokenTimeoutMs === undefined && adapter.firstTokenTimeoutMs === undefined && !process.env.INAGATE_FIRST_TOKEN_TIMEOUT_MS)
+    ? { ms: LOCAL_PROVIDER_TIMEOUT_PROFILE.firstTokenMs, source: 'local_profile_default' }
+    : resolveTimeoutSetting(
+      request.firstTokenTimeoutMs, request.firstTokenTimeoutSource, adapter.firstTokenTimeoutMs,
+      process.env.INAGATE_FIRST_TOKEN_TIMEOUT_MS, DEFAULT_ADAPTER_TIMEOUTS.FIRST_TOKEN_MS
+    );
+  const idleCfg = (localProfile && request.idleTimeoutMs === undefined && adapter.idleTimeoutMs === undefined && !process.env.INAGATE_IDLE_TIMEOUT_MS)
+    ? { ms: LOCAL_PROVIDER_TIMEOUT_PROFILE.idleMs, source: 'local_profile_default' }
+    : resolveTimeoutSetting(
+      request.idleTimeoutMs, request.idleTimeoutSource, adapter.idleTimeoutMs,
+      process.env.INAGATE_IDLE_TIMEOUT_MS, DEFAULT_ADAPTER_TIMEOUTS.IDLE_MS
+    );
+  return { totalCfg, firstTokenCfg, idleCfg, localProfile };
 }
 
 function abortableDelay(ms, signal) {
@@ -293,6 +325,38 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
     })).filter((m) => Boolean(m.id));
   }
 
+  /**
+   * Warm-up: carga el modelo en VRAM antes de la primera tarea real para que
+   * el cold start no lo pague la tarea 1. No fatal: devuelve evidencia.
+   */
+  async warmUp({ model = null, baseUrl = null, timeoutMs = 300000 } = {}) {
+    const base = String(baseUrl || this.baseUrl).replace(/\/+$/, '');
+    const started = Date.now();
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), Math.max(1000, Number(timeoutMs) || 300000));
+    timer.unref?.();
+    try {
+      const key = this._resolveApiKey({});
+      const res = await this.fetchFn(`${base}/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: `Bearer ${key}` } : {}) },
+        body: JSON.stringify({
+          model: model || 'llama3.2',
+          messages: [{ role: 'user', content: 'ok' }],
+          max_tokens: 1,
+          stream: false,
+        }),
+        signal: ac.signal,
+      });
+      await res.text().catch(() => '');
+      return { ok: res.ok, status: res.status, elapsed_ms: Date.now() - started, model: model || null };
+    } catch (err) {
+      return { ok: false, status: null, elapsed_ms: Date.now() - started, model: model || null, error: safeErrorMessage(err) };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async *execute(request = {}, { signal = undefined } = {}) {
     this.validateOptions(request);
     const taskId = request.taskId || `compat_${Date.now()}`;
@@ -315,27 +379,7 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
       signal?.addEventListener('abort', onOuterAbort, { once: true });
     }
 
-    const totalCfg = resolveTimeoutSetting(
-      request.timeoutMs,
-      request.timeoutSource,
-      this.timeoutMs,
-      process.env.INAGATE_OPENAI_COMPAT_TIMEOUT_MS,
-      DEFAULT_ADAPTER_TIMEOUTS.TOTAL_MS
-    );
-    const firstTokenCfg = resolveTimeoutSetting(
-      request.firstTokenTimeoutMs,
-      request.firstTokenTimeoutSource,
-      this.firstTokenTimeoutMs,
-      process.env.INAGATE_FIRST_TOKEN_TIMEOUT_MS,
-      DEFAULT_ADAPTER_TIMEOUTS.FIRST_TOKEN_MS
-    );
-    const idleCfg = resolveTimeoutSetting(
-      request.idleTimeoutMs,
-      request.idleTimeoutSource,
-      this.idleTimeoutMs,
-      process.env.INAGATE_IDLE_TIMEOUT_MS,
-      DEFAULT_ADAPTER_TIMEOUTS.IDLE_MS
-    );
+    const { totalCfg, firstTokenCfg, idleCfg } = resolveCompatTimeouts(request, this);
     const wantStream = request.stream !== false;
     const timeoutsSummary = {
       total_ms: totalCfg.ms > 0 ? totalCfg.ms : null,
@@ -463,7 +507,7 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
         model,
         messages,
         ...(effort ? { reasoning_effort: effort } : {}),
-        ...(withTools ? { tools: WORKSPACE_TOOL_SCHEMAS, tool_choice: 'auto' } : {}),
+        ...(withTools ? { tools: selectWorkspaceTools(request.taskCategory || request.category), tool_choice: 'auto' } : {}),
         ...(wantStream ? { stream: true, stream_options: { include_usage: true } } : {}),
       };
 
@@ -482,6 +526,16 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
       traceState.partialReasoning = '';
       traceState.inFlightUsage = null;
 
+      // Controlador POR TURNO: un first-token timeout del turno 1 se puede
+      // reintentar sin matar toda la ejecución; el controlador global
+      // (total/cancelación) se propaga a este.
+      const turnController = new AbortController();
+      const onGlobalAbort = () => {
+        if (!turnController.signal.aborted) turnController.abort(controller.signal.reason);
+      };
+      if (controller.signal.aborted) onGlobalAbort();
+      else controller.signal.addEventListener('abort', onGlobalAbort, { once: true });
+
       let waitTimer = null;
       let firstTokenTimer = null;
       let idleTimer = null;
@@ -496,8 +550,8 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
         if (firstTokenTimer) clearTimeout(firstTokenTimer);
         if (wantStream && firstTokenCfg.ms > 0) {
           firstTokenTimer = setTimeout(() => {
-            if (!controller.signal.aborted) {
-              controller.abort(createAbortReason(ABORT_ORIGINS.LOCAL_FIRST_TOKEN_TIMEOUT, {
+            if (!turnController.signal.aborted) {
+              turnController.abort(createAbortReason(ABORT_ORIGINS.LOCAL_FIRST_TOKEN_TIMEOUT, {
                 message: `Timeout de primer token excedido (${firstTokenCfg.ms}ms, fuente=${firstTokenCfg.source}) en turno ${stepIndex}.`,
                 timeoutMs: firstTokenCfg.ms,
                 timeoutSource: firstTokenCfg.source,
@@ -513,8 +567,8 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
         if (idleTimer) clearTimeout(idleTimer);
         if (idleCfg.ms > 0) {
           idleTimer = setTimeout(() => {
-            if (!controller.signal.aborted) {
-              controller.abort(createAbortReason(ABORT_ORIGINS.LOCAL_IDLE_TIMEOUT, {
+            if (!turnController.signal.aborted) {
+              turnController.abort(createAbortReason(ABORT_ORIGINS.LOCAL_IDLE_TIMEOUT, {
                 message: `Timeout de inactividad entre chunks excedido (${idleCfg.ms}ms, fuente=${idleCfg.source}) en turno ${stepIndex} tras ${traceState.chunksReceived} chunks.`,
                 timeoutMs: idleCfg.ms,
                 timeoutSource: idleCfg.source,
@@ -560,7 +614,7 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
               method: 'POST',
               headers,
               body: JSON.stringify(attemptPayload),
-              signal: controller.signal,
+              signal: turnController.signal,
             });
           } catch (fetchErr) {
             if (firstTokenTimer) { clearTimeout(firstTokenTimer); firstTokenTimer = null; }
@@ -756,9 +810,50 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
           finishReason,
           responseModel,
         };
+      } catch (err) {
+        // El reader/fetch puede lanzar DOMException pelado: preservar la
+        // razón tipada del controlador de turno (first-token/idle/total).
+        const reason = turnController.signal.aborted ? turnController.signal.reason : null;
+        if (reason?.abort_origin) throw reason;
+        throw err;
       } finally {
         clearTurnTimers();
+        controller.signal.removeEventListener('abort', onGlobalAbort);
       }
+    }
+
+    async function invokeTurnWithFirstTokenRetry(args) {
+      const maxAttempts = (args.stepIndex === 1 && request.retryFirstTokenTurn1 !== false) ? 2 : 1;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+          return await invokeSingleTurn(args);
+        } catch (err) {
+          const info = extractAbortInfo(null, err);
+          const retryable = info.abort_origin === ABORT_ORIGINS.LOCAL_FIRST_TOKEN_TIMEOUT
+            && traceState.chunksReceived === 0
+            && !controller.signal.aborted;
+          if (!retryable || attempt >= maxAttempts) throw err;
+          traceState.attemptsHistory.push({
+            turn_index: args.stepIndex,
+            attempt,
+            phase: TRACE_PHASES.FIRST_TOKEN,
+            elapsed_ms: firstTokenCfg.ms,
+            http_status: traceState.httpStatus,
+            ok: false,
+            abort_origin: info.abort_origin,
+            retry: 'first_token_turn1',
+          });
+          if (typeof request.onStreamEvent === 'function') {
+            request.onStreamEvent({
+              type: 'thought',
+              step_index: args.stepIndex,
+              thinking: '[RETRY] Timeout de primer token en turno 1 (arranque en frío): reintento único.',
+              tool_calls: [],
+            });
+          }
+        }
+      }
+      throw new Error('invokeTurnWithFirstTokenRetry: sin intentos');
     }
 
     function compactMessagesWindow(msgs) {
@@ -804,6 +899,8 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
       let executedToolCount = 0;
       let inferenceTurns = 0;
       let retriesUsed = 0;
+      let checkpointSignaled = false;
+      let harnessVerification = null;
       let lastVerification = { ok: true, issues: [] };
       let finalText = '';
       let finalFinishReason = 'stop';
@@ -812,9 +909,35 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
         if (controller.signal.aborted) {
           throw controller.signal.reason || new DOMException('This operation was aborted', 'AbortError');
         }
+        // Señal de presupuesto + checkpoint al 70% (reloj o turnos): el
+        // modelo debe cerrar con entrega parcial verificable, no abrir
+        // frentes nuevos hasta morir por timeout total (caso code-04).
+        const elapsedMs = Date.now() - execStartedMs;
+        const budgetFraction = totalCfg.ms > 0
+          ? elapsedMs / totalCfg.ms
+          : (turn - 1) / maxTurns;
+        if (!checkpointSignaled && turn > 1 && budgetFraction >= 0.7) {
+          checkpointSignaled = true;
+          messages.push({
+            role: 'user',
+            content: [
+              `[CHECKPOINT DE PRESUPUESTO] Consumiste ~${Math.round(budgetFraction * 100)}% del presupuesto`,
+              totalCfg.ms > 0 ? `(${Math.round(elapsedMs / 1000)}s de ${Math.round(totalCfg.ms / 1000)}s).` : `(turno ${turn} de ${maxTurns}).`,
+              'No abras frentes nuevos: cerrá con lo hecho, corré la verificación disponible y entregá resultado parcial verificable si no llegás al total.',
+            ].join(' '),
+          });
+          if (typeof request.onStreamEvent === 'function') {
+            request.onStreamEvent({
+              type: 'thought',
+              step_index: turn,
+              thinking: `[CHECKPOINT 70%] presupuesto consumido ~${Math.round(budgetFraction * 100)}%: cierre con entrega parcial verificable.`,
+              tool_calls: [],
+            });
+          }
+        }
         inferenceTurns += 1;
         traceState.inferenceTurnsStarted = inferenceTurns;
-        const turnRes = await invokeSingleTurn({
+        const turnRes = await invokeTurnWithFirstTokenRetry({
           url,
           headers,
           model: requestedModel,
@@ -899,11 +1022,12 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
               });
             }
 
+            const allowedToolNames = new Set(selectWorkspaceTools(request.taskCategory || request.category).map((t) => t.function.name));
             const toolStart = Date.now();
-            const result = executeLocalTool(tName, tArgs, {
+            const result = allowedToolNames.has(tName) ? executeLocalTool(tName, tArgs, {
               cwd: request.cwd,
               sandboxEnv: request.sandboxEnv,
-            });
+            }) : { ok: false, error: `Tool '${tName}' no permitida para la categoría '${request.taskCategory || request.category || 'sin_categoria'}'. Permitidas: ${[...allowedToolNames].join(', ')}.` };
             const toolDurationMs = Date.now() - toolStart;
             let relPath = result.path || previewPath;
             traceState.toolsExecuted.push({
@@ -971,6 +1095,36 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
           responseText: finalText,
           toolHistory,
         });
+        // Verificación obligatoria pre-cierre POR EL HARNESS: corre los
+        // tests él mismo (comando explícito del llamador o descubierto si
+        // hubo mutación). El modelo ya no puede declarar «verificado» con
+        // tests en rojo: el rojo vuelve como issue con la salida real.
+        const mutated = toolHistory.some((h) => h.ok && (h.name === 'edit_file' || h.name === 'write_file'));
+        if (request.harnessVerification !== false && (request.verifyCommand || mutated)) {
+          harnessVerification = runHarnessVerification({
+            cwd: request.cwd,
+            verifyCommand: request.verifyCommand || null,
+            sandboxEnv: request.sandboxEnv,
+            timeoutMs: request.verifyTimeoutMs || 60000,
+          });
+          if (harnessVerification.ran && harnessVerification.ok) {
+            // La evidencia del harness satisface el requisito de comando
+            // de verificación: no exigir además que el modelo lo haya corrido.
+            const remaining = lastVerification.issues.filter((iss) =>
+              !/Falta ejecutar el comando de prueba/.test(iss)
+              && !/último comando de verificación falló/.test(iss));
+            lastVerification = { ok: remaining.length === 0, issues: remaining };
+          }
+          if (harnessVerification.ran && !harnessVerification.ok) {
+            lastVerification = {
+              ok: false,
+              issues: [
+                ...lastVerification.issues,
+                `La verificación del harness FALLÓ: \`${harnessVerification.command}\` exit=${harnessVerification.exit_code}. Salida (cola):\n${harnessVerification.output_tail.slice(-1500)}`,
+              ],
+            };
+          }
+        }
 
         if (!lastVerification.ok && retriesUsed < maxRetries && turn < maxTurns) {
           retriesUsed += 1;
@@ -1000,6 +1154,9 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
       }
 
       traceState.phase = TRACE_PHASES.CLOSURE;
+      if (!lastVerification.ok && harnessVerification?.ran && !harnessVerification.ok) {
+        finalText = `${finalText}\n\n[Verificación del harness: FALLÓ \`${harnessVerification.command}\` exit=${harnessVerification.exit_code} tras ${retriesUsed} reintento(s). La entrega NO está verificada.]`;
+      }
       if (finalText) yield { type: 'text', text: finalText };
       yield { type: 'usage', usage: totalUsage };
       yield {
@@ -1012,6 +1169,9 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
           tool_calls: executedToolCount,
           verification_retries: retriesUsed,
           verification_ok: lastVerification.ok,
+          harness_verification: harnessVerification,
+          budget_checkpoint_signaled: checkpointSignaled,
+          tools_offered: enableTools ? selectWorkspaceTools(request.taskCategory || request.category).map((t) => t.function.name) : [],
           usage: totalUsage,
         }),
       };
