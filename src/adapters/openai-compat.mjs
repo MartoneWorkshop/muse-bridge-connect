@@ -33,6 +33,7 @@ import {
   redactMotherPromptMarkers,
 } from './base.mjs';
 import {
+  DELEGATION_TOOL_NAMES,
   LOCAL_AGENT_SYSTEM_PROMPT,
   executeLocalTool,
   parseFallbackXmlToolCalls,
@@ -1094,13 +1095,18 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
     };
 
     const self = this;
+    const offeredTools = selectWorkspaceTools(request.taskCategory || request.category, {
+      delegationDepth: request.delegationDepth || 0,
+      allowedTools: request.allowedTools || null,
+    });
+    const offeredToolNames = new Set(offeredTools.map((t) => t.function.name));
     async function invokeSingleTurn({ url, headers, model, messages, effort, withTools, stepIndex }) {
       const payload = {
         model,
         messages,
         ...(effort ? { reasoning_effort: effort } : {}),
         ...(effectiveKeepAlive ? { keep_alive: effectiveKeepAlive } : {}),
-        ...(withTools ? { tools: selectWorkspaceTools(request.taskCategory || request.category), tool_choice: 'auto' } : {}),
+        ...(withTools && offeredTools.length > 0 ? { tools: offeredTools, tool_choice: 'auto' } : {}),
         ...(wantStream ? { stream: true, stream_options: { include_usage: true } } : {}),
       };
 
@@ -1552,6 +1558,14 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
 
       const totalUsage = traceState.totalUsage;
       const toolHistory = [];
+      const delegationStats = {
+        calls: 0,
+        real_child_executions: 0,
+        child_tokens_in: 0,
+        child_tokens_out: 0,
+        subtree_paused: false,
+        events: [],
+      };
       let executedToolCount = 0;
       let inferenceTurns = 0;
       let retriesUsed = 0;
@@ -1742,7 +1756,7 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
               });
             }
 
-            const allowedToolNames = new Set(selectWorkspaceTools(request.taskCategory || request.category).map((t) => t.function.name));
+            const isDelegationTool = DELEGATION_TOOL_NAMES.includes(tName);
             const isFileMutationTool = tName === 'edit_file' || tName === 'write_file';
             let prevFileBuf = null;
             let resolvedMutTarget = null;
@@ -1758,10 +1772,66 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
               }
             }
             const toolStart = Date.now();
-            const result = allowedToolNames.has(tName) ? executeLocalTool(tName, tArgs, {
-              cwd: request.cwd,
-              sandboxEnv: request.sandboxEnv,
-            }) : { ok: false, error: `Tool '${tName}' no permitida para la categoría '${request.taskCategory || request.category || 'sin_categoria'}'. Permitidas: ${[...allowedToolNames].join(', ')}.` };
+            let result;
+            if (!offeredToolNames.has(tName)) {
+              result = {
+                ok: false,
+                error: `Tool '${tName}' no permitida para la categoría '${request.taskCategory || request.category || 'sin_categoria'}'. Permitidas: ${[...offeredToolNames].join(', ')}.`,
+              };
+            } else if (isDelegationTool) {
+              delegationStats.calls += 1;
+              if (typeof request.delegationHandler !== 'function') {
+                result = {
+                  ok: false,
+                  code: ERROR_CODES.DELEGATION_EXECUTOR_MISSING,
+                  error: `Delegación bloqueada (fail-closed C15): falta delegationHandler/executor real para '${tName}'.`,
+                };
+              } else {
+                try {
+                  result = await request.delegationHandler(tName, parsedArgs, {
+                    stepIndex: turn,
+                    totalUsage: { ...totalUsage },
+                    cwd: request.cwd,
+                    messagesSnapshot: messages.map((m) => ({ role: m.role, content: m.content })),
+                    signal: controller.signal,
+                  });
+                } catch (delErr) {
+                  result = {
+                    ok: false,
+                    code: delErr?.code || ERROR_CODES.DELEGATION_POLICY_BLOCKED,
+                    error: safeErrorMessage(delErr),
+                  };
+                }
+              }
+              const cIn = Math.max(0, Math.trunc(Number(result?.tokens_in ?? result?.child_tokens_in ?? 0)));
+              const cOut = Math.max(0, Math.trunc(Number(result?.tokens_out ?? result?.child_tokens_out ?? 0)));
+              const cReal = Number.isFinite(Number(result?.real_child_executions))
+                ? Math.trunc(Number(result.real_child_executions))
+                : ((result?.model_executed === true || (cIn + cOut) > 0) ? 1 : 0);
+              delegationStats.child_tokens_in += cIn;
+              delegationStats.child_tokens_out += cOut;
+              delegationStats.real_child_executions += cReal;
+              if (result?.subtree_paused === true || result?.error_code === ERROR_CODES.SUBTREE_BUDGET_EXCEEDED) {
+                delegationStats.subtree_paused = true;
+              }
+              delegationStats.events.push({
+                turn_index: turn,
+                tool: tName,
+                ok: Boolean(result?.ok),
+                status: result?.status || (result?.ok ? 'ok' : 'error'),
+                error_code: result?.error_code || result?.code || null,
+                tokens_in: cIn,
+                tokens_out: cOut,
+                real_child_executions: cReal,
+                subtree_paused: Boolean(result?.subtree_paused),
+              });
+            } else {
+              result = executeLocalTool(tName, tArgs, {
+                cwd: request.cwd,
+                sandboxEnv: request.sandboxEnv,
+                writeScopes: request.writeScopes || null,
+              });
+            }
             const toolDurationMs = Date.now() - toolStart;
             let relPath = result.path || previewPath;
             if (isFileMutationTool && result.ok && typeof request.onStreamEvent === 'function' && request.cwd && relPath) {
@@ -1835,6 +1905,7 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
               name: tName,
               ok: Boolean(result.ok),
               relPath,
+              subtreePaused: Boolean(result?.subtree_paused || result?.error_code === ERROR_CODES.SUBTREE_BUDGET_EXCEEDED),
               searchHasHits: tName === 'search_files' && Array.isArray(result.matches) && result.matches.length > 0,
               matchedFiles: tName === 'search_files' && Array.isArray(result.matches)
                 ? [...new Set(result.matches.map((m) => m.file).filter(Boolean))]
@@ -1851,6 +1922,12 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
               tool_call_id: tcId,
               content: formatBoundedToolContent(result),
             });
+            if (isDelegationTool && (result?.subtree_paused === true || result?.error_code === ERROR_CODES.SUBTREE_BUDGET_EXCEEDED)) {
+              messages.push({
+                role: 'user',
+                content: '[PRESUPUESTO DE SUBÁRBOL PAUSADO] El subárbol alcanzó su tope de presupuesto (SUBTREE_BUDGET_EXCEEDED). No lances nuevos subagentes; cerrá reportando honestamente el estado pausado, los tokens debitados, lo completado y lo pendiente.',
+              });
+            }
           }
           continue;
         }
@@ -2022,7 +2099,10 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
           forced_closure_no_tools: forcedClosureNoTools,
           exhausted_max_turns: exhaustedMaxTurns,
           keep_alive: effectiveKeepAlive,
-          tools_offered: enableTools ? selectWorkspaceTools(request.taskCategory || request.category).map((t) => t.function.name) : [],
+          tools_offered: enableTools ? offeredTools.map((t) => t.function.name) : [],
+          ...((delegationStats.calls > 0 || String(request.taskCategory || request.category || '').toLowerCase() === 'delegation')
+            ? { delegation: delegationStats }
+            : {}),
           usage: totalUsage,
         }),
       };

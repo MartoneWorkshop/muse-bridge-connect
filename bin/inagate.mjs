@@ -246,6 +246,11 @@ async function cmdStart(flags, { bareInvocation = false } = {}) {
       const bootState = await prepareInteractiveWorkspace();
       const turnChanges = new TurnChangeRecorder({ projectRoot: workspaceContext.project_root });
       const skillManager = new SkillManager({ projectRoot: workspaceContext.project_root });
+      const attachedOrchestrator = new MultiModelOrchestrator({
+        gateway: attached,
+        apiClient,
+        ownerId: currentSession?.user?.id || 'local',
+      });
       const shutdownAttached = async () => {
         await attached.detach();
         turnChanges.dispose();
@@ -257,6 +262,7 @@ async function cmdStart(flags, { bareInvocation = false } = {}) {
         apiClient,
         skillManager,
         turnChanges,
+        orchestrator: attachedOrchestrator,
         initialAttachTaskId: attachTaskId,
         authRequired: !bootState.ok && Boolean(bootState.authRequired),
         connectRequired: !bootState.ok && Boolean(bootState.connectRequired),

@@ -17,7 +17,13 @@ import { PermissionEngine } from './permissions.mjs';
 import { ClientMessageQueue } from './queue-steer.mjs';
 import { listWorkspaceFiles, saveWorkspaceCompanyMemory } from '../workspace/tree.mjs';
 import { formatAccountsCompactReport } from '../gateway/agy-profiles.mjs';
-import { inferProviderFromModelKey, isMuseModelKey } from '../gateway/orchestrator.mjs';
+import {
+  CLOSED_PURPOSES,
+  MultiModelOrchestrator,
+  formatHandoffLine,
+  inferProviderFromModelKey,
+  isMuseModelKey,
+} from '../gateway/orchestrator.mjs';
 import { formatTurnClocksLine, PROVISIONAL_AGY_LABEL } from '../muse/waiter.mjs';
 
 export const SLASH_COMMAND_CATALOG = Object.freeze([
@@ -25,6 +31,7 @@ export const SLASH_COMMAND_CATALOG = Object.freeze([
   { name: 'company', cat: 'A/C', shortcut: 'co', usage: '/company [nombre|id | nueva <nombre> [empleado] | default|pin [nombre|id]]', desc: 'Cambiar, crear empresa nueva o fijar predeterminada' },
   { name: 'model', cat: 'A/C', shortcut: 'mod', usage: '/model [modelo [effort] | <modelo> <prompt>]', desc: 'Cambiar modelo del empleado de confianza o correr 1 turno' },
   { name: 'empleados', cat: 'C', shortcut: 'emp', usage: '/empleados [modelo <emp> <modelo> | confianza <emp> | nuevo <nombre>]', desc: 'Ver empleados por departamento, cambiar modelo o designar confianza' },
+  { name: 'delegar', cat: 'A/C', shortcut: 'del', requiresArg: true, usage: '/delegar <empleado> [implement|review|explore|search] <objetivo>', desc: 'Pasar la bola a otro empleado vía dispatchHandoff gobernado' },
   { name: 'mascota', cat: 'A', shortcut: '★', usage: '/mascota [empresa "<nombre>" ["empleado"] | help]', desc: 'Mascota Guía (crear empresa y empleado de confianza)' },
   { name: 'muse', cat: 'A/C', shortcut: 'mus', usage: '/muse [invitar "<nombre>" | confirmar <id> <huella> | estado | revocar <id>]', desc: 'Agente Muse personal de confianza (invitación, huellas, relojes)' },
 
@@ -66,6 +73,7 @@ const SLASH_ALIASES = Object.freeze({
   exit: 'salir',
   quit: 'salir',
   clear: 'limpiar',
+  relevo: 'delegar',
 });
 
 /**
@@ -356,6 +364,151 @@ export class TerminalSessionController {
     }
   }
 
+  _ensureOrchestrator() {
+    if (this.orchestrator) return this.orchestrator;
+    if (!this.gateway) return null;
+    const ownerId = this.state.user?.id && this.state.user.id !== 'local' ? this.state.user.id : 'local';
+    this.orchestrator = new MultiModelOrchestrator({
+      gateway: this.gateway,
+      bridgeClient: this.bridgeClient,
+      apiClient: this.apiClient,
+      ownerId,
+    });
+    return this.orchestrator;
+  }
+
+  /**
+   * Camino vivo de Terminal para `MultiModelOrchestrator.dispatchHandoff`:
+   * invocado por `/delegar` (`/relevo`) y por `@<empleado> <mensaje>` cuando hay
+   * Empleado de Confianza habilitado. Registra el pase de bola, actualiza estado
+   * en vivo del subagente y ejecuta sobre el pool/gateway real sin volcar transcripts.
+   */
+  async _dispatchEmployeeHandoff({
+    targetEmp,
+    purpose = 'implement',
+    objective,
+    modelOverride = null,
+    ephemeralBtw = false,
+  } = {}) {
+    if (!this.state.delegation_allowed) {
+      return {
+        ok: false,
+        kind: 'delegation_blocked',
+        code: 'DELEGATION_POLICY_BLOCKED',
+        text: this.state.fallback_notice || 'Delegación bloqueada: la empresa no tiene Empleado de Confianza asignado.',
+      };
+    }
+    const cleanPurpose = CLOSED_PURPOSES.includes(purpose) ? purpose : 'implement';
+    if (this.permissionEngine.isPlanMode() && cleanPurpose === 'implement') {
+      return {
+        ok: false,
+        kind: 'delegation_blocked',
+        code: 'PLAN_MODE_READ_ONLY',
+        text: 'Modo Plan (solo lectura): /delegar con propósito `implement` está bloqueado. Usá `review`, `explore` o `search`, o salí de /plan.',
+      };
+    }
+    const orch = this._ensureOrchestrator();
+    if (!orch) {
+      return {
+        ok: false,
+        kind: 'error',
+        code: 'ADAPTER_NOT_FOUND',
+        text: 'Gateway/Orchestrator no disponible para despachar handoff. Revisá `inagate doctor`.',
+      };
+    }
+    const targetModel = modelOverride || targetEmp.model_key || 'default';
+    const picked = this._pickExecutionProvider(targetModel);
+    if (!picked.provider) {
+      const msg = picked.reason === 'all_accounts_exhausted'
+        ? 'Todas tus cuentas conectadas están sin cuota o en cooldown. Abrí /cuentas para revisar renovación.'
+        : 'No hay ninguna cuenta de modelo conectada para despachar el relevo. Ejecutá /cuentas para conectar una cuenta.';
+      return { ok: false, kind: 'error', code: picked.reason || 'no_accounts', text: msg };
+    }
+    const trusted = this.state.trusted_employee;
+    const handoff = orch.buildTypedHandoff({
+      fromEmployee: trusted?.name || 'confianza',
+      fromModel: trusted?.model_key || 'default',
+      toEmployee: targetEmp.name,
+      toModel: targetModel,
+      title: String(objective || '').slice(0, 60),
+      purpose: cleanPurpose,
+    });
+    const runtimeCtx = this.workspaceContext?.runtime_context_line || null;
+    const prompt = this._buildEmployeePrompt({
+      employee: targetEmp,
+      history: [],
+      userText: objective,
+      runtimeCtx,
+      planMode: this.permissionEngine.isPlanMode() || cleanPurpose === 'review',
+    });
+    try {
+      const dispatched = await orch.dispatchHandoff({
+        handoff,
+        prompt,
+        cwd: this.workspaceContext?.project_root || process.cwd(),
+        depth: 1,
+        delegationAllowed: this.state.delegation_allowed,
+        providerOverride: picked.provider,
+        ownerIdOverride: picked.ownerId || 'local',
+        effort: targetEmp?.default_effort || undefined,
+      });
+      const replyText = String(dispatched?.result?.text || '').trim();
+      if (!replyText) {
+        return {
+          ok: false,
+          kind: 'handoff_empty_reply',
+          handoff,
+          line: dispatched.line,
+          text: `El relevo hacia ${targetEmp.name} (${picked.provider}) devolvió una respuesta vacía.`,
+        };
+      }
+      const handoffMsg = {
+        id: `msg_${Date.now()}_hoff`,
+        sender: 'Orquestador',
+        role: 'system',
+        channel: this.activeChannel,
+        handoff,
+        text: dispatched.line || formatHandoffLine(handoff),
+        ts: new Date().toISOString(),
+      };
+      const reply = {
+        id: `msg_${Date.now()}_del`,
+        sender: `${targetEmp.name} (relevo:${cleanPurpose})`,
+        employee_id: targetEmp.id,
+        model_key: targetModel,
+        role: 'assistant',
+        channel: this.activeChannel,
+        delegation_allowed: true,
+        handoff_id: handoff.id,
+        text: replyText,
+        ts: new Date().toISOString(),
+      };
+      if (!ephemeralBtw) {
+        this.messages.push(handoffMsg);
+        this.messages.push(reply);
+      }
+      return {
+        ok: true,
+        kind: 'handoff_dispatched',
+        handoff,
+        line: dispatched.line || formatHandoffLine(handoff),
+        employee: targetEmp,
+        provider: picked.provider,
+        message: reply,
+        text: replyText,
+        usage: dispatched?.result?.usage || null,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        kind: 'handoff_error',
+        code: err?.code || 'HANDOFF_FAILED',
+        handoff,
+        text: `Error en relevo hacia ${targetEmp.name}: ${err?.message || String(err)}`,
+      };
+    }
+  }
+
   /**
    * Envío de chat libre al empleado de confianza (o fallback claro sin delegación si no existe).
    * Registra turnos en `scope_conversations` (`POST /api/terminal/chat`) y ejecuta respuesta REAL
@@ -369,7 +522,8 @@ export class TerminalSessionController {
     const promptWithBang = ephemeralBtw ? clean : this.bangShell.consumePendingForPrompt(clean);
     const runtimeCtx = this.workspaceContext?.runtime_context_line || null;
 
-    // Soporte `@<empleado> <mensaje>` sin salir del chat del de confianza
+    // Soporte `@<empleado> <mensaje>` sin salir del chat del de confianza:
+    // si hay delegación habilitada + gateway/orchestrator vivo, enruta vía `dispatchHandoff`.
     const atEmpMatch = clean.match(/^@([a-zA-Z0-9_.\-]+)\s+(.+)$/);
     if (atEmpMatch) {
       const targetEmp = this.findEmployee(atEmpMatch[1]);
@@ -384,6 +538,20 @@ export class TerminalSessionController {
           ts: new Date().toISOString(),
         };
         if (!ephemeralBtw) this.messages.push(directMsg);
+        if (this.state.delegation_allowed && (this.orchestrator || this.gateway?.executeThroughPool)) {
+          const hoffRes = await this._dispatchEmployeeHandoff({
+            targetEmp,
+            purpose: this.permissionEngine.isPlanMode() ? 'explore' : 'implement',
+            objective: directBody,
+            modelOverride,
+            ephemeralBtw,
+          });
+          return {
+            ...hoffRes,
+            kind: 'direct_employee_reply',
+            employee: targetEmp,
+          };
+        }
         const prompt = this._buildEmployeePrompt({
           employee: targetEmp,
           history: [],
@@ -1805,6 +1973,33 @@ export class TerminalSessionController {
         const q = args.join(' ').trim();
         if (!q) return { ok: false, kind: 'error', text: 'Uso: /btw <pregunta lateral>' };
         return this.handleChatMessage(q, { ephemeralBtw: true });
+      }
+
+      case 'delegar': {
+        if (args.length < 2) {
+          return {
+            ok: false,
+            kind: 'error',
+            text: `Uso: /delegar <empleado> [${CLOSED_PURPOSES.join('|')}] <objetivo>`,
+          };
+        }
+        const empQuery = String(args[0] || '').replace(/^@/, '');
+        const targetEmp = this.findEmployee(empQuery);
+        if (!targetEmp) {
+          return { ok: false, kind: 'error', text: `Empleado '${empQuery}' no encontrado en la empresa activa.` };
+        }
+        const maybePurpose = String(args[1] || '').toLowerCase();
+        const hasExplicitPurpose = CLOSED_PURPOSES.includes(maybePurpose);
+        const purpose = hasExplicitPurpose ? maybePurpose : (this.permissionEngine.isPlanMode() ? 'explore' : 'implement');
+        const objective = (hasExplicitPurpose ? args.slice(2) : args.slice(1)).join(' ').trim();
+        if (!objective) {
+          return {
+            ok: false,
+            kind: 'error',
+            text: `Falta objetivo. Uso: /delegar ${targetEmp.name} [${CLOSED_PURPOSES.join('|')}] <objetivo>`,
+          };
+        }
+        return this._dispatchEmployeeHandoff({ targetEmp, purpose, objective });
       }
 
       case 'salir':

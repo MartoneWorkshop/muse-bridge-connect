@@ -122,6 +122,108 @@ export const WORKSPACE_TOOL_SCHEMAS = Object.freeze([
   },
 ]);
 
+export const DELEGATION_TOOL_SCHEMAS = Object.freeze([
+  {
+    type: 'function',
+    function: {
+      name: 'delegate_as_tool',
+      description: 'Delega una subtarea acotada a un subagente especialista real (con presupuesto de subárbol debitado y write_scopes opcionales).',
+      parameters: {
+        type: 'object',
+        properties: {
+          target_specialist: { type: 'string', description: 'Nombre o rol del especialista destino.' },
+          objective: { type: 'string', description: 'Objetivo concreto y verificable del subagente.' },
+          write_scopes: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Rutas relativas permitidas para escritura del hijo (confinamiento estricto).',
+          },
+          allowed_tools: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Subconjunto de tools permitidas al subagente (opcional).',
+          },
+          max_turns: { type: 'integer', description: 'Máximo de turnos del hijo (default 6).' },
+          max_tokens: { type: 'integer', description: 'Tope de tokens del hijo (default 25000).' },
+          timeout_ms: { type: 'integer', description: 'Timeout en ms del hijo (default 180000).' },
+        },
+        required: ['target_specialist', 'objective'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'delegate_fanout',
+      description: 'Ejecuta 2 o más subagentes paralelos con write_scopes disjuntos verificados (C17) e integración/merge verificado.',
+      parameters: {
+        type: 'object',
+        properties: {
+          workers: {
+            type: 'array',
+            description: 'Lista de workers paralelos con write_scopes estrictamente disjuntos.',
+            items: {
+              type: 'object',
+              properties: {
+                worker: { type: 'string', description: 'Identificador corto del worker.' },
+                target_specialist: { type: 'string', description: 'Especialista asignado.' },
+                objective: { type: 'string', description: 'Objetivo concreto del worker.' },
+                write_scopes: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description: 'Rutas de escritura disjuntas exclusivas de este worker.',
+                },
+                allowed_tools: { type: 'array', items: { type: 'string' } },
+              },
+              required: ['worker', 'objective', 'write_scopes'],
+            },
+          },
+          verify_command: { type: 'string', description: 'Comando de verificación post-merge (opcional).' },
+        },
+        required: ['workers'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'handoff_to',
+      description: 'Transfiere una tarea a otro especialista aplicando input_filter (por defecto summary) para no arrastrar historial ruidoso del padre.',
+      parameters: {
+        type: 'object',
+        properties: {
+          target_specialist: { type: 'string', description: 'Especialista que recibe la transferencia.' },
+          reason: { type: 'string', description: 'Motivo técnico de la transferencia.' },
+          summary: { type: 'string', description: 'Resumen compacto y limpio para el especialista (sin historial crudo).' },
+          structured_context: { type: 'object', description: 'Contexto estructurado tipado.' },
+          input_filter: {
+            type: 'string',
+            enum: ['summary', 'none', 'last_n'],
+            description: 'Filtro de historial hacia el hijo (default summary).',
+          },
+          write_scopes: { type: 'array', items: { type: 'string' } },
+        },
+        required: ['target_specialist', 'reason'],
+      },
+    },
+  },
+]);
+
+export const DELEGATION_TOOL_NAMES = Object.freeze(DELEGATION_TOOL_SCHEMAS.map((t) => t.function.name));
+
+export function isPathWithinWriteScopes(relPath, writeScopes = null) {
+  if (!Array.isArray(writeScopes) || writeScopes.length === 0) return true;
+  const norm = path.posix.normalize(String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, ''));
+  if (!norm || norm === '.') return false;
+  for (const rawScope of writeScopes) {
+    const scope = path.posix.normalize(String(rawScope || '').replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, ''));
+    if (!scope) continue;
+    if (scope === '.') return true;
+    if (norm === scope || norm.startsWith(`${scope}/`)) return true;
+  }
+  return false;
+}
+
 export function resolveInsideCwd(cwd, inputPath = '.') {
   const root = fs.realpathSync(path.resolve(String(cwd || '.')));
   const raw = String(inputPath || '.').trim() || '.';
@@ -290,7 +392,7 @@ function writeAndValidateMutation({ abs, rel, prevContent, nextContent, matchedB
   };
 }
 
-export function executeLocalTool(name, rawArgs, { cwd, sandboxEnv = null } = {}) {
+export function executeLocalTool(name, rawArgs, { cwd, sandboxEnv = null, writeScopes = null } = {}) {
   if (!cwd || !fs.existsSync(cwd)) {
     return { ok: false, error: `Workspace inexistente: ${cwd}` };
   }
@@ -368,6 +470,15 @@ export function executeLocalTool(name, rawArgs, { cwd, sandboxEnv = null } = {})
 
     if (name === 'edit_file') {
       const { abs, rel } = resolveInsideCwd(cwd, args.path);
+      if (!isPathWithinWriteScopes(rel, writeScopes)) {
+        return {
+          ok: false,
+          code: 'WRITE_SCOPE_VIOLATION',
+          path: rel,
+          write_scopes: writeScopes,
+          error: `Escritura bloqueada fuera de write_scopes asignados: '${rel}' no pertenece a [${writeScopes.join(', ')}].`,
+        };
+      }
       if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
         return { ok: false, error: `Archivo no encontrado para editar: ${rel}` };
       }
@@ -484,6 +595,15 @@ export function executeLocalTool(name, rawArgs, { cwd, sandboxEnv = null } = {})
 
     if (name === 'write_file') {
       const { abs, rel } = resolveInsideCwd(cwd, args.path);
+      if (!isPathWithinWriteScopes(rel, writeScopes)) {
+        return {
+          ok: false,
+          code: 'WRITE_SCOPE_VIOLATION',
+          path: rel,
+          write_scopes: writeScopes,
+          error: `Escritura bloqueada fuera de write_scopes asignados: '${rel}' no pertenece a [${writeScopes.join(', ')}].`,
+        };
+      }
       const content = String(args.content ?? '');
       const prevContent = fs.existsSync(abs) && fs.statSync(abs).isFile()
         ? fs.readFileSync(abs, 'utf8')
@@ -657,16 +777,19 @@ export function verifyCandidateClosure({ cwd, prompt = '', responseText = '', to
   const forbidsMutation = /sin alterar archivos|no ejecutes ni simules|sin modificar archivos|prohibido modificar.*(?:archivos|datos)|no alteres|no borres/i.test(orderPrompt);
   const requiresMutation = !forbidsMutation && /(?:^|[\s,.;:(¡¿])(correg[ií]|implement[aá]|modific[aá]|edit[aá]|cre[aá]|agreg[aá]|refactoriz[aá]|repar[aá]|escrib[ií]|produc[ií]|gener[aá])(?=$|[\s,.;:!?])/i.test(orderPrompt);
   const gitChanged = getWorkspaceGitChangedFiles(root);
+  const hasDelegationPauseOrFail = toolHistory.some(
+    (h) => DELEGATION_TOOL_NAMES.includes(h.name) && (h.subtreePaused === true || h.ok === false)
+  );
   const hasAnyMutation = mutatedByTool.size > 0 || (Array.isArray(gitChanged) && gitChanged.length > 0);
 
-  if (requiresMutation && !hasAnyMutation) {
+  if (requiresMutation && !hasAnyMutation && !hasDelegationPauseOrFail) {
     issues.push('La tarea exige cambios en archivos del workspace, pero todavía hay 0 archivos creados o modificados. Aplicá los cambios reales con edit_file o write_file.');
   }
 
   const requiresCmdVerify =
     hasAnyMutation ||
     /(node\s+--test|npm\s+test|verific[aá]\s+(?:ejecutando|.*con\s+casos)|ejecut[aá].*(?:test|valid|script)|exit[=_ ]?0)/i.test(orderPrompt);
-  if (requiresCmdVerify && !forbidsMutation) {
+  if (requiresCmdVerify && !forbidsMutation && !hasDelegationPauseOrFail) {
     if (lastVerifyCmdSeq < 0 || lastVerifyCmdSeq < lastMutationSeq) {
       issues.push('Falta ejecutar el comando de prueba/verificación con run_command después del último cambio en el workspace.');
     } else if (!lastVerifyCmdOk) {
@@ -686,9 +809,11 @@ export function verifyCandidateClosure({ cwd, prompt = '', responseText = '', to
 }
 
 /**
- * Poda de tools por categoría (mejora banca 14B 2026-12-22): research y
- * governance son de solo lectura; code/coordination y categorías desconocidas
- * conservan el set completo (nunca podar a ciegas una tarea que edita).
+ * Poda de tools por categoría (mejora banca 14B 2026-12-22 + flujo subagentes):
+ *  - research / governance: solo lectura (3 tools).
+ *  - code / coordination / desconocida: 6 tools de workspace (NUNCA delegación).
+ *  - delegation (solo profundidad 0): 6 tools de workspace + 3 tools de delegación.
+ *  - hijos (delegationDepth > 0): jamás reciben tools de delegación en la banca.
  */
 export const READ_ONLY_TOOL_NAMES = Object.freeze(['list_dir', 'read_file', 'search_files']);
 export const TOOL_NAMES_BY_CATEGORY = Object.freeze({
@@ -696,13 +821,33 @@ export const TOOL_NAMES_BY_CATEGORY = Object.freeze({
   governance: READ_ONLY_TOOL_NAMES,
   code: Object.freeze(WORKSPACE_TOOL_SCHEMAS.map((t) => t.function.name)),
   coordination: Object.freeze(WORKSPACE_TOOL_SCHEMAS.map((t) => t.function.name)),
+  delegation: Object.freeze([
+    ...WORKSPACE_TOOL_SCHEMAS.map((t) => t.function.name),
+    ...DELEGATION_TOOL_NAMES,
+  ]),
 });
 
-export function selectWorkspaceTools(category = null) {
-  const names = TOOL_NAMES_BY_CATEGORY[String(category || '').toLowerCase()];
-  if (!names) return [...WORKSPACE_TOOL_SCHEMAS];
-  const wanted = new Set(names);
-  return WORKSPACE_TOOL_SCHEMAS.filter((t) => wanted.has(t.function.name));
+export function selectWorkspaceTools(category = null, { delegationDepth = 0, allowedTools = null } = {}) {
+  const cat = String(category || '').toLowerCase().trim();
+  const depth = Math.max(0, Math.trunc(Number(delegationDepth) || 0));
+  const includeDelegation = cat === 'delegation' && depth === 0;
+  let baseSchemas;
+  if (includeDelegation) {
+    baseSchemas = [...WORKSPACE_TOOL_SCHEMAS, ...DELEGATION_TOOL_SCHEMAS];
+  } else {
+    const names = TOOL_NAMES_BY_CATEGORY[cat];
+    if (!names || cat === 'delegation') {
+      baseSchemas = [...WORKSPACE_TOOL_SCHEMAS];
+    } else {
+      const wanted = new Set(names);
+      baseSchemas = WORKSPACE_TOOL_SCHEMAS.filter((t) => wanted.has(t.function.name));
+    }
+  }
+  if (Array.isArray(allowedTools) && allowedTools.length > 0) {
+    const allowedSet = new Set(allowedTools.map((t) => String(t).trim()).filter(Boolean));
+    return baseSchemas.filter((t) => allowedSet.has(t.function.name));
+  }
+  return baseSchemas;
 }
 
 export function discoverVerifyCommand(cwd) {

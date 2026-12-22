@@ -23,6 +23,8 @@ export function inferProviderFromModelKey(modelKey) {
   if (m.includes('claude') || m.includes('sonnet') || m.includes('opus') || m.includes('haiku')) return 'anthropic';
   if (m.includes('gpt') || m.includes('codex') || m.startsWith('o1') || m.startsWith('o3') || m.startsWith('o4')) return 'openai';
   if (m.includes('gemini') || m.includes('carbon') || m.includes('hydrogen') || m.includes('neon')) return 'antigravity';
+  // Modelos locales OpenAI-compatible (Ollama/vLLM/LM Studio)
+  if (/(qwen|llama|mistral|deepseek|gemma|phi|ollama)/i.test(m)) return 'openai_compat';
   // Modelos `muse-*` corren en el agente Muse personal (MCP remoto), NO en agy: proveedor propio.
   if (m.includes('muse')) return 'muse';
   return 'antigravity';
@@ -36,6 +38,7 @@ export function shortModelTag(modelKey, provider = null) {
   const p = provider || inferProviderFromModelKey(modelKey);
   if (p === 'anthropic') return 'claude';
   if (p === 'openai') return 'gpt';
+  if (p === 'openai_compat') return 'local';
   if (p === 'antigravity' || p === 'gemini-api' || p === 'muse') return 'muse';
   return p || 'llm';
 }
@@ -206,6 +209,10 @@ export class MultiModelOrchestrator {
     delegationAllowed = true,
     billingMode = this.defaultBillingMode,
     allowApiOverflow = false,
+    providerOverride = null,
+    ownerIdOverride = null,
+    effort = undefined,
+    extraOptions = {},
     runOverride = null,
     signal = undefined,
   } = {}) {
@@ -224,12 +231,15 @@ export class MultiModelOrchestrator {
       );
     }
 
-    const provider = handoff.to_provider || inferProviderFromModelKey(handoff.to_model);
+    const provider = providerOverride || handoff.to_provider || inferProviderFromModelKey(handoff.to_model);
+    const effectiveOwnerId = ownerIdOverride || this.ownerId;
     const modelTag = shortModelTag(handoff.to_model, provider);
     const subId = `sub_${handoff.task_id}`;
 
-    if (this.gateway) {
+    if (this.gateway && typeof this.gateway.recordHandoff === 'function') {
       this.gateway.recordHandoff(handoff);
+    }
+    if (this.gateway && typeof this.gateway.updateSubagentStatus === 'function') {
       this.gateway.updateSubagentStatus({
         id: subId,
         name: handoff.to_employee,
@@ -251,7 +261,7 @@ export class MultiModelOrchestrator {
       if (typeof runOverride === 'function') {
         result = this.accountPool
           ? await this.accountPool.executeWithFailover({
-            ownerId: this.ownerId,
+            ownerId: effectiveOwnerId,
             provider,
             taskId: handoff.task_id,
             billingMode,
@@ -259,21 +269,29 @@ export class MultiModelOrchestrator {
             runFn: (account) => runOverride({ account, handoff, prompt, cwd, signal }),
           })
           : await runOverride({ account: null, handoff, prompt, cwd, signal });
-      } else if (this.gateway && this.adapterRegistry) {
+      } else if (this.gateway && typeof this.gateway.executeThroughPool === 'function') {
+        const execModel = (isMuseModelKey(handoff.to_model) && provider !== 'muse')
+          ? undefined
+          : (handoff.to_model || undefined);
         result = await this.gateway.executeThroughPool({
           taskId: handoff.task_id,
-          ownerId: this.ownerId,
+          ownerId: effectiveOwnerId,
           provider,
-          model: handoff.to_model,
+          model: execModel,
+          effort,
           prompt,
           cwd,
+          extraOptions: {
+            delegationDepth: depth,
+            ...extraOptions,
+          },
           signal,
         });
       } else {
         throw new GatewayError(ERROR_CODES.ADAPTER_NOT_FOUND, `Sin ejecutor/adaptador para proveedor '${provider}'.`, { status: 503 });
       }
 
-      if (this.gateway) {
+      if (this.gateway && typeof this.gateway.updateSubagentStatus === 'function') {
         this.gateway.updateSubagentStatus({
           id: subId,
           name: handoff.to_employee,
@@ -288,7 +306,7 @@ export class MultiModelOrchestrator {
       }
       return { ok: true, handoff, line: formatHandoffLine(handoff), result };
     } catch (err) {
-      if (this.gateway) {
+      if (this.gateway && typeof this.gateway.updateSubagentStatus === 'function') {
         this.gateway.updateSubagentStatus({
           id: subId,
           name: handoff.to_employee,
