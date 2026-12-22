@@ -200,6 +200,92 @@ export function compactMessagesWindow(msgs, { maxContextChars = DEFAULT_MAX_CONT
   ];
 }
 
+/**
+ * Compuerta C5 (prefijo inmutable para no romper KV cache):
+ * verifica byte-a-byte que los mensajes históricos enviados en un turno previo
+ * (`prevMessages[0..checkLen-1]`) no fueron mutados retrospectivamente en `nextMessages`.
+ */
+export function assertImmutableMessagePrefix(prevMessages, nextMessages, { allowTailTrim = false } = {}) {
+  if (!Array.isArray(prevMessages) || prevMessages.length === 0) {
+    return { ok: true, checked: 0 };
+  }
+  if (!Array.isArray(nextMessages) || nextMessages.length < prevMessages.length) {
+    throw new GatewayError(
+      ERROR_CODES.KV_PREFIX_MUTATED,
+      `Prefijo KV truncado o acortado (${prevMessages.length} -> ${Array.isArray(nextMessages) ? nextMessages.length : 0}).`,
+      { status: 500, detail: { prev_length: prevMessages.length, next_length: Array.isArray(nextMessages) ? nextMessages.length : 0 } }
+    );
+  }
+  const checkLen = allowTailTrim ? Math.max(0, prevMessages.length - 1) : prevMessages.length;
+  for (let i = 0; i < checkLen; i++) {
+    const a = JSON.stringify(prevMessages[i]);
+    const b = JSON.stringify(nextMessages[i]);
+    if (a !== b) {
+      throw new GatewayError(
+        ERROR_CODES.KV_PREFIX_MUTATED,
+        `Mutación retroactiva detectada en prefijo KV en índice ${i} (role=${prevMessages[i]?.role || 'unknown'}).`,
+        { status: 500, detail: { mutated_index: i, role: prevMessages[i]?.role || null } }
+      );
+    }
+  }
+  return { ok: true, checked: checkLen };
+}
+
+/**
+ * Compuerta C6 (checkpoint sin chocar con verificación):
+ * decide determinísticamente si debe omitirse el reintento de verificación para
+ * preservar entrega parcial verificable cuando el checkpoint 70% o reloj bajo están activos.
+ */
+export function shouldSkipVerificationRetry({
+  checkpointSignaled = false,
+  elapsedMs = 0,
+  totalTimeoutMs = 0,
+  turn = 1,
+  maxTurns = 12,
+} = {}) {
+  const closeBudgetFraction = totalTimeoutMs > 0
+    ? elapsedMs / totalTimeoutMs
+    : turn / Math.max(1, maxTurns);
+  const lowClockRemaining = totalTimeoutMs > 0
+    && (totalTimeoutMs - elapsedMs) <= Math.min(60_000, totalTimeoutMs * 0.25);
+  if (checkpointSignaled) {
+    return { skip: true, reason: 'budget_checkpoint_70', closeBudgetFraction, lowClockRemaining };
+  }
+  if (closeBudgetFraction >= 0.7) {
+    return { skip: true, reason: 'budget_fraction_70', closeBudgetFraction, lowClockRemaining };
+  }
+  if (lowClockRemaining) {
+    return { skip: true, reason: 'low_clock_remaining', closeBudgetFraction, lowClockRemaining };
+  }
+  return { skip: false, reason: null, closeBudgetFraction, lowClockRemaining };
+}
+
+/**
+ * Valida que no haya existido colisión entre checkpoint 70% / reloj bajo y reintentos de verificación.
+ */
+export function assertNoCheckpointVerificationCollision({
+  checkpointSignaled = false,
+  verificationRetriesAfterCheckpoint = 0,
+  verificationRetrySkippedReason = null,
+  verificationOk = true,
+} = {}) {
+  if (checkpointSignaled && Number(verificationRetriesAfterCheckpoint) > 0) {
+    throw new GatewayError(
+      ERROR_CODES.CHECKPOINT_VERIFICATION_COLLISION,
+      `Colisión detectada: se lanzaron ${verificationRetriesAfterCheckpoint} reintento(s) de verificación tras activar checkpoint 70%.`,
+      { status: 500, detail: { checkpoint_signaled: true, retries_after_checkpoint: verificationRetriesAfterCheckpoint } }
+    );
+  }
+  if (checkpointSignaled && !verificationOk && !verificationRetrySkippedReason) {
+    throw new GatewayError(
+      ERROR_CODES.CHECKPOINT_VERIFICATION_COLLISION,
+      'Checkpoint 70% activo con verificación fallida sin motivo explícito de omisión de reintento.',
+      { status: 500, detail: { checkpoint_signaled: true, verification_ok: false } }
+    );
+  }
+  return { ok: true, checkpoint_signaled: Boolean(checkpointSignaled), skipped_reason: verificationRetrySkippedReason };
+}
+
 export const DEFAULT_OPENAI_COMPAT_TIMEOUTS = Object.freeze({
   totalMs: Number(process.env.INAGATE_OPENAI_COMPAT_TIMEOUT_MS || DEFAULT_ADAPTER_TIMEOUTS.TOTAL_MS),
   firstTokenMs: Number(process.env.INAGATE_FIRST_TOKEN_TIMEOUT_MS || DEFAULT_ADAPTER_TIMEOUTS.FIRST_TOKEN_MS),
@@ -1264,6 +1350,9 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
       let executedToolCount = 0;
       let inferenceTurns = 0;
       let retriesUsed = 0;
+      let retriesAfterCheckpoint = 0;
+      let kvPrefixMutations = 0;
+      let prevSentMessages = null;
       let checkpointSignaled = false;
       let checkpointTurnIndex = null;
       let forcedClosureNoTools = false;
@@ -1326,11 +1415,24 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
         }
         inferenceTurns += 1;
         traceState.inferenceTurnsStarted = inferenceTurns;
+        const compactedMessages = compactMessagesWindow(messages, { maxContextChars });
+        const didWindowSummary = compactedMessages.length < messages.length;
+        if (prevSentMessages && !didWindowSummary) {
+          try {
+            assertImmutableMessagePrefix(prevSentMessages, compactedMessages, { allowTailTrim: false });
+          } catch {
+            kvPrefixMutations += 1;
+          }
+        }
+        prevSentMessages = compactedMessages.map((m) => ({
+          ...m,
+          ...(Array.isArray(m.tool_calls) ? { tool_calls: m.tool_calls.map((tc) => ({ ...tc, function: tc.function ? { ...tc.function } : tc.function })) } : {}),
+        }));
         const turnRes = await invokeTurnWithFirstTokenRetry({
           url,
           headers,
           model: requestedModel,
-          messages: compactMessagesWindow(messages, { maxContextChars }),
+          messages: compactedMessages,
           effort: request.effort || null,
           withTools: enableTools && !forcedClosureNoTools,
           stepIndex: turn,
@@ -1521,18 +1623,17 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
         }
 
         const postVerifyElapsedMs = Date.now() - execStartedMs;
-        const closeBudgetFraction = totalCfg.ms > 0
-          ? postVerifyElapsedMs / totalCfg.ms
-          : turn / maxTurns;
-        const lowClockRemaining = totalCfg.ms > 0
-          && (totalCfg.ms - postVerifyElapsedMs) <= Math.min(60_000, totalCfg.ms * 0.25);
-        const prioritizeClosure = checkpointSignaled || closeBudgetFraction >= 0.7 || lowClockRemaining;
+        const retryDecision = shouldSkipVerificationRetry({
+          checkpointSignaled,
+          elapsedMs: postVerifyElapsedMs,
+          totalTimeoutMs: totalCfg.ms,
+          turn,
+          maxTurns,
+        });
 
         if (!lastVerification.ok && retriesUsed < maxRetries && turn < maxTurns) {
-          if (prioritizeClosure) {
-            verificationRetrySkippedReason = checkpointSignaled
-              ? 'budget_checkpoint_70'
-              : (closeBudgetFraction >= 0.7 ? 'budget_fraction_70' : 'low_clock_remaining');
+          if (retryDecision.skip) {
+            verificationRetrySkippedReason = retryDecision.reason;
             if (typeof request.onStreamEvent === 'function') {
               request.onStreamEvent({
                 type: 'thought',
@@ -1547,6 +1648,7 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
             break;
           }
           retriesUsed += 1;
+          if (checkpointSignaled) retriesAfterCheckpoint += 1;
           messages.push({ role: 'assistant', content: finalText });
           messages.push({
             role: 'user',
@@ -1587,8 +1689,10 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
           num_turns: inferenceTurns,
           tool_calls: executedToolCount,
           verification_retries: retriesUsed,
+          verification_retries_after_checkpoint: retriesAfterCheckpoint,
           verification_ok: lastVerification.ok,
           verification_retry_skipped_reason: verificationRetrySkippedReason,
+          kv_prefix_mutations: kvPrefixMutations,
           harness_verification: harnessVerification,
           budget_checkpoint_signaled: checkpointSignaled,
           forced_closure_no_tools: forcedClosureNoTools,

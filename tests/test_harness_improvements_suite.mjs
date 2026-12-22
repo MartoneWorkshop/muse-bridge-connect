@@ -16,10 +16,14 @@ import {
   LOCAL_PROVIDER_KEEP_ALIVE,
   LOCAL_PROVIDER_REQUIRED_NUM_CTX,
   LOCAL_PROVIDER_TIMEOUT_PROFILE,
+  assertImmutableMessagePrefix,
+  assertNoCheckpointVerificationCollision,
   compactMessagesWindow,
   formatBoundedToolContent,
   resolveCompatTimeouts,
+  shouldSkipVerificationRetry,
 } from '../src/adapters/openai-compat.mjs';
+import { ERROR_CODES } from '../src/errors.mjs';
 import {
   executeLocalTool,
   runHarnessVerification,
@@ -535,6 +539,51 @@ await test('HI-13: cierre forzado sin tools si el modelo ignora checkpoint 70% y
   assert.equal(captured[2].tools, undefined, 'turno final post-checkpoint deshabilita tools');
   assert.ok(JSON.stringify(captured[2].messages).includes('CIERRE FORZADO POR RELOJ'));
   assert.equal(raw.forced_closure_no_tools, true);
+});
+
+await test('HI-14: compuertas C5 (prefijo KV inmutable) y C6 (checkpoint sin colisión) fallan ante violación y pasan conformes', async () => {
+  // C5 fail: mutación retroactiva dispara KV_PREFIX_MUTATED
+  const prev = [
+    { role: 'system', content: 'sys' },
+    { role: 'user', content: 'orden' },
+    { role: 'tool', tool_call_id: 'c1', content: 'X'.repeat(1200) },
+  ];
+  const badNext = [
+    prev[0],
+    prev[1],
+    { role: 'tool', tool_call_id: 'c1', content: 'X'.repeat(100) + '...[mutado]' },
+    { role: 'assistant', content: 'ok' },
+  ];
+  assert.throws(
+    () => assertImmutableMessagePrefix(prev, badNext),
+    (err) => err.code === ERROR_CODES.KV_PREFIX_MUTATED && err.detail.mutated_index === 2
+  );
+  // C5 pass: prefijo idéntico
+  const goodNext = [...prev, { role: 'assistant', content: 'ok' }];
+  assert.equal(assertImmutableMessagePrefix(prev, goodNext).ok, true);
+
+  // C6 fail: retry después de checkpoint 70% dispara CHECKPOINT_VERIFICATION_COLLISION
+  assert.throws(
+    () => assertNoCheckpointVerificationCollision({
+      checkpointSignaled: true,
+      verificationRetriesAfterCheckpoint: 1,
+      verificationRetrySkippedReason: null,
+      verificationOk: false,
+    }),
+    (err) => err.code === ERROR_CODES.CHECKPOINT_VERIFICATION_COLLISION
+  );
+  // C6 pass: decisión determinista antes/después de 70% y sin colisión
+  assert.equal(shouldSkipVerificationRetry({ checkpointSignaled: false, elapsedMs: 10000, totalTimeoutMs: 100000 }).skip, false);
+  assert.equal(shouldSkipVerificationRetry({ checkpointSignaled: true, elapsedMs: 75000, totalTimeoutMs: 100000 }).reason, 'budget_checkpoint_70');
+  assert.equal(
+    assertNoCheckpointVerificationCollision({
+      checkpointSignaled: true,
+      verificationRetriesAfterCheckpoint: 0,
+      verificationRetrySkippedReason: 'budget_checkpoint_70',
+      verificationOk: false,
+    }).ok,
+    true
+  );
 });
 
 console.log(`\nHarness improvements suite: ${passed} passed, ${failed} failed`);
