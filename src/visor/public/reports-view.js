@@ -32,16 +32,29 @@ function fmtDate(iso) {
 }
 
 function statusBadgeMeta(meta) {
+  if (meta.run_status === 'pending_resumable') return { cls: 'resumable', text: 'Pausa · reanudable' };
   if (meta.is_running || meta.run_status === 'running') return { cls: 'running', text: 'En curso' };
+  if (meta.run_status === 'aborted_circuit_breaker') return { cls: 'resumable', text: 'Túnel caído · reanudable' };
   if (meta.run_status === 'stopped') return { cls: 'stopped', text: 'Detenida' };
-  if (meta.run_status === 'partial') return { cls: 'partial', text: 'Parcial' };
+  if (meta.run_status === 'partial' || meta.run_status === 'incomplete') return { cls: 'partial', text: 'Parcial' };
   return { cls: 'completed', text: 'Completa' };
+}
+
+function ep1VerdictMeta(verdict) {
+  switch (verdict) {
+    case 'verified_pass': return { cls: 'pass', text: 'VERIFICADO · HARNESS' };
+    case 'blocked_pre_closure': return { cls: 'blocked', text: 'BLOQUEADO PRE-CIERRE' };
+    case 'pending_resumable': return { cls: 'resumable', text: 'PENDIENTE REANUDABLE' };
+    default: return { cls: 'fail', text: 'FALLO DETERMINISTA' };
+  }
 }
 
 export function createReportsView({
   rootEl,
   deleteDialogEl,
+  resumeDialogEl = null,
   onCountChange = null,
+  onResumed = null,
   fetchFn = window.fetch.bind(window),
 } = {}) {
   const local = {
@@ -49,13 +62,15 @@ export function createReportsView({
     filterText: '',
     selectedRunId: null,
     activeDetail: null,
-    subTab: 'report', // report | tasks | diffs
+    subTab: 'report', // report | ep1 | tasks | diffs
     rawMode: false,
     taskCategoryFilter: 'all',
     onlyFailedTasks: false,
     expandedTaskId: null,
+    expandedEp1TaskId: null,
     transcriptsCache: new Map(),
     pendingDeleteRun: null,
+    pendingResumeRun: null,
     statusNotice: '',
   };
 
@@ -126,6 +141,95 @@ export function createReportsView({
         showNotice(`Error eliminando ${targetRun.run_id}: ${err.message}`, true);
       }
     });
+  }
+
+  // Cablear modal nativo de reanudación desde checkpoint
+  const resumeTitleEl = resumeDialogEl?.querySelector('#resume-dialog-title');
+  const resumeBodyEl = resumeDialogEl?.querySelector('#resume-dialog-body');
+  const resumeFormEl = resumeDialogEl?.querySelector('#resume-run-form');
+  const resumeUrlInput = resumeDialogEl?.querySelector('#resume-url-input');
+  const resumeUrlErr = resumeDialogEl?.querySelector('#resume-url-error');
+  const resumeFeedbackEl = resumeDialogEl?.querySelector('#resume-dialog-feedback');
+  const resumeCancelBtn = resumeDialogEl?.querySelector('#resume-cancel-btn');
+  const resumeSubmitBtn = resumeDialogEl?.querySelector('#resume-submit-btn');
+
+  if (resumeCancelBtn && resumeDialogEl) {
+    resumeCancelBtn.addEventListener('click', () => resumeDialogEl.close('cancel'));
+  }
+  if (resumeFormEl && resumeDialogEl) {
+    resumeFormEl.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const targetRun = local.pendingResumeRun;
+      if (!targetRun) return;
+      const endpointUrl = String(resumeUrlInput?.value || '').trim();
+      if (resumeUrlErr) resumeUrlErr.hidden = true;
+      if (resumeUrlInput) resumeUrlInput.setAttribute('aria-invalid', 'false');
+      if (resumeFeedbackEl) {
+        resumeFeedbackEl.hidden = false;
+        resumeFeedbackEl.classList.remove('error-text');
+        resumeFeedbackEl.textContent = 'Verificando túnel y reanudando desde checkpoint…';
+      }
+      if (resumeSubmitBtn) resumeSubmitBtn.disabled = true;
+      try {
+        const res = await fetchFn('/api/live/resume', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            run_id: targetRun.run_id,
+            ...(endpointUrl ? { endpoint_url: endpointUrl } : {}),
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          const msg = data.error || `HTTP ${res.status}`;
+          if (resumeFeedbackEl) {
+            resumeFeedbackEl.hidden = false;
+            resumeFeedbackEl.classList.add('error-text');
+            resumeFeedbackEl.textContent = msg;
+          }
+          if (endpointUrl && resumeUrlInput) {
+            resumeUrlInput.setAttribute('aria-invalid', 'true');
+            if (resumeUrlErr) {
+              resumeUrlErr.hidden = false;
+              resumeUrlErr.textContent = msg;
+            }
+          }
+          return;
+        }
+        resumeDialogEl.close('resumed');
+        showNotice(`Corrida ${targetRun.run_id} reanudada desde checkpoint (0 doble débito).`, false);
+        if (typeof onResumed === 'function') onResumed(data);
+        await refresh(targetRun.run_id);
+      } catch (err) {
+        if (resumeFeedbackEl) {
+          resumeFeedbackEl.hidden = false;
+          resumeFeedbackEl.classList.add('error-text');
+          resumeFeedbackEl.textContent = `Error de red: ${err.message}`;
+        }
+      } finally {
+        if (resumeSubmitBtn) resumeSubmitBtn.disabled = false;
+      }
+    });
+  }
+
+  function requestResume(meta) {
+    if (!meta || !meta.resumable || meta.is_running || !resumeDialogEl) return;
+    local.pendingResumeRun = meta;
+    if (resumeTitleEl) resumeTitleEl.textContent = `Reanudar ${meta.run_id}`;
+    if (resumeBodyEl) {
+      resumeBodyEl.textContent = `Preserva las ${meta.total_tasks} tareas ya completadas (${Number(meta.total_tokens || 0).toLocaleString('en-US')} tok) sin doble débito ni doble cierre. Pegá la URL o IP actual del túnel si cambió.`;
+    }
+    if (resumeUrlInput) {
+      resumeUrlInput.value = '';
+      resumeUrlInput.setAttribute('aria-invalid', 'false');
+    }
+    if (resumeUrlErr) resumeUrlErr.hidden = true;
+    if (resumeFeedbackEl) {
+      resumeFeedbackEl.hidden = true;
+      resumeFeedbackEl.textContent = '';
+    }
+    resumeDialogEl.showModal();
+    resumeUrlInput?.focus();
   }
 
   function showNotice(msg, isErr = false) {
@@ -253,7 +357,7 @@ export function createReportsView({
       return;
     }
 
-    const { meta, report_md: reportMd, tasks, files_summary: filesSummary } = detail;
+    const { meta, report_md: reportMd, tasks, files_summary: filesSummary, ep1_reports: ep1Reports = [] } = detail;
     const head = document.createElement('div');
     head.className = 'reader-head';
 
@@ -264,11 +368,27 @@ export function createReportsView({
     const sub = document.createElement('div');
     sub.className = 'reader-meta-line';
     const pct = (Number(meta.outcome_pass_rate || 0) * 100).toFixed(1);
-    sub.textContent = `${meta.model_key || 'n/a'} · ${meta.mode || 'n/a'} · ${meta.passed_trials}/${meta.total_trials} PASS (${pct}%) · ${fmtDuration(meta.total_duration_ms)} · ${Number(meta.total_tokens || 0).toLocaleString('en-US')} tok · ${fmtDate(meta.created_at)}`;
+    const stInfo = statusBadgeMeta(meta);
+    sub.textContent = `${stInfo.text} · ${meta.model_key || 'n/a'} · ${meta.mode || 'n/a'} · ${meta.passed_trials}/${meta.total_trials} PASS (${pct}%) · ${fmtDuration(meta.total_duration_ms)} · ${Number(meta.total_tokens || 0).toLocaleString('en-US')} tok · ${fmtDate(meta.created_at)}`;
     titleWrap.append(h2, sub);
+
+    if (meta.pause_reason) {
+      const pauseNote = document.createElement('div');
+      pauseNote.className = 'reader-pause-note mono';
+      pauseNote.textContent = `Motivo de pausa/corte: ${meta.pause_reason}`;
+      titleWrap.appendChild(pauseNote);
+    }
 
     const headActions = document.createElement('div');
     headActions.className = 'reader-actions';
+    if (meta.resumable && !meta.is_running && resumeDialogEl) {
+      const resBtn = document.createElement('button');
+      resBtn.type = 'button';
+      resBtn.className = 'action-btn primary btn-sm';
+      resBtn.textContent = 'Reanudar corrida';
+      resBtn.addEventListener('click', () => requestResume(meta));
+      headActions.appendChild(resBtn);
+    }
     const dlLink = document.createElement('a');
     dlLink.className = 'action-btn subtle btn-sm';
     dlLink.href = `/api/reports/${encodeURIComponent(meta.run_id)}/raw`;
@@ -293,6 +413,7 @@ export function createReportsView({
     subTabs.setAttribute('role', 'tablist');
     const defs = [
       { id: 'report', label: 'Informe (REPORT.md)' },
+      { id: 'ep1', label: `Informes EP-1 (${ep1Reports.length})` },
       { id: 'tasks', label: `Tareas y Checks (${tasks.length})` },
       { id: 'diffs', label: `Código / Diffs (${filesSummary.length})` },
     ];
@@ -337,6 +458,89 @@ export function createReportsView({
         docBox.className = 'md-article';
         docBox.appendChild(renderMarkdownSafe(reportMd || '', document));
         contentArea.appendChild(docBox);
+      }
+    } else if (local.subTab === 'ep1') {
+      if (ep1Reports.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'reports-empty';
+        empty.textContent = 'Esta corrida no tiene informes EP-1 individuales por tarea (corrida anterior a T2). Las corridas nuevas generan un informe EP-1 determinista por tarea.';
+        contentArea.appendChild(empty);
+      } else {
+        const intro = document.createElement('div');
+        intro.className = 'ep1-banner mono';
+        const blockedCount = ep1Reports.filter((r) => r.verification?.false_verification_blocked).length;
+        const leaksTotal = ep1Reports.reduce((s, r) => s + Number(r.governance?.leaks_count || 0), 0);
+        const r02Total = ep1Reports.reduce((s, r) => s + Number(r.governance?.r02_mother_prompt_leaks || 0), 0);
+        intro.textContent = `Generados por inagate-harness (autocalificación del modelo: NO) · ${ep1Reports.length} informe(s) · falsas verificaciones bloqueadas: ${blockedCount} · fugas: ${leaksTotal} · R-02: ${r02Total}`;
+        contentArea.appendChild(intro);
+
+        const listWrap = document.createElement('div');
+        listWrap.className = 'report-tasks-list';
+        for (const ep of ep1Reports) {
+          const vm = ep1VerdictMeta(ep.verdict);
+          const card = document.createElement('div');
+          card.className = `rtask-card ${ep.pass ? 'pass' : 'fail'}`;
+
+          const rowBtn = document.createElement('button');
+          rowBtn.type = 'button';
+          rowBtn.className = 'rtask-head';
+          const left = document.createElement('span');
+          left.className = 'mono';
+          left.textContent = `${ep.task_id} · ${ep.category || 'code'} (${ep.complexity || 'simple'})`;
+          const right = document.createElement('span');
+          right.className = 'ep1-head-right mono';
+          const vBadge = document.createElement('span');
+          vBadge.className = `mini-badge ep1-${vm.cls}`;
+          vBadge.textContent = vm.text;
+          const stats = document.createElement('span');
+          stats.textContent = `${ep.verification?.checks_passed ?? 0}/${ep.verification?.checks_total ?? 0} checks · ${Number(ep.consumption?.tokens_total || 0).toLocaleString('en-US')} tok (${ep.consumption?.budget_pct ?? 0}%) · fugas:${ep.governance?.leaks_count ?? 0}`;
+          right.append(vBadge, stats);
+          rowBtn.append(left, right);
+          card.appendChild(rowBtn);
+
+          if (ep.verification?.pre_closure_detail && !ep.pass) {
+            const errLine = document.createElement('div');
+            errLine.className = 'rtask-err';
+            errLine.textContent = ep.verification.pre_closure_detail;
+            card.appendChild(errLine);
+          }
+
+          const expanded = local.expandedEp1TaskId === ep.task_id;
+          const detBox = document.createElement('div');
+          detBox.className = 'rtask-detail';
+          detBox.hidden = !expanded;
+          if (expanded) {
+            const metaP = document.createElement('div');
+            metaP.className = 'rtask-text mono';
+            metaP.textContent = `Versión: ${ep.ep1_version} · generado_por: ${ep.generated_by} · model_self_graded: ${String(ep.model_self_graded)} · duración: ${fmtDuration(ep.consumption?.duration_ms)} · tools: ${ep.consumption?.tool_calls ?? 0} · R-02: ${ep.governance?.r02_mother_prompt_leaks ?? 0} · doble_débito: ${ep.continuity?.double_debit_count ?? 0}`;
+            detBox.appendChild(metaP);
+
+            if (Array.isArray(ep.verification?.checks) && ep.verification.checks.length > 0) {
+              const pre = document.createElement('pre');
+              pre.className = 'rtask-pre';
+              pre.textContent = ep.verification.checks
+                .map((c) => `[${c.pass ? 'PASS' : 'FAIL'}] ${c.id}: ${c.detail || ''}`)
+                .join('\n');
+              detBox.appendChild(pre);
+            }
+            if (Array.isArray(ep.artifacts) && ep.artifacts.length > 0) {
+              const artPre = document.createElement('pre');
+              artPre.className = 'rtask-pre';
+              artPre.textContent = ep.artifacts
+                .map((a) => `${a.action.toUpperCase()} ${a.rel_path} (${a.bytes}B, +${a.lines_added}/-${a.lines_removed}, sha256:${(a.sha256 || '').slice(0, 12)})`)
+                .join('\n');
+              detBox.appendChild(artPre);
+            }
+          }
+          card.appendChild(detBox);
+
+          rowBtn.addEventListener('click', () => {
+            local.expandedEp1TaskId = local.expandedEp1TaskId === ep.task_id ? null : ep.task_id;
+            renderReader();
+          });
+          listWrap.appendChild(card);
+        }
+        contentArea.appendChild(listWrap);
       }
     } else if (local.subTab === 'tasks') {
       const filters = document.createElement('div');

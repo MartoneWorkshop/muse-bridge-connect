@@ -119,6 +119,31 @@ function buildFallbackMarkdownFromSummary(meta, summary) {
   return `${lines.join('\n')}\n`;
 }
 
+function readEp1ReportsSafe(dir) {
+  const ep1Dir = path.join(dir, 'ep1');
+  if (!isSafeChildInside(dir, ep1Dir, { expectDir: true })) return [];
+  const fnames = fs.readdirSync(ep1Dir).filter((f) => f.endsWith('.json')).sort();
+  const out = [];
+  for (const fname of fnames) {
+    const fpath = path.join(ep1Dir, fname);
+    const parsed = readJsonSafe(dir, fpath);
+    if (parsed && parsed.task_id) {
+      out.push(sanitizeR02(parsed));
+    }
+  }
+  return out;
+}
+
+function countEp1ReportsSafe(dir) {
+  const ep1Dir = path.join(dir, 'ep1');
+  if (!isSafeChildInside(dir, ep1Dir, { expectDir: true })) return 0;
+  try {
+    return fs.readdirSync(ep1Dir).filter((f) => f.endsWith('.json') && isSafeChildInside(dir, path.join(ep1Dir, f))).length;
+  } catch {
+    return 0;
+  }
+}
+
 function extractReportMeta(dir, runId, activeRunIds = new Set()) {
   const summaryPath = path.join(dir, 'summary.json');
   const evalRunPath = path.join(dir, 'eval_run.json');
@@ -149,8 +174,18 @@ function extractReportMeta(dir, runId, activeRunIds = new Set()) {
   const eff = src.efficiency_totals || {};
   const plannedTasks = Number(src.planned_tasks || 0) || null;
   let runStatus = src.run_status || (isRunning ? 'running' : 'completed');
-  if (isRunning) runStatus = 'running';
-  else if (runStatus === 'running') runStatus = 'partial';
+  if (isRunning && runStatus !== 'pending_resumable') runStatus = 'running';
+  else if (!isRunning && runStatus === 'running') runStatus = 'partial';
+
+  const pauseReason = src.pause_reason || src.circuit_breaker || evalRun?.pause_reason || evalRun?.circuit_breaker || null;
+  const continuity = src.continuity || evalRun?.continuity || null;
+  const resumedFrom = src.resumed_from || evalRun?.resumed_from || null;
+  const ep1ReportsCount = countEp1ReportsSafe(dir);
+  const resumable = Boolean(
+    !isRunning
+    && hasEvalRun
+    && ['pending_resumable', 'aborted_circuit_breaker', 'stopped', 'partial', 'incomplete'].includes(runStatus)
+  );
 
   return {
     run_id: runId,
@@ -160,6 +195,10 @@ function extractReportMeta(dir, runId, activeRunIds = new Set()) {
     harness_version: src.harness_version || null,
     db_target: src.db_target || null,
     run_status: runStatus,
+    pause_reason: pauseReason ? redactMotherPromptMarkers(String(pauseReason)) : null,
+    continuity: continuity ? sanitizeR02(continuity) : null,
+    resumed_from: resumedFrom,
+    resumable,
     planned_tasks: plannedTasks,
     total_tasks: totalTasks,
     total_trials: totalTrials,
@@ -174,6 +213,7 @@ function extractReportMeta(dir, runId, activeRunIds = new Set()) {
     has_report_md: hasReportMd,
     has_summary: hasSummary,
     has_transcripts: isSafeChildInside(dir, transcriptsDir, { expectDir: true }),
+    ep1_reports_count: ep1ReportsCount,
     protected: isProtectedReport(runId),
     is_running: isRunning,
   };
@@ -267,6 +307,8 @@ export function getReportDetail(runId, { resultsDir = DEFAULT_EVALS_RESULTS_DIR,
   const safeReportMd = redactMotherPromptMarkers(rawMd);
 
   const { filesSummary, filesByTask } = collectFilesFromTranscripts(dir);
+  const ep1Reports = readEp1ReportsSafe(dir);
+  const ep1ByTask = new Map(ep1Reports.map((ep) => [ep.task_id, ep]));
 
   const evalResultsByTask = new Map();
   for (const r of (evalRun?.results || [])) {
@@ -291,6 +333,7 @@ export function getReportDetail(runId, { resultsDir = DEFAULT_EVALS_RESULTS_DIR,
     const checks = firstTrial?.deterministic?.checks || [];
     const eff = firstTrial?.efficiency_metrics || {};
     const tok = eff.token_usage_v1 || {};
+    const ep1 = ep1ByTask.get(t.task_id) || firstTrial?.ep1_report || null;
     return sanitizeR02({
       task_id: t.task_id,
       title: er?.title || t.task_id,
@@ -310,6 +353,9 @@ export function getReportDetail(runId, { resultsDir = DEFAULT_EVALS_RESULTS_DIR,
       failed_checks: checks.filter((c) => !c.pass).map((c) => ({ id: c.id, detail: c.detail || '' })),
       checks_count: checks.length,
       touched_files: filesByTask.get(t.task_id) || [],
+      ep1_verdict: ep1?.verdict || null,
+      false_verification_blocked: Boolean(ep1?.verification?.false_verification_blocked || ep1?.false_verification_blocked),
+      leaks_count: Number(ep1?.governance?.leaks_count ?? ep1?.leaks_count ?? 0),
     });
   });
 
@@ -322,7 +368,57 @@ export function getReportDetail(runId, { resultsDir = DEFAULT_EVALS_RESULTS_DIR,
       summary: sanitizeR02(summary || evalRun?.summary || null),
       tasks,
       files_summary: filesSummary,
+      ep1_reports: ep1Reports,
     },
+  };
+}
+
+export function listReportEp1(runId, { resultsDir = DEFAULT_EVALS_RESULTS_DIR } = {}) {
+  const resolved = resolveReportDir(resultsDir, runId);
+  if (!resolved.ok) return resolved;
+  const ep1Reports = readEp1ReportsSafe(resolved.dir);
+  return {
+    ok: true,
+    status: 200,
+    run_id: runId,
+    count: ep1Reports.length,
+    ep1_reports: ep1Reports,
+  };
+}
+
+export function getReportEp1Task(runId, taskId, { resultsDir = DEFAULT_EVALS_RESULTS_DIR } = {}) {
+  if (!isValidRunId(taskId)) {
+    return { ok: false, status: 400, error: 'invalid_task_id' };
+  }
+  const resolved = resolveReportDir(resultsDir, runId);
+  if (!resolved.ok) return resolved;
+  const ep1Dir = path.join(resolved.dir, 'ep1');
+  if (!isSafeChildInside(resolved.dir, ep1Dir, { expectDir: true })) {
+    return { ok: false, status: 404, error: 'ep1_not_found' };
+  }
+  const jsonPath = path.join(ep1Dir, `${taskId}.json`);
+  const mdPath = path.join(ep1Dir, `${taskId}.md`);
+  if (!fs.existsSync(jsonPath)) {
+    return { ok: false, status: 404, error: 'ep1_not_found' };
+  }
+  if (!isSafeChildInside(resolved.dir, jsonPath)) {
+    return { ok: false, status: 400, error: 'symlink_not_allowed' };
+  }
+  const parsed = readJsonSafe(resolved.dir, jsonPath);
+  if (!parsed) {
+    return { ok: false, status: 500, error: 'invalid_ep1_json' };
+  }
+  let markdown = null;
+  if (isSafeChildInside(resolved.dir, mdPath)) {
+    markdown = redactMotherPromptMarkers(fs.readFileSync(mdPath, 'utf8'));
+  }
+  return {
+    ok: true,
+    status: 200,
+    run_id: runId,
+    task_id: taskId,
+    ep1: sanitizeR02(parsed),
+    markdown,
   };
 }
 

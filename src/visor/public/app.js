@@ -18,6 +18,7 @@ const STAGE_LABELS_ES = {
   arrived: 'LLEGÓ',
   thinking: 'PENSANDO',
   stalled: 'TRABADO',
+  paused_resumable: 'PAUSA REANUDABLE',
   passed: 'PASÓ',
   hallucinated: 'ALUCINÓ',
   failed: 'FALLÓ',
@@ -26,6 +27,7 @@ const STAGE_LABELS_ES = {
 const STATUS_LABELS_ES = {
   idle: 'En espera',
   running: 'En vivo',
+  pending_resumable: 'Pausa reanudable',
   stopping: 'Deteniendo…',
   completed: 'Completada',
   error: 'Con error',
@@ -94,6 +96,15 @@ const els = {
   panelReports: document.getElementById('panel-reports'),
   launchFeedback: document.getElementById('launch-feedback'),
   liveErrorBanner: document.getElementById('live-error-banner'),
+  continuityBanner: document.getElementById('continuity-banner'),
+  continuityTitle: document.getElementById('continuity-title'),
+  continuityDetail: document.getElementById('continuity-detail'),
+  continuitySwapForm: document.getElementById('continuity-swap-form'),
+  continuityUrlInput: document.getElementById('continuity-url-input'),
+  continuityUrlError: document.getElementById('continuity-url-error'),
+  continuityApplyBtn: document.getElementById('continuity-apply-btn'),
+  continuityFeedback: document.getElementById('continuity-feedback'),
+  resumeRunDialog: document.getElementById('resume-run-dialog'),
   tandaProgressLabel: document.getElementById('tanda-progress-label'),
   tandaProgressFill: document.getElementById('tanda-progress-fill'),
   liveClock: document.getElementById('live-clock'),
@@ -549,12 +560,15 @@ function getFocusedTask(snap) {
 function renderHeader(snap) {
   const st = snap.status;
   const isRunning = st === 'running';
+  const isPausedResumable = st === 'pending_resumable';
   const isStopping = st === 'stopping';
   els.livePill.className = `live-pill ${isStopping ? 'running' : st}`;
   els.livePill.textContent = isRunning
     ? `En vivo · ${snap.active_task_id || 'tanda 24'}`
-    : labelStatus(st);
-  els.tabLiveDot.hidden = !(isRunning || isStopping);
+    : (isPausedResumable
+      ? `Pausa reanudable · ${snap.pause_info?.task_id || 'esperando túnel'}`
+      : labelStatus(st));
+  els.tabLiveDot.hidden = !(isRunning || isStopping || isPausedResumable);
 
   const lim = snap.harness_limits || state.config?.harness_limits || { task_timeout_ms: 1800000, task_budget_max_tokens: 100000 };
   const limMin = Math.round(lim.task_timeout_ms / 60000);
@@ -563,12 +577,32 @@ function renderHeader(snap) {
     ? `harness.martoneworkshop.com · ${snap.run.run_id} · ${snap.run.model || snap.run.model_policy} · ${limMin}m/${limTokK}k`
     : `harness.martoneworkshop.com · Tanda completa (24 · ${limMin}m/${limTokK}k)`;
 
-  els.launchBtn.disabled = isRunning || isStopping;
-  els.stopBtn.hidden = !isRunning;
+  els.launchBtn.disabled = isRunning || isStopping || Boolean(isPausedResumable && snap.pause_info?.active_process);
+  els.stopBtn.hidden = !(isRunning || Boolean(isPausedResumable && snap.pause_info?.active_process));
+}
+
+function renderContinuityBanner(snap) {
+  if (!els.continuityBanner) return;
+  const info = snap.pause_info || null;
+  const show = snap.status === 'pending_resumable' || Boolean(info);
+  els.continuityBanner.hidden = !show;
+  if (!show) return;
+  const progress = info?.planned_tasks ? `${info.completed_tasks || 0}/${info.planned_tasks} tareas preservadas` : 'checkpoint guardado';
+  const tokStr = info?.spent_tokens ? ` · ${fmtNum(info.spent_tokens)} tok` : '';
+  const modeNote = info?.active_process
+    ? 'Vigilante activo esperando recuperación o nueva URL/IP.'
+    : 'Proceso detenido en pausa durable: pegá la URL/IP actual para reanudar desde checkpoint.';
+  els.continuityTitle.textContent = `Pausa reanudable (${info?.task_id || info?.run_id || 'corrida'}) · Caída de túnel/proveedor — NO es fallo del modelo`;
+  els.continuityDetail.textContent = `${progress}${tokStr} · ${info?.reason || 'Sin respuesta del túnel'} · ${modeNote}`;
 }
 
 function renderErrorBanner(snap) {
-  const criticalLeak = (snap.leaks || []).find((l) => ['run_error', 'run_aborted', 'provider_error', 'runtime_error'].includes(l.kind));
+  if (snap.status === 'pending_resumable') {
+    els.liveErrorBanner.hidden = true;
+    els.liveErrorBanner.textContent = '';
+    return;
+  }
+  const criticalLeak = (snap.leaks || []).find((l) => ['run_error', 'run_aborted', 'provider_error', 'runtime_error', 'false_verification_blocked'].includes(l.kind));
   const errTask = (snap.tasks || []).find((t) => Boolean(t.error));
   const msg = snap.run?.error_message || criticalLeak?.detail || errTask?.error || (snap.status === 'error' ? 'La corrida finalizó con error.' : null);
   els.liveErrorBanner.hidden = !msg;
@@ -885,8 +919,19 @@ function renderProcessAndCode(snap, { focusFilePath = null, updateCode = true } 
     })
   );
 
-  // Veredicto / Traba / Error
-  if (task.stall) {
+  // Veredicto / Traba / Error / Informe EP-1 del harness
+  if (task.ep1_report) {
+    const ep = task.ep1_report;
+    const isBlocked = Boolean(ep.verification?.false_verification_blocked);
+    els.taskVerdictPanel.className = `verdict-box ${ep.pass ? 'pass' : (ep.verdict === 'pending_resumable' ? 'stall' : 'fail')}`;
+    const summaryPrefix = isBlocked
+      ? 'BLOQUEADO PRE-CIERRE (falsa verificación impedida por harness)'
+      : (ep.pass ? 'EP-1 HARNESS: VERIFICADO' : `EP-1 HARNESS: ${ep.verdict}`);
+    els.taskVerdictPanel.textContent = `${summaryPrefix} · ${ep.verification?.checks_passed ?? 0}/${ep.verification?.checks_total ?? 0} checks · ${fmtNum(ep.consumption?.tokens_total)} tok (${ep.consumption?.budget_pct ?? 0}%) · fugas:${ep.governance?.leaks_count ?? 0} (R-02:${ep.governance?.r02_mother_prompt_leaks ?? 0})`;
+  } else if (task.stage === 'paused_resumable') {
+    els.taskVerdictPanel.className = 'verdict-box stall';
+    els.taskVerdictPanel.textContent = 'Pausa reanudable por caída de túnel/proveedor (NO es fallo del modelo). Pegá nueva URL/IP arriba para reanudar.';
+  } else if (task.stall) {
     els.taskVerdictPanel.className = 'verdict-box stall';
     els.taskVerdictPanel.textContent = `Trabado en ${task.stall.piece_id} (${fmtClock(task.stall.elapsed_ms)}): ${task.stall.reason}`;
   } else if (task.hallucination || task.error || task.pass === false) {
@@ -1016,6 +1061,7 @@ function renderAll(snap) {
   }
   renderHeader(snap);
   renderConnectionsDialog(snap);
+  renderContinuityBanner(snap);
   renderErrorBanner(snap);
   renderMissionStrip(snap);
   renderParallelBoard(snap);
@@ -1054,10 +1100,75 @@ async function init() {
   state.reportsView = createReportsView({
     rootEl: els.reportsRoot,
     deleteDialogEl: els.deleteReportDialog,
+    resumeDialogEl: els.resumeRunDialog,
     onCountChange: (count) => {
       if (els.reportsCountBadge) els.reportsCountBadge.textContent = String(count);
     },
+    onResumed: () => {
+      selectMainTab('live');
+    },
   });
+
+  // Accesibilidad de validación tras interacción (Modern Web Guidance: accessible-error-announcement)
+  if (els.continuityUrlInput && els.continuityUrlError) {
+    const syncContinuityFieldAria = () => {
+      const val = els.continuityUrlInput.value.trim();
+      const valid = Boolean(val && /^(https?:\/\/|\d{1,3}(?:\.\d{1,3}){3}|localhost|[a-zA-Z0-9-]+\.[a-zA-Z0-9.-]+)/.test(val));
+      els.continuityUrlInput.setAttribute('aria-invalid', valid ? 'false' : 'true');
+      els.continuityUrlError.hidden = valid;
+      if (valid) els.continuityUrlInput.removeAttribute('aria-describedby');
+      else els.continuityUrlInput.setAttribute('aria-describedby', 'continuity-url-error');
+      return valid;
+    };
+    els.continuityUrlInput.addEventListener('blur', () => {
+      if (els.continuityUrlInput.value.trim()) syncContinuityFieldAria();
+    });
+    els.continuityUrlInput.addEventListener('input', () => {
+      if (els.continuityUrlInput.getAttribute('aria-invalid') === 'true') syncContinuityFieldAria();
+    });
+
+    els.continuitySwapForm?.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      if (!syncContinuityFieldAria()) {
+        els.continuityUrlInput.focus();
+        return;
+      }
+      const endpointUrl = els.continuityUrlInput.value.trim();
+      const pauseInfo = state.snapshot?.pause_info;
+      const runId = pauseInfo?.run_id || state.snapshot?.run?.run_id || null;
+      const endpointApi = pauseInfo?.active_process ? '/api/live/endpoint' : '/api/live/resume';
+      els.continuityApplyBtn.disabled = true;
+      els.continuityFeedback.classList.remove('error-text');
+      els.continuityFeedback.textContent = 'Probando nuevo túnel/IP y aplicando reanudación…';
+      try {
+        const { res, data } = await fetchWithTimeout(endpointApi, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ run_id: runId, endpoint_url: endpointUrl }),
+        });
+        if (!res.ok || !data.ok) {
+          const msg = data.error || `HTTP ${res.status}`;
+          els.continuityFeedback.classList.add('error-text');
+          els.continuityFeedback.textContent = `No se pudo aplicar: ${msg}`;
+          els.continuityUrlInput.setAttribute('aria-invalid', 'true');
+          els.continuityUrlError.hidden = false;
+          els.continuityUrlError.textContent = msg;
+          els.continuityUrlInput.setAttribute('aria-describedby', 'continuity-url-error');
+        } else {
+          els.continuityFeedback.classList.remove('error-text');
+          els.continuityFeedback.textContent = pauseInfo?.active_process
+            ? `URL/IP actualizada (${data.provider_url}); el vigilante reanudará en segundos…`
+            : `Corrida ${runId} reanudada en ${data.provider_url}.`;
+          els.continuityUrlInput.value = '';
+        }
+      } catch (err) {
+        els.continuityFeedback.classList.add('error-text');
+        els.continuityFeedback.textContent = `Error de red: ${err.message}`;
+      } finally {
+        els.continuityApplyBtn.disabled = false;
+      }
+    });
+  }
 
   els.graphToggleBtn.addEventListener('click', () => toggleGraph());
   els.connectionsBtn.addEventListener('click', () => {

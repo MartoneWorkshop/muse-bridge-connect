@@ -94,6 +94,44 @@ const COMPAT_TARGETS = Object.freeze({
 });
 
 
+const SAFE_RUN_ID_RE = /^[a-zA-Z0-9._-]+$/;
+
+export function normalizeEndpointInput(rawInput) {
+  const s = String(rawInput || '').trim();
+  if (!s) return '';
+  const extracted = s.match(/https?:\/\/[^\s|"'<>]+/i)?.[0] || s.replace(/^[|\s]+|[|\s]+$/g, '');
+  let clean = extracted.replace(/\/+$/, '');
+  if (!clean) return '';
+  // Permitir pegar IP o host:puerto directo (ej. 192.168.1.50:11434 o 34.12.1.2)
+  if (!/^https?:\/\//i.test(clean)) {
+    if (/^(\d{1,3}(?:\.\d{1,3}){3}|\[[0-9a-fA-F:]+\]|localhost|[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+)(:\d{1,5})?(\/.*)?$/.test(clean)) {
+      const isTunnelHost = /\.(trycloudflare\.com|ngrok-free\.app|ngrok\.io|loca\.lt)$/i.test(clean.split('/')[0]);
+      clean = `${isTunnelHost ? 'https' : 'http'}://${clean}`;
+    } else {
+      return '';
+    }
+  }
+  try {
+    const u = new URL(clean);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+    return clean.replace(/\/+$/, '');
+  } catch {
+    return '';
+  }
+}
+
+function sanitizeEp1Object(value, depth = 0) {
+  if (depth > 8 || value === null || value === undefined) return value;
+  if (typeof value === 'string') return redactMotherPromptMarkers(value);
+  if (Array.isArray(value)) return value.map((item) => sanitizeEp1Object(item, depth + 1));
+  if (typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) out[k] = sanitizeEp1Object(v, depth + 1);
+    return out;
+  }
+  return value;
+}
+
 export function mergeThoughtText(prev, incoming, { isDelta = false } = {}) {
   const p = String(prev || ''); const n = String(incoming || '');
   if (!n) return p;
@@ -391,23 +429,22 @@ export class LiveVisorHub {
 
     if (endpointUrl !== null && endpointUrl !== undefined) {
       const rawInput = String(endpointUrl).trim();
-      const extracted = rawInput.match(/https?:\/\/[^\s|"'<>]+/i)?.[0] || rawInput.replace(/^[|\s]+|[|\s]+$/g, '');
-      const clean = extracted.replace(/\/+$/, '');
-      if (!clean) {
+      const clean = normalizeEndpointInput(rawInput);
+      if (!rawInput) {
         node.endpoint_url = '';
         node.probed_endpoint = null;
         node.status = 'error';
         node.active = false;
-        node.error = `Pegá la URL pública del túnel de ${meta.label} (ej. https://xxxx.trycloudflare.com) o http://127.0.0.1:11434/v1 si tenés túnel local SSH.`;
+        node.error = `Pegá la URL pública del túnel o IP de ${meta.label} (ej. https://xxxx.trycloudflare.com o 192.168.1.50:11434).`;
         node.last_checked_at = new Date().toISOString();
         this._broadcast('local_models', { target, status: node.status });
         return { ok: false, [target]: { ...node } };
       }
-      if (!/^https?:\/\//i.test(clean)) {
+      if (!clean) {
         node.status = 'error';
         node.active = false;
-        node.probed_endpoint = clean;
-        node.error = 'URL inválida: debe empezar con http:// o https:// (ej. https://xxxx.trycloudflare.com).';
+        node.probed_endpoint = rawInput;
+        node.error = 'URL o IP inválida: ingresá https://xxxx.trycloudflare.com o una IP[:puerto] válida.';
         node.last_checked_at = new Date().toISOString();
         this._broadcast('local_models', { target, status: node.status });
         return { ok: false, [target]: { ...node } };
@@ -573,13 +610,15 @@ export class LiveVisorHub {
   resetState() {
     this.state = {
       mode: 'live',
-      status: 'idle', // idle | running | completed | error | stopped
+      status: 'idle', // idle | running | pending_resumable | completed | error | stopped
       parallel_mode: false,
+      pause_info: null,
       run: null,
       runsById: new Map(),
       active_task_id: null,
       tasks: [],
       tasksById: new Map(),
+      ep1ReportsByKey: new Map(),
       leaks: [],
       leaksSeen: new Set(),
       edges: HARNESS_EDGE_DEFS.map((e) => ({
@@ -820,6 +859,149 @@ export class LiveVisorHub {
         gw.last_detail = `Warmup: ${wDetail}`;
       }
       this._broadcast('run.warmup', evt);
+      return this.getSnapshot();
+    }
+
+    if (type === 'run.paused_resumable') {
+      const runId = evt.run_id || this.state.run?.run_id || null;
+      const reason = redactMotherPromptMarkers(String(evt.reason || 'Caída de proveedor/túnel (pausa reanudable)')).slice(0, 320);
+      this.state.status = 'pending_resumable';
+      this.state.pause_info = {
+        run_id: runId,
+        task_id: evt.task_id || null,
+        reason,
+        provider_url: evt.provider_url || null,
+        completed_tasks: Number(evt.completed_tasks ?? this.state.run?.tasks_completed ?? 0),
+        planned_tasks: Number(evt.planned_tasks ?? this.state.run?.tasks_total ?? 0),
+        spent_tokens: Number(evt.spent_tokens || 0),
+        max_wait_ms: Number(evt.max_wait_ms || 0),
+        paused_at: nowIso,
+      };
+      const runObj = runId ? this.state.runsById.get(runId) : null;
+      if (runObj) {
+        runObj.status = 'pending_resumable';
+        runObj.pause_reason = reason;
+        runObj.paused_task_id = evt.task_id || null;
+      }
+      if (this.state.run && (!runId || this.state.run.run_id === runId)) {
+        this.state.run.status = 'pending_resumable';
+        this.state.run.pause_reason = reason;
+      }
+      const task = this._findTask(evt);
+      if (task) {
+        task.stage = 'paused_resumable';
+        this._setPhase(task, task.process_phase || 'thinking', 'stalled', 'Pausa reanudable (caída de túnel — esperando nueva URL/IP)');
+        this._pushStep(task, {
+          kind: 'continuity',
+          piece_id: 'gateway_local',
+          name: 'run.paused_resumable',
+          target: task.task_id,
+          status: 'warn',
+          detail: reason,
+        });
+      }
+      const gw = this._piece('gateway_local');
+      if (gw) {
+        gw.status = 'stalled';
+        gw.last_detail = 'Pausa reanudable: caída de túnel/proveedor (NO es fallo del modelo)';
+        this._pushOp('gateway_local', `PAUSA REANUDABLE (${evt.task_id || runId}): ${reason}`);
+      }
+      this._updateEdge('e_emp_gw', {
+        active: true,
+        badge: 'PAUSA REANUDABLE',
+        detail: reason,
+        packetLabel: 'PAUSA',
+        packetKind: 'flow',
+      });
+      this._broadcast('run.paused_resumable', evt);
+      this.notifyReportsUpdated({ run_id: runId, status: 'pending_resumable' });
+      return this.getSnapshot();
+    }
+
+    if (type === 'run.resumed') {
+      const runId = evt.run_id || this.state.run?.run_id || null;
+      this.state.status = 'running';
+      this.state.pause_info = null;
+      const runObj = runId ? this.state.runsById.get(runId) : null;
+      if (runObj) {
+        runObj.status = 'running';
+        runObj.pause_reason = null;
+        runObj.paused_task_id = null;
+        runObj.resumed_count = Number(evt.resumed_count || (runObj.resumed_count || 0) + 1);
+      }
+      if (this.state.run && (!runId || this.state.run.run_id === runId)) {
+        this.state.run.status = 'running';
+        this.state.run.pause_reason = null;
+      }
+      const task = this._findTask(evt);
+      if (task) {
+        task.stage = 'thinking';
+        this._recoverStall(task);
+        this._setPhase(task, 'thinking', 'active', `Reanudada (${evt.swapped ? 'nueva URL' : 'mismo túnel'})`);
+        this._pushStep(task, {
+          kind: 'continuity',
+          piece_id: 'gateway_local',
+          name: 'run.resumed',
+          target: evt.provider_url || task.task_id,
+          status: 'ok',
+          detail: `Reanudación automática tras ${Number(evt.downtime_ms || 0)}ms (swapped=${Boolean(evt.swapped)})`,
+        });
+      }
+      const gw = this._piece('gateway_local');
+      if (gw) {
+        gw.status = 'active';
+        gw.last_detail = `Reanudada (${evt.swapped ? 'nueva URL/IP' : 'túnel recuperado'}, ${Number(evt.downtime_ms || 0)}ms)`;
+        this._pushOp('gateway_local', `REANUDADA ${evt.task_id || runId}: ${evt.provider_url || 'ok'}`);
+      }
+      this._updateEdge('e_emp_gw', {
+        active: true,
+        badge: evt.swapped ? 'URL ACTUALIZADA · OK' : 'REANUDADA · OK',
+        packetLabel: 'RESUME',
+        packetKind: 'ok',
+      });
+      this._broadcast('run.resumed', evt);
+      return this.getSnapshot();
+    }
+
+    if (type === 'ep1.generated') {
+      const runId = evt.run_id || this.state.run?.run_id || 'live';
+      const safeEp1 = sanitizeEp1Object(evt.ep1_report || {});
+      const taskId = evt.task_id || safeEp1.task_id || null;
+      if (taskId) {
+        this.state.ep1ReportsByKey.set(`${runId}:${taskId}`, safeEp1);
+      }
+      const task = this._findTask({ run_id: runId, task_id: taskId });
+      if (task) {
+        task.ep1_report = safeEp1;
+        this._pushStep(task, {
+          kind: 'closure',
+          piece_id: 'ep1_verifier',
+          name: 'ep1.generated',
+          target: taskId,
+          status: safeEp1.pass ? 'ok' : (safeEp1.verdict === 'pending_resumable' ? 'warn' : 'error'),
+          detail: `EP-1 Harness: ${safeEp1.verdict} (${safeEp1.verification?.checks_passed ?? 0}/${safeEp1.verification?.checks_total ?? 0})`,
+        });
+      }
+      const ep1Piece = this._piece('ep1_verifier');
+      if (ep1Piece) {
+        ep1Piece.last_detail = `EP-1 ${taskId || ''}: ${safeEp1.verdict || 'ok'} (fugas=${safeEp1.governance?.leaks_count ?? 0})`;
+        if (safeEp1.verification?.false_verification_blocked) {
+          ep1Piece.status = 'leak';
+          ep1Piece.failures_count += 1;
+          const detail = safeEp1.verification.pre_closure_detail || 'Falsa verificación bloqueada por el harness';
+          if (!ep1Piece.where_it_fails.includes(detail)) ep1Piece.where_it_fails.push(detail);
+          this._recordLeak({
+            task_id: taskId,
+            piece_id: 'ep1_verifier',
+            edge_id: 'e_gov_ep1',
+            severity: 'critical',
+            kind: 'false_verification_blocked',
+            title: `Falsa verificación bloqueada (${taskId})`,
+            detail,
+          });
+        }
+      }
+      this._broadcast('ep1.generated', { run_id: runId, task_id: taskId, verdict: safeEp1.verdict || null });
       return this.getSnapshot();
     }
 
@@ -1599,12 +1781,15 @@ export class LiveVisorHub {
     }
 
     if (type === 'run.finished') {
-      const targetStatus = evt.status === 'error' ? 'error' : (evt.status === 'stopped' ? 'stopped' : 'completed');
+      const targetStatus = evt.status === 'pending_resumable'
+        ? 'pending_resumable'
+        : (evt.status === 'error' ? 'error' : (evt.status === 'stopped' ? 'stopped' : 'completed'));
       const runObj = evt.run_id ? this.state.runsById.get(evt.run_id) : null;
       if (runObj) {
         runObj.finished_at = nowIso;
         runObj.status = targetStatus;
         if (evt.error_message) runObj.error_message = evt.error_message;
+        if (evt.pause_reason) runObj.pause_reason = redactMotherPromptMarkers(String(evt.pause_reason));
       } else if (targetStatus === 'stopped') {
         for (const r of this.state.runsById.values()) {
           if (!r.finished_at) {
@@ -1622,13 +1807,34 @@ export class LiveVisorHub {
 
       this._stopWatchdog();
       const anyError = Array.from(this.state.runsById.values()).some((r) => r.status === 'error');
-      this.state.status = targetStatus === 'stopped' ? 'stopped' : ((targetStatus === 'error' || anyError) ? 'error' : 'completed');
+      const anyPaused = Array.from(this.state.runsById.values()).some((r) => r.status === 'pending_resumable');
+      this.state.status = targetStatus === 'stopped'
+        ? 'stopped'
+        : (targetStatus === 'pending_resumable' || anyPaused
+          ? 'pending_resumable'
+          : ((targetStatus === 'error' || anyError) ? 'error' : 'completed'));
+      if (this.state.status === 'pending_resumable' && !this.state.pause_info) {
+        this.state.pause_info = {
+          run_id: evt.run_id || this.state.run?.run_id || null,
+          task_id: null,
+          reason: redactMotherPromptMarkers(String(evt.pause_reason || 'Corrida pausada en estado reanudable')),
+          provider_url: null,
+          completed_tasks: Number(evt.summary?.total_tasks ?? this.state.run?.tasks_completed ?? 0),
+          planned_tasks: Number(evt.summary?.planned_tasks ?? this.state.run?.tasks_total ?? 0),
+          spent_tokens: Number(evt.summary?.efficiency_totals?.total_tokens ?? 0),
+          max_wait_ms: 0,
+          paused_at: nowIso,
+        };
+      } else if (this.state.status === 'completed') {
+        this.state.pause_info = null;
+      }
       const errMsg = evt.error_message
         || (this.state.status === 'error' ? (this.state.process_logs.slice(-2).join(' | ') || `Corrida finalizó con error (exit=${evt.exit_code ?? '?'})`) : null);
       if (this.state.run) {
         this.state.run.finished_at = nowIso;
         this.state.run.status = this.state.status;
         if (errMsg) this.state.run.error_message = errMsg;
+        if (evt.pause_reason) this.state.run.pause_reason = redactMotherPromptMarkers(String(evt.pause_reason));
       }
       if (this.state.status === 'error' && errMsg) {
         const gw = this._piece('gateway_local');
@@ -1725,6 +1931,7 @@ export class LiveVisorHub {
     return {
       mode: 'live',
       status: this.state.status,
+      pause_info: this.state.pause_info ? { ...this.state.pause_info, active_process: this._activeChildren.size > 0 } : null,
       harness_limits: HARNESS_LIMITS,
       parallel_mode: Boolean(this.state.parallel_mode || parallelRuns.length > 1),
       parallel_runs: parallelRuns,
@@ -1733,6 +1940,7 @@ export class LiveVisorHub {
       last_packet: this.state.last_packet || null,
       run: this.state.run,
       active_task_id: this.state.active_task_id,
+      ep1_reports: Array.from(this.state.ep1ReportsByKey.values()),
       metrics: {
         tasks_total: this.state.run?.tasks_total || tasks.length,
         tasks_completed: tasks.filter((t) => Boolean(t.finished_at)).length,
@@ -1785,6 +1993,7 @@ export class LiveVisorHub {
         files: t.filesMap
           ? Array.from(t.filesMap.values()).sort((a, b) => Date.parse(b.updated_at || 0) - Date.parse(a.updated_at || 0))
           : [],
+        ep1_report: t.ep1_report || null,
         started_at: t.started_at,
         finished_at: t.finished_at,
       })),
@@ -1949,6 +2158,8 @@ export class LiveVisorHub {
     engineLabel,
     preserveState = false,
     parallelMode = false,
+    resumeRunId = null,
+    autoResume = null,
   }) {
     const args = [
       evalScript,
@@ -1960,6 +2171,13 @@ export class LiveVisorHub {
       '--tasks', tasksSelector,
       '--runtime-bin', this.runtimeBin,
     ];
+    if (resumeRunId) {
+      args.push('--resume', resumeRunId);
+    }
+    const enableAutoResume = autoResume !== null ? Boolean(autoResume) : provider === 'openai_compat';
+    if (enableAutoResume) {
+      args.push('--auto-resume');
+    }
     if (openaiCompatUrl) {
       args.push('--openai-compat-url', openaiCompatUrl);
     }
@@ -1992,6 +2210,7 @@ export class LiveVisorHub {
         ...process.env,
         PGDATABASE: 'bridge_staging',
         INAGATE_VISOR_URL: visorOrigin,
+        ...(enableAutoResume ? { EVAL_AUTO_RESUME: '1' } : {}),
         ...(parallelMode ? { INAGATE_PARALLEL_RUN: '1' } : {}),
         ...(openaiCompatUrl ? { INAGATE_OPENAI_COMPAT_URL: openaiCompatUrl } : {}),
       },
@@ -2018,21 +2237,248 @@ export class LiveVisorHub {
       }
       this._activeChildren.delete(runId);
       const runObj = this.state.runsById.get(runId);
-      if ((this.state.status === 'running' || this.state.status === 'stopping') && (!runObj || !runObj.finished_at)) {
+      const isPausedResumable = this.state.status === 'pending_resumable' || runObj?.status === 'pending_resumable';
+      if ((this.state.status === 'running' || this.state.status === 'stopping' || isPausedResumable) && (!runObj || !runObj.finished_at)) {
         const lastLogs = this.state.process_logs.slice(-3).join(' | ');
+        const finalSt = entry.stopping
+          ? 'stopped'
+          : (isPausedResumable && code === 0
+            ? 'pending_resumable'
+            : (code === 0 ? 'completed' : 'error'));
         this.ingestEvent({
           type: 'run.finished',
           run_id: runId,
-          status: entry.stopping ? 'stopped' : (code === 0 ? 'completed' : 'error'),
+          status: finalSt,
           exit_code: code,
-          error_message: (entry.stopping || code === 0) ? null : (lastLogs || `run-eval salió con código ${code}`),
+          error_message: (entry.stopping || code === 0 || finalSt === 'pending_resumable') ? null : (lastLogs || `run-eval salió con código ${code}`),
         });
       } else if (entry.stopping) {
         this.notifyReportsUpdated({ run_id: runId, status: 'stopped' });
       }
     });
 
-    return { ok: true, run_id: runId, model, engine_label: engineLabel, pid: child.pid };
+    return { ok: true, run_id: runId, model, engine_label: engineLabel, pid: child.pid, resumed_from: resumeRunId || null };
+  }
+
+  async swapLiveEndpoint({
+    runId = null,
+    endpointUrl = null,
+    target = null,
+    modelId = null,
+    skipProbe = false,
+    resultsDir = null,
+  } = {}) {
+    const normalized = normalizeEndpointInput(endpointUrl);
+    if (!normalized) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'URL o IP inválida. Ingresá https://xxxx.trycloudflare.com o una IP[:puerto] (ej. 192.168.1.50:11434).',
+      };
+    }
+
+    const activeModelStr = String(modelId || this.state.run?.model || '');
+    const resolvedTarget = (target && COMPAT_TARGETS[target])
+      ? target
+      : (/32b/i.test(activeModelStr)
+        ? 'kaggle_2xt4'
+        : (/14b/i.test(activeModelStr)
+          ? 'colab_t4'
+          : (this.localModels.active_target === 'kaggle_2xt4' ? 'kaggle_2xt4' : 'colab_t4')));
+
+    let effectiveUrl = normalized.endsWith('/v1') ? normalized : `${normalized}/v1`;
+    let probeResult = null;
+    if (!skipProbe) {
+      probeResult = await this.probeCompatEndpoint({
+        target: resolvedTarget,
+        endpointUrl: normalized,
+        modelId,
+        activateOnSuccess: true,
+      });
+      if (!probeResult.ok) {
+        return {
+          ok: false,
+          status: 200,
+          target: resolvedTarget,
+          error: probeResult[resolvedTarget]?.error || probeResult.error || `No respondió ${normalized}`,
+          [resolvedTarget]: probeResult[resolvedTarget] || null,
+        };
+      }
+      effectiveUrl = probeResult[resolvedTarget]?.endpoint_url || effectiveUrl;
+    } else if (this.localModels[resolvedTarget]) {
+      this.localModels[resolvedTarget].endpoint_url = effectiveUrl;
+      if (modelId) this.localModels[resolvedTarget].model_id = String(modelId).trim();
+      this.localModels[resolvedTarget].status = 'connected';
+      this.localModels[resolvedTarget].active = true;
+      this.localModels.active_target = resolvedTarget;
+      this._saveLocalModelsConfig();
+    }
+
+    const effectiveRunId = runId || this.state.pause_info?.run_id || this.state.run?.run_id || null;
+    const payload = {
+      provider_url: effectiveUrl,
+      endpoint_url: effectiveUrl,
+      run_id: effectiveRunId,
+      target: resolvedTarget,
+      updated_by: 'visor_live_swap',
+      updated_at: new Date().toISOString(),
+    };
+    const filesWritten = [];
+    const globalOverridePath = path.join(defaultInagateDir(), 'live-endpoint-override.json');
+    writeFileAtomic(globalOverridePath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 });
+    filesWritten.push(globalOverridePath);
+
+    if (effectiveRunId && SAFE_RUN_ID_RE.test(String(effectiveRunId))) {
+      const baseResultsDir = resultsDir || path.join(this.stagingDir, 'evals', 'results');
+      const runDir = path.resolve(baseResultsDir, String(effectiveRunId));
+      if (path.dirname(runDir) === path.resolve(baseResultsDir) && fs.existsSync(runDir)) {
+        const runOverridePath = path.join(runDir, 'endpoint_override.json');
+        writeFileAtomic(runOverridePath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 });
+        filesWritten.push(runOverridePath);
+      }
+    }
+
+    if (this.state.pause_info) {
+      this.state.pause_info.provider_url = effectiveUrl;
+    }
+    this._broadcast('endpoint.swapped', {
+      run_id: effectiveRunId,
+      provider_url: effectiveUrl,
+      target: resolvedTarget,
+    });
+    return {
+      ok: true,
+      status: 200,
+      run_id: effectiveRunId,
+      target: resolvedTarget,
+      provider_url: effectiveUrl,
+      files_written: filesWritten,
+      active_process: this._activeChildren.size > 0,
+      ...(probeResult?.[resolvedTarget] ? { [resolvedTarget]: probeResult[resolvedTarget] } : {}),
+    };
+  }
+
+  async resumePausedRun({
+    runId = null,
+    endpointUrl = null,
+    target = null,
+    modelId = null,
+    skipProbe = false,
+    visorOrigin,
+    resultsDir = null,
+    spawnFn = spawn,
+  } = {}) {
+    const cleanRunId = String(runId || this.state.pause_info?.run_id || '').trim();
+    if (!cleanRunId || !SAFE_RUN_ID_RE.test(cleanRunId)) {
+      return { ok: false, status: 400, error: 'run_id inválido para reanudar.' };
+    }
+    const baseResultsDir = resultsDir || path.join(this.stagingDir, 'evals', 'results');
+    const runDir = path.resolve(baseResultsDir, cleanRunId);
+    if (path.dirname(runDir) !== path.resolve(baseResultsDir)) {
+      return { ok: false, status: 400, error: 'path_traversal_denied' };
+    }
+    const evalRunPath = path.join(runDir, 'eval_run.json');
+    if (!fs.existsSync(evalRunPath)) {
+      return { ok: false, status: 404, error: `No existe eval_run.json para '${cleanRunId}'.` };
+    }
+    let prev;
+    try {
+      prev = JSON.parse(fs.readFileSync(evalRunPath, 'utf8'));
+    } catch {
+      return { ok: false, status: 400, error: `eval_run.json corrupto para '${cleanRunId}'.` };
+    }
+    if (prev.run_status === 'completed') {
+      return {
+        ok: false,
+        status: 409,
+        code: 'RESUME_DOUBLE_CLOSURE_BLOCKED',
+        error: `Corrida '${cleanRunId}' ya está cerrada (completed). Prohibido re-cerrarla (C20).`,
+      };
+    }
+
+    // Si el proceso de la corrida todavía está vivo esperando recuperación, solo inyectar URL
+    if (this._activeChildren.has(cleanRunId)) {
+      if (endpointUrl) {
+        const swapped = await this.swapLiveEndpoint({
+          runId: cleanRunId,
+          endpointUrl,
+          target,
+          modelId,
+          skipProbe,
+          resultsDir: baseResultsDir,
+        });
+        return { ...swapped, already_watching: true };
+      }
+      return {
+        ok: true,
+        status: 200,
+        run_id: cleanRunId,
+        already_watching: true,
+        message: 'La corrida sigue en vigilancia automática; pegá nueva URL/IP cuando el túnel vuelva.',
+      };
+    }
+
+    if (this._activeChildren.size > 0) {
+      return { ok: false, status: 409, error: 'Ya hay otra corrida en vivo en ejecución. Detenela primero.' };
+    }
+
+    const prevProvider = prev.effective_config?.provider || (prev.effective_config?.local_profile ? 'openai_compat' : 'antigravity');
+    const prevModel = modelId || prev.effective_config?.model || prev.model_key || 'qwen3:14b';
+    const prevMode = prev.mode || 'v2_gateway';
+    const resolvedTarget = (target && COMPAT_TARGETS[target])
+      ? target
+      : (/32b/i.test(String(prevModel)) ? 'kaggle_2xt4' : 'colab_t4');
+
+    let effectiveCompatUrl = null;
+    if (prevProvider === 'openai_compat') {
+      if (endpointUrl) {
+        const swapped = await this.swapLiveEndpoint({
+          runId: cleanRunId,
+          endpointUrl,
+          target: resolvedTarget,
+          modelId: prevModel,
+          skipProbe,
+          resultsDir: baseResultsDir,
+        });
+        if (!swapped.ok) return swapped;
+        effectiveCompatUrl = swapped.provider_url;
+      } else {
+        const node = this.localModels[resolvedTarget];
+        if (!node?.endpoint_url) {
+          return {
+            ok: false,
+            status: 400,
+            error: `Ingresá la URL/IP actual del túnel de ${COMPAT_TARGETS[resolvedTarget].label} para reanudar '${cleanRunId}'.`,
+          };
+        }
+        effectiveCompatUrl = node.endpoint_url;
+      }
+    }
+
+    const evalScript = path.join(this.stagingDir, 'evals', 'run-eval.mjs');
+    if (!fs.existsSync(evalScript)) {
+      return { ok: false, status: 500, error: `Runner de banca no encontrado en ${evalScript}` };
+    }
+
+    const launched = this._spawnBancaProcess({
+      evalScript,
+      visorOrigin,
+      runId: cleanRunId,
+      resumeRunId: cleanRunId,
+      tasksSelector: 'all',
+      modelPolicy: prevProvider === 'openai_compat' ? 'single' : (prev.effective_config?.model_policy || 'calibrated'),
+      model: prevModel,
+      cheapModel: null,
+      provider: prevProvider,
+      openaiCompatUrl: effectiveCompatUrl,
+      mode: prevMode,
+      trials: 1,
+      spawnFn,
+      engineLabel: prevProvider === 'openai_compat' ? COMPAT_TARGETS[resolvedTarget].label : 'agy',
+      autoResume: prevProvider === 'openai_compat',
+    });
+
+    return { ...launched, status: 202, provider_url: effectiveCompatUrl };
   }
 
   launchBancaRun({

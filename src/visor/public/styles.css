@@ -254,6 +254,12 @@ body {
   color: var(--ink-primary);
 }
 
+.live-pill.pending_resumable {
+  background: var(--warn-amber-soft);
+  border-color: rgba(245, 158, 11, 0.55);
+  color: var(--warn-amber);
+}
+
 /* Barra de pestañas primarias */
 .primary-tabs-bar {
   display: flex;
@@ -360,6 +366,135 @@ body {
   font-family: var(--font-mono);
   font-size: 0.77rem;
   line-height: 1.4;
+}
+
+/* Banner de continuidad automática + cambio rápido de URL/IP */
+.continuity-banner {
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: 1px solid rgba(245, 158, 11, 0.5);
+  background: linear-gradient(135deg, rgba(245, 158, 11, 0.14) 0%, rgba(139, 92, 246, 0.14) 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.continuity-copy strong {
+  display: block;
+  font-size: 0.85rem;
+  color: var(--warn-amber);
+}
+
+.continuity-detail {
+  margin: 3px 0 0;
+  font-size: 0.74rem;
+  color: var(--ink-primary);
+  line-height: 1.4;
+}
+
+.continuity-swap-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: flex-start;
+}
+
+.continuity-input-wrap {
+  flex: 1 1 320px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.continuity-input-wrap input,
+.resume-form input {
+  width: 100%;
+  background: var(--bg-canvas);
+  color: var(--ink-primary);
+  border: 1px solid var(--line-strong);
+  border-radius: 5px;
+  padding: 6px 10px;
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+}
+
+.continuity-input-wrap input[aria-invalid="true"],
+.resume-form input[aria-invalid="true"] {
+  border-color: var(--danger-rose);
+}
+
+.field-label {
+  display: block;
+  font-size: 0.76rem;
+  color: var(--ink-muted);
+  margin-bottom: 4px;
+}
+
+.field-error {
+  font-size: 0.72rem;
+  color: var(--danger-rose);
+  font-family: var(--font-mono);
+}
+
+.continuity-feedback {
+  font-size: 0.74rem;
+  color: var(--signal-lime);
+}
+
+.continuity-feedback.error-text {
+  color: var(--danger-rose);
+}
+
+.resume-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.reader-pause-note {
+  margin-top: 6px;
+  padding: 5px 8px;
+  border-radius: 4px;
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  background: var(--warn-amber-soft);
+  color: var(--warn-amber);
+  font-size: 0.72rem;
+}
+
+.ep1-banner {
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--line-strong);
+  background: var(--accent-iris-soft);
+  color: var(--ink-primary);
+  font-size: 0.74rem;
+}
+
+.ep1-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mini-badge.resumable,
+.mini-badge.ep1-resumable {
+  border-color: var(--warn-amber);
+  color: var(--warn-amber);
+  background: var(--warn-amber-soft);
+}
+
+.mini-badge.ep1-pass {
+  border-color: var(--signal-lime);
+  color: var(--signal-lime);
+  background: var(--signal-lime-soft);
+}
+
+.mini-badge.ep1-blocked,
+.mini-badge.ep1-fail {
+  border-color: var(--danger-rose);
+  color: var(--danger-rose);
+  background: var(--danger-rose-soft);
 }
 
 /* Banda de misión: progreso tanda + stepper 6 fases + cola 24 */

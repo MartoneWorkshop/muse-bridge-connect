@@ -15,8 +15,10 @@ import { HARNESS_LIMITS, LiveVisorHub, listAvailableBankTasks } from './live-hub
 import {
   deleteReport,
   getReportDetail,
+  getReportEp1Task,
   getReportRawMarkdown,
   getReportTaskTranscript,
+  listReportEp1,
   listReports,
 } from './reports-store.mjs';
 
@@ -220,6 +222,39 @@ export function createVisorApp({ loadOptions = {}, hub = null, getOrigin = () =>
           .catch((err) => sendJson(res, 400, { ok: false, error: err.message }));
         return;
       }
+      if (pathname === '/api/live/endpoint') {
+        readJsonBody(req)
+          .then(async (body) => {
+            const result = await liveHub.swapLiveEndpoint({
+              runId: body.run_id || null,
+              endpointUrl: body.endpoint_url ?? body.provider_url ?? body.url ?? null,
+              target: body.target || null,
+              modelId: body.model_id || null,
+              skipProbe: Boolean(body.skip_probe),
+              resultsDir: effectiveReportsDir,
+            });
+            sendJson(res, result.status || 200, result);
+          })
+          .catch((err) => sendJson(res, 400, { ok: false, error: err.message }));
+        return;
+      }
+      if (pathname === '/api/live/resume') {
+        readJsonBody(req)
+          .then(async (body) => {
+            const result = await liveHub.resumePausedRun({
+              runId: body.run_id || null,
+              endpointUrl: body.endpoint_url ?? body.provider_url ?? body.url ?? null,
+              target: body.target || null,
+              modelId: body.model_id || null,
+              skipProbe: Boolean(body.skip_probe),
+              visorOrigin: getOrigin(),
+              resultsDir: effectiveReportsDir,
+            });
+            sendJson(res, result.status || 202, result);
+          })
+          .catch((err) => sendJson(res, err.status || 409, { ok: false, error: err.message, code: err.code || null }));
+        return;
+      }
       if (pathname === '/api/live/stop') {
         sendJson(res, 200, liveHub.stopBancaRun());
         return;
@@ -280,6 +315,31 @@ export function createVisorApp({ loadOptions = {}, hub = null, getOrigin = () =>
         activeRunIds: liveHub.getActiveRunIds(),
       });
       sendJson(res, 200, { ok: true, reports });
+      return;
+    }
+
+    const reportEp1TaskMatch = pathname.match(/^\/api\/reports\/([^/]+)\/ep1\/([^/]+)$/);
+    if (reportEp1TaskMatch) {
+      const runId = safeDecodeSegment(reportEp1TaskMatch[1]);
+      const taskId = safeDecodeSegment(reportEp1TaskMatch[2]);
+      if (!runId || !taskId) {
+        sendJson(res, 400, { ok: false, error: 'invalid_identifier' });
+        return;
+      }
+      const out = getReportEp1Task(runId, taskId, { resultsDir: effectiveReportsDir });
+      sendJson(res, out.status || (out.ok ? 200 : 404), out);
+      return;
+    }
+
+    const reportEp1ListMatch = pathname.match(/^\/api\/reports\/([^/]+)\/ep1$/);
+    if (reportEp1ListMatch) {
+      const runId = safeDecodeSegment(reportEp1ListMatch[1]);
+      if (!runId) {
+        sendJson(res, 400, { ok: false, error: 'invalid_run_id' });
+        return;
+      }
+      const out = listReportEp1(runId, { resultsDir: effectiveReportsDir });
+      sendJson(res, out.status || (out.ok ? 200 : 404), out);
       return;
     }
 

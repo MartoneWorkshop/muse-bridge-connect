@@ -52,7 +52,32 @@
   <main class="main-shell">
     <!-- TAB 1: EN VIVO -->
     <section id="panel-live" role="tabpanel" aria-labelledby="tab-live" class="tab-panel">
-      <div id="live-error-banner" class="live-error-banner" hidden></div>
+      <div id="live-error-banner" class="live-error-banner" role="alert" hidden></div>
+
+      <section id="continuity-banner" class="continuity-banner" aria-live="polite" hidden>
+        <div class="continuity-copy">
+          <strong id="continuity-title">Pausa reanudable · Caída de túnel/proveedor (NO es fallo del modelo)</strong>
+          <p id="continuity-detail" class="continuity-detail mono"></p>
+        </div>
+        <form id="continuity-swap-form" class="continuity-swap-form" novalidate>
+          <div class="continuity-input-wrap">
+            <label for="continuity-url-input" class="sr-only">Nueva URL o IP del túnel</label>
+            <input
+              id="continuity-url-input"
+              type="text"
+              required
+              aria-invalid="false"
+              data-error="continuity-url-error"
+              placeholder="Pegá nueva URL o IP (ej. https://xxxx.trycloudflare.com o 192.168.1.50:11434)"
+              autocomplete="off"
+              spellcheck="false"
+            >
+            <span id="continuity-url-error" class="field-error" hidden>Ingresá una URL https://… o IP[:puerto] válida.</span>
+          </div>
+          <button type="submit" id="continuity-apply-btn" class="action-btn primary btn-sm">Aplicar URL/IP y reanudar</button>
+        </form>
+        <div id="continuity-feedback" class="continuity-feedback mono" aria-live="polite"></div>
+      </section>
 
       <section class="mission-strip" aria-label="Progreso de tanda y proceso actual">
         <div class="mission-top">
@@ -246,6 +271,30 @@
         </details>
       </div>
     </div>
+  </dialog>
+
+  <!-- MODAL NATIVO: REANUDAR CORRIDA PAUSADA CON NUEVA URL/IP -->
+  <dialog id="resume-run-dialog" class="modal-dialog confirm-dialog" closedby="any" aria-labelledby="resume-dialog-title">
+    <h1 id="resume-dialog-title">Reanudar corrida sin doble débito</h1>
+    <p id="resume-dialog-body" class="dialog-body"></p>
+    <form id="resume-run-form" class="resume-form" novalidate>
+      <label for="resume-url-input" class="field-label">URL o IP actual del túnel (opcional si ya está conectado)</label>
+      <input
+        id="resume-url-input"
+        type="text"
+        aria-invalid="false"
+        data-error="resume-url-error"
+        placeholder="https://xxxx.trycloudflare.com o 192.168.1.50:11434"
+        autocomplete="off"
+        spellcheck="false"
+      >
+      <span id="resume-url-error" class="field-error" hidden>URL o IP inválida.</span>
+      <div id="resume-dialog-feedback" class="modal-feedback" aria-live="polite" hidden></div>
+      <div class="dialog-actions">
+        <button type="button" id="resume-cancel-btn" class="action-btn subtle">Cancelar</button>
+        <button type="submit" id="resume-submit-btn" class="action-btn primary">Reanudar desde checkpoint</button>
+      </div>
+    </form>
   </dialog>
 
   <!-- MODAL NATIVO: CONFIRMACIÓN BORRADO MANUAL DE INFORME -->
