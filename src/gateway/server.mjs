@@ -606,7 +606,15 @@ export class LocalGatewayServer {
       failover_policy: this.accountPool ? this.accountPool.getFailoverPolicy() : 'auto',
       tasks: Array.from(this._activeTasks.values()).slice(-20),
       subagents: Array.from(this._subagents.values()),
-      pending_approvals: Array.from(this._pendingApprovals.values()),
+      pending_approvals: (() => {
+        const nowMs = Date.now();
+        for (const [id, item] of this._pendingApprovals.entries()) {
+          if (item?.expires_at && Date.parse(item.expires_at) <= nowMs) {
+            this._pendingApprovals.delete(id);
+          }
+        }
+        return Array.from(this._pendingApprovals.values());
+      })(),
       handoffs: this._handoffs.slice(-20),
       attached_clients: Array.from(this._attachedClients.values()),
       logs: this._logs.slice(-50),

@@ -154,7 +154,7 @@ export async function runDeviceLoginFlow({
   const started = await startDeviceLogin({ bridgeUrl, deviceLabel, fetchFn, signal });
   if (typeof onPrompt === 'function') {
     onPrompt({
-      message: 'Abrí la URL e ingresá este código para aprobar el Gateway Local con 1 clic:',
+      message: 'Abrí la URL (o el área web Aprobaciones → Vincular Terminal) e ingresá este código para aprobar en 1 clic:',
       url: started.verification_uri,
       code: started.user_code,
       expires_in: started.expires_in,
@@ -199,6 +199,66 @@ export async function runDeviceLoginFlow({
   }
 
   throw new GatewayError(ERROR_CODES.DEVICE_FLOW_EXPIRED, 'Tiempo máximo de espera del Device Flow agotado.', { status: 410 });
+}
+
+export function isStoredDeviceSessionExpired(session, nowMs = Date.now(), skewMs = 30_000) {
+  if (!session || !session.expires_at) return false;
+  const exp = Date.parse(session.expires_at);
+  if (!Number.isFinite(exp)) return false;
+  return exp <= nowMs + skewMs;
+}
+
+/**
+ * Intenta renovar silenciosamente una sesión Device Flow expirada usando su refresh_token.
+ * Si el refresh_token expiró o fue revocado (401/403), elimina automáticamente la credencial
+ * local vencida para que el CLI pida login limpio sin spam ni opciones obsoletas.
+ */
+export async function refreshDeviceSession({
+  bridgeUrl,
+  refreshToken,
+  credentialStore = null,
+  currentSession = null,
+  fetchFn = globalThis.fetch,
+} = {}) {
+  if (!bridgeUrl || !refreshToken) {
+    if (credentialStore) {
+      try { credentialStore.delete(BRIDGE_CREDENTIAL_KEY); } catch { /* ignore */ }
+    }
+    return { ok: false, expired: true };
+  }
+  const base = normalizeBridgeUrl(bridgeUrl);
+  try {
+    const res = await fetchFn(`${base}/api/auth/refresh`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ refresh_token: refreshToken }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.ok && data.access_token) {
+      const updated = {
+        ...(currentSession && typeof currentSession === 'object' ? currentSession : {}),
+        kind: 'bridge-device-session',
+        provider: 'inagate-bridge',
+        bridge_url: base,
+        access_token: data.access_token,
+        refresh_token: data.refresh_token || refreshToken,
+        expires_at: new Date(Date.now() + (Number(data.expires_in) || 3600) * 1000).toISOString(),
+      };
+      if (credentialStore) {
+        credentialStore.set(BRIDGE_CREDENTIAL_KEY, updated);
+      }
+      return { ok: true, session: updated };
+    }
+    if (res.status === 401 || res.status === 403) {
+      if (credentialStore) {
+        try { credentialStore.delete(BRIDGE_CREDENTIAL_KEY); } catch { /* ignore */ }
+      }
+      return { ok: false, expired: true, error: data.error || `HTTP ${res.status}` };
+    }
+    return { ok: false, expired: false, error: data.error || `HTTP ${res.status}` };
+  } catch (err) {
+    return { ok: false, expired: false, error: err?.message || String(err) };
+  }
 }
 
 export async function revokePairedDevice({

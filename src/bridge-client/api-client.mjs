@@ -135,6 +135,35 @@ export class BridgeApiClient {
     return this._request('GET', '/api/approvals/unified');
   }
 
+  async listMySessions() {
+    return this._request('GET', '/api/auth/sessions/mine');
+  }
+
+  async revokeMySession(familyId) {
+    return this._request('DELETE', `/api/auth/sessions/mine/${encodeURIComponent(familyId)}`);
+  }
+
+  async revokeOtherSessions({ exceptFamilyId = null, exceptRefreshToken = null } = {}) {
+    return this._request('DELETE', '/api/auth/sessions/mine', {
+      body: {
+        ...(exceptFamilyId ? { except_family_id: exceptFamilyId } : {}),
+        ...(exceptRefreshToken ? { except_refresh_token: exceptRefreshToken } : {}),
+      },
+    });
+  }
+
+  async revokeDevice(deviceId) {
+    return this._request('POST', '/api/auth/device/revoke', { body: { device_id: deviceId } });
+  }
+
+  async lookupDeviceCode(userCode) {
+    return this._request('POST', '/api/auth/device/lookup', { body: { user_code: userCode } });
+  }
+
+  async approveDeviceCode(userCode, approve = true) {
+    return this._request('POST', '/api/auth/device/approve', { body: { user_code: userCode, approve: Boolean(approve) } });
+  }
+
   async decideApproval(approvalId, decision, { reason = '', channel = 'terminal', targetTaskId = null } = {}) {
     const verb = decision === 'approve' || decision === 'approved' ? 'approve' : 'reject';
     return this._request('POST', `/api/action-requests/${encodeURIComponent(approvalId)}/${verb}`, {

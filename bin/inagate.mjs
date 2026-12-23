@@ -34,7 +34,12 @@ import {
   stopGatewayByState,
   writeGatewayState,
 } from '../src/gateway/lifecycle.mjs';
-import { BRIDGE_CREDENTIAL_KEY, runDeviceLoginFlow } from '../src/auth/device-flow.mjs';
+import {
+  BRIDGE_CREDENTIAL_KEY,
+  isStoredDeviceSessionExpired,
+  refreshDeviceSession,
+  runDeviceLoginFlow,
+} from '../src/auth/device-flow.mjs';
 import { BridgeApiClient } from '../src/bridge-client/api-client.mjs';
 import { BridgeWsClient } from '../src/bridge-client/ws-client.mjs';
 import { DEFAULT_BRIDGE_URL, normalizeBridgeUrl } from '../src/bridge-client/url.mjs';
@@ -162,15 +167,51 @@ async function cmdStart(flags, { bareInvocation = false } = {}) {
   const attachTaskId = flags['attach-task'] || null;
 
   const prepareInteractiveWorkspace = async () => {
+    if (!process.env.INAGATE_TOKEN && currentSession && isStoredDeviceSessionExpired(currentSession)) {
+      if (currentSession.refresh_token) {
+        const ref = await refreshDeviceSession({
+          bridgeUrl: currentSession.bridge_url || apiClient.bridgeUrl,
+          refreshToken: currentSession.refresh_token,
+          credentialStore,
+          currentSession,
+        });
+        if (ref.ok && ref.session) {
+          currentSession = ref.session;
+        } else if (ref.expired) {
+          currentSession = null;
+          return { ok: false, authRequired: true, connectRequired: false, bridgeUrl: apiClient.bridgeUrl, error: null };
+        }
+      } else {
+        try { credentialStore.delete(BRIDGE_CREDENTIAL_KEY); } catch { /* ignore */ }
+        currentSession = null;
+        return { ok: false, authRequired: true, connectRequired: false, bridgeUrl: apiClient.bridgeUrl, error: null };
+      }
+    }
     const token = resolveToken();
     if (!token) {
       return { ok: false, authRequired: true, connectRequired: false, bridgeUrl: apiClient.bridgeUrl, error: null };
     }
-    const boot = await tryBootstrapWorkspace({
+    let boot = await tryBootstrapWorkspace({
       apiClient,
       workspaceContext,
       requestedCompanyId: flags.company || null,
     });
+    if (!boot.ok && boot.authRequired && !process.env.INAGATE_TOKEN && currentSession?.refresh_token) {
+      const ref = await refreshDeviceSession({
+        bridgeUrl: apiClient.bridgeUrl,
+        refreshToken: currentSession.refresh_token,
+        credentialStore,
+        currentSession,
+      });
+      if (ref.ok && ref.session) {
+        currentSession = ref.session;
+        boot = await tryBootstrapWorkspace({
+          apiClient,
+          workspaceContext,
+          requestedCompanyId: flags.company || null,
+        });
+      }
+    }
     if (!boot.ok && boot.authRequired && !process.env.INAGATE_TOKEN) {
       try { credentialStore.delete(BRIDGE_CREDENTIAL_KEY); } catch { /* ignore */ }
       currentSession = null;

@@ -1644,15 +1644,29 @@ export class TerminalSessionController {
 
       case 'aprobar': {
         const sub = String(args[0] || 'lista').toLowerCase();
-        const pending = this.gateway ? this.gateway.getStateSnapshot().pending_approvals : this.state.pending_approvals;
+        const nowMs = Date.now();
+        const isNotExpired = (a) => !a?.expires_at || Date.parse(a.expires_at) > nowMs;
+        let pending = (this.gateway ? this.gateway.getStateSnapshot().pending_approvals : this.state.pending_approvals)
+          .filter(isNotExpired);
+        if (this.apiClient?.listUnifiedApprovals && (sub === 'lista' || !sub || sub === 'ver')) {
+          try {
+            const remote = await this.apiClient.listUnifiedApprovals();
+            if (remote?.ok && Array.isArray(remote.approvals)) {
+              const fresh = remote.approvals.filter(isNotExpired);
+              this.state.pending_approvals = fresh;
+              const seen = new Set(fresh.map((a) => a.id));
+              pending = [...fresh, ...pending.filter((a) => a?.id && !seen.has(a.id))];
+            }
+          } catch { /* fallback a caché local */ }
+        }
         if (sub === 'lista' || !sub) {
-          if (pending.length === 0) return { ok: true, kind: 'approvals_empty', items: [], text: 'Sin aprobaciones pendientes.' };
+          if (pending.length === 0) return { ok: true, kind: 'approvals_empty', items: [], text: 'Sin aprobaciones pendientes vigentes.' };
           const lines = pending.map((a, idx) => `${idx + 1}. [${a.id}] (${a.risk}) ${a.employee}: ${a.summary}`);
           return { ok: true, kind: 'open_picker', picker: 'approvals', items: pending, text: `Bandeja individual (/aprobar ok|no <id>):\n${lines.join('\n')}` };
         }
         if (sub === 'ver' && args[1]) {
           const item = pending.find((a) => a.id === args[1]);
-          if (!item) return { ok: false, kind: 'error', text: `Aprobación '${args[1]}' no encontrada.` };
+          if (!item) return { ok: false, kind: 'error', text: `Aprobación '${args[1]}' no encontrada o ya venció.` };
           return {
             ok: true,
             kind: 'approval_detail',
@@ -1663,7 +1677,9 @@ export class TerminalSessionController {
         if ((sub === 'ok' || sub === 'no' || sub === 'aprobar' || sub === 'rechazar') && args[1]) {
           const decision = (sub === 'ok' || sub === 'aprobar') ? 'approve' : 'deny';
           const targetId = args[1];
-          if (this.apiClient?.decideApproval) {
+          if (targetId.startsWith('user:') && this.apiClient?.decideAdminPendingUser) {
+            await this.apiClient.decideAdminPendingUser(targetId.slice('user:'.length), decision === 'approve');
+          } else if (this.apiClient?.decideApproval) {
             await this.apiClient.decideApproval(targetId, decision, { channel: 'terminal' });
           }
           const decided = this.gateway
@@ -2022,13 +2038,39 @@ export class TerminalSessionController {
       }
 
       case 'cuenta': {
+        const sub = String(args[0] || '').toLowerCase();
+        if (sub === 'sesiones' && this.apiClient?.listMySessions) {
+          const res = await this.apiClient.listMySessions();
+          const sessions = Array.isArray(res?.sessions) ? res.sessions : [];
+          if (sessions.length === 0) {
+            return { ok: true, kind: 'sessions_list', sessions: [], text: 'Sin sesiones activas registradas (vencidas se eliminan solas).' };
+          }
+          const lines = sessions.map(
+            (s, i) => `${i + 1}. [${s.session_kind === 'terminal' ? 'terminal' : 'web'}] ${s.device_label || s.user_agent || s.family_id} · family=${s.family_id}`
+          );
+          return {
+            ok: true,
+            kind: 'sessions_list',
+            sessions,
+            text: `Sesiones activas (${sessions.length}; vencidas eliminadas solas):\n${lines.join('\n')}\nRevocar una: /cuenta revocar <family_id> · Cerrar otras: /cuenta cerrar-otras`,
+          };
+        }
+        if (sub === 'revocar' && args[1] && this.apiClient?.revokeMySession) {
+          const fam = String(args[1]).trim();
+          await this.apiClient.revokeMySession(fam);
+          return { ok: true, kind: 'session_revoked', family_id: fam, text: `Sesión ${fam} cerrada y revocada.` };
+        }
+        if (sub === 'cerrar-otras' && this.apiClient?.revokeOtherSessions) {
+          const res = await this.apiClient.revokeOtherSessions({});
+          return { ok: true, kind: 'sessions_revoked', revoked_count: res?.revoked_count || 0, text: `Sesiones adicionales cerradas: ${res?.revoked_count || 0}.` };
+        }
         const accounts = this.gateway?.accountPool ? this.gateway.accountPool.getSnapshot() : [];
         return {
           ok: true,
           kind: 'account_info',
           user: this.state.user,
           accounts,
-          text: `Usuario: ${this.state.user.name} (${this.state.user.role}) · Cuentas en pool: ${accounts.length}`,
+          text: `Usuario: ${this.state.user.name} (${this.state.user.role}) · Cuentas en pool: ${accounts.length} · Ver sesiones activas: /cuenta sesiones`,
         };
       }
 

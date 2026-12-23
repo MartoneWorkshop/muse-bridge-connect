@@ -552,7 +552,9 @@ export function FunctionalTerminalApp({
     }
   };
 
-  const pendingApprovals = snap.pending_approvals || [];
+  const pendingApprovals = (snap.pending_approvals || []).filter(
+    (a) => !a?.expires_at || Date.parse(a.expires_at) > Date.now()
+  );
   const topApproval = pendingApprovals[0] || null;
 
   const filteredPickerItems = useMemo(() => {
