@@ -24,7 +24,7 @@
     "doctor": "node ./bin/inagate.mjs doctor",
     "visor": "node ./src/visor/cli.mjs",
     "build:release": "node ./scripts/build-release.mjs",
-    "test": "node ./tests/test_t7_connect_suite.mjs && node ./tests/test_t8_terminal_redesign_suite.mjs && node ./tests/test_t9_terminal_funcional_suite.mjs && node ./tests/test_t9_cuentas_suite.mjs && node ./tests/test_t10_ux_update_store_suite.mjs && node ./tests/test_muse_waiter_suite.mjs && node ./tests/test_login_gate_preview_suite.mjs && node ./tests/test_t1_cli_sessions_approvals_suite.mjs && node ./tests/test_t2_visor_continuity_ep1_suite.mjs && node ./tests/test_visor_fase1_suite.mjs && node ./tests/test_failure_traceability_suite.mjs && node ./tests/test_harness_improvements_suite.mjs && node ./tests/test_subagent_delegation_connect_suite.mjs",
+    "test": "node ./tests/test_t7_connect_suite.mjs && node ./tests/test_t8_terminal_redesign_suite.mjs && node ./tests/test_t9_terminal_funcional_suite.mjs && node ./tests/test_t9_cuentas_suite.mjs && node ./tests/test_t10_ux_update_store_suite.mjs && node ./tests/test_muse_waiter_suite.mjs && node ./tests/test_login_gate_preview_suite.mjs && node ./tests/test_t1_cli_sessions_approvals_suite.mjs && node ./tests/test_t2_visor_continuity_ep1_suite.mjs && node ./tests/test_t3_terminal_ux_muse_daemon_suite.mjs && node ./tests/test_visor_fase1_suite.mjs && node ./tests/test_failure_traceability_suite.mjs && node ./tests/test_harness_improvements_suite.mjs && node ./tests/test_subagent_delegation_connect_suite.mjs",
     "test:t7": "node ./tests/test_t7_connect_suite.mjs",
     "test:t8": "node ./tests/test_t8_terminal_redesign_suite.mjs"
   },

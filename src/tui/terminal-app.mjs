@@ -228,6 +228,7 @@ export function FunctionalTerminalApp({
   const [approvalMode, setApprovalMode] = useState(() => controller.permissionEngine.approvalMode);
   const [queueItems, setQueueItems] = useState(() => controller.messageQueue.snapshot());
   const [isBusy, setIsBusy] = useState(false);
+  const [liveStatusText, setLiveStatusText] = useState(null);
   const [updateNotice, setUpdateNotice] = useState(initialUpdateNotice || null);
   const [localQuotaPct, setLocalQuotaPct] = useState(null);
 
@@ -485,9 +486,12 @@ export function FunctionalTerminalApp({
     pushStatic('user', `❯ ${line}`, { body: line, sender: wsState.user?.name || 'salem', ts: formatClock() });
     busyRef.current = true;
     setIsBusy(true);
+    setLiveStatusText(null);
     controller.messageQueue.beginTurn();
     try {
-      const res = await controller.executeInput(line);
+      const res = await controller.executeInput(line, {
+        onStatusUpdate: (stLine) => setLiveStatusText(String(stLine || '')),
+      });
       setWsState({ ...controller.state });
       setApprovalMode(controller.permissionEngine.approvalMode);
       setSnap(gateway.getStateSnapshot());
@@ -531,9 +535,14 @@ export function FunctionalTerminalApp({
 
       if (res.message?.text) {
         pushStatic(
-          res.message.fallback ? 'warn' : 'assistant',
+          res.message.provisional ? 'provisional' : (res.message.fallback ? 'warn' : 'assistant'),
           `◆ ${res.message.sender}: ${res.message.text}`,
-          { sender: res.message.sender, body: res.message.text, ts: formatClock(res.message.ts) }
+          {
+            sender: res.message.sender,
+            body: res.message.text,
+            provisional: Boolean(res.message.provisional),
+            ts: formatClock(res.message.ts),
+          }
         );
       } else if (res.text) {
         pushStatic(res.ok === false ? 'error' : 'info', res.text);
@@ -544,6 +553,7 @@ export function FunctionalTerminalApp({
       controller.messageQueue.endTurn();
       busyRef.current = false;
       setIsBusy(false);
+      setLiveStatusText(null);
       // Auto-flush FIFO al quedar libre
       const nextQueued = controller.messageQueue.popNextForIdle();
       if (nextQueued) {
@@ -1034,57 +1044,87 @@ export function FunctionalTerminalApp({
     const initials = String(trustedName || 'S').slice(0, 1).toUpperCase();
     const statusLabel = connKind === 'paused' ? 'pausado' : (connKind === 'connected' ? 'connected' : (conn.status || 'local'));
     const statusColor = connKind === 'paused' ? T.warn : (connKind === 'connected' ? T.lime : T.muted);
-    const empBadge = trusted ? `✓ confiable` : '⚠ sin-confianza';
-    const empColor = trusted ? T.lime : T.warn;
+    const museB = wsState.muse_binding;
+    const isMuseTrusted = Boolean(trusted && /^muse/i.test(String(trusted.model_key || '')));
+    let empBadge = trusted ? '✓ confiable' : '⚠ sin-confianza';
+    let empColor = trusted ? T.lime : T.warn;
+    if (trusted && isMuseTrusted) {
+      if (museB?.status === 'active' && museB.presence_state === 'working') {
+        empBadge = '◐ Muse trabajando';
+        empColor = T.violet;
+      } else if (museB?.status === 'active' && museB.presence_state === 'awake') {
+        empBadge = museB.sticky_active ? '✓ Muse despierto (sticky)' : '✓ Muse despierto';
+        empColor = T.lime;
+      } else if (museB?.status === 'active') {
+        empBadge = '☾ Muse dormido (prov.)';
+        empColor = T.warn;
+      } else {
+        empBadge = '○ Muse sin vincular';
+        empColor = T.warn;
+      }
+    }
+    const rightGap = safeCols >= 92 ? 2 : 1;
+    const showModelCol = safeCols >= 106;
+    const modelBudget = showModelCol ? (20 + rightGap) : 0;
+    const availCols = Math.max(40, safeCols - 11 - 16 - rightGap - modelBudget - 2);
+    const brandColW = Math.min(36, Math.max(22, Math.floor(availCols * 0.50)));
+    const empColW = Math.min(32, Math.max(18, availCols - brandColW));
+    const brandMax = Math.max(8, brandColW - 10);
+    const dirMax = branchName ? Math.max(6, Math.floor((brandColW - 3) * 0.55)) : brandColW;
+    const branchMax = branchName ? Math.max(4, brandColW - 3 - dirMax) : 0;
+    const empIndent = empColW >= 29 ? '    ' : '  ';
+    const empNameMax = Math.max(8, empColW - 4);
+    const empBadgeMax = Math.max(12, empColW - empIndent.length);
+    const empHintText = empColW >= 25 ? '    /company · /empleados' : fitText(`${empIndent}/company · /emp`, empColW);
     return h(
       Box,
       { flexDirection: 'column', width: safeCols },
       h(
         Box,
-        { flexDirection: 'row', justifyContent: 'space-between', width: safeCols },
+        { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', width: safeCols },
         h(
           Box,
-          { flexDirection: 'row', alignItems: 'center', gap: 2 },
+          { flexDirection: 'row', alignItems: 'center', gap: 1, flexShrink: 0 },
           h(
             Box,
-            { flexDirection: 'column' },
+            { flexDirection: 'column', width: 10, flexShrink: 0 },
             INAGATE_PORTAL_LOGO_ROWS.map((row, ry) =>
-              h(Text, { key: `logo_${ry}` }, row.map((pair, cx) => renderPortalLogoCell(pair, `l_${ry}_${cx}`)))
+              h(Text, { key: `logo_${ry}`, wrap: 'truncate-end' }, row.map((pair, cx) => renderPortalLogoCell(pair, `l_${ry}_${cx}`)))
             )
           ),
           h(
             Box,
-            { flexDirection: 'column' },
-            h(Text, null, h(Text, { color: T.bone, bold: true }, 'INAGATE'), h(Text, { color: T.dim }, '  ·  '), h(Text, { color: T.violet, bold: true }, companyLabel)),
-            h(Text, { color: T.dim }, 'GOVERNED AI · TERMINAL'),
-            h(Text, null, h(Text, { color: T.muted }, dirLabel), branchName ? h(Text, { color: T.violet }, `  ↳ ${branchName}`) : null)
+            { flexDirection: 'column', flexShrink: 0 },
+            h(Text, { wrap: 'truncate-end' }, h(Text, { color: T.bone, bold: true }, 'INAGATE'), h(Text, { color: T.dim }, ' · '), h(Text, { color: T.violet, bold: true }, fitText(companyLabel, brandMax))),
+            h(Text, { color: T.dim, wrap: 'truncate-end' }, fitText('GOVERNED AI · TERMINAL', brandColW)),
+            h(Text, { wrap: 'truncate-end' }, h(Text, { color: T.muted }, fitText(dirLabel, dirMax)), branchName ? h(Text, { color: T.violet }, ` ↳ ${fitText(branchName, branchMax)}`) : null)
           )
         ),
         h(
           Box,
-          { flexDirection: 'row', alignItems: 'center', gap: 2 },
+          { flexDirection: 'row', alignItems: 'center', gap: rightGap, flexShrink: 0 },
           h(
             Box,
-            { flexDirection: 'column' },
-            h(Text, null, h(Text, { backgroundColor: T.surfaceAlt, color: T.violet, bold: true }, ` ${initials} `), h(Text, { color: T.bone, bold: true }, ` ${trustedName}`)),
-            h(Text, { color: empColor }, `    ${empBadge}`),
-            h(Text, { color: T.dim }, '    /company · /empleados')
+            { flexDirection: 'column', flexShrink: 0 },
+            h(Text, { wrap: 'truncate-end' }, h(Text, { backgroundColor: T.surfaceAlt, color: T.violet, bold: true }, ` ${initials} `), h(Text, { color: T.bone, bold: true }, ` ${fitText(trustedName, empNameMax)}`)),
+            h(Text, { color: empColor, wrap: 'truncate-end' }, `${empIndent}${fitText(empBadge, empBadgeMax)}`),
+            h(Text, { color: T.dim, wrap: 'truncate-end' }, empHintText)
           ),
-          cols >= 94
+          showModelCol
             ? h(
               Box,
-              { flexDirection: 'column' },
-              h(Text, { color: T.dim }, 'model'),
-              h(Text, null, h(Text, { color: T.violet }, '● '), h(Text, { color: T.bone, bold: true }, fitText(trustedModel, 24)), h(Text, { color: T.dim }, ' ▾')),
-              h(Text, { color: T.dim }, '/model · Shift+Tab')
+              { flexDirection: 'column', flexShrink: 0 },
+              h(Text, { color: T.dim, wrap: 'truncate-end' }, 'model'),
+              h(Text, { wrap: 'truncate-end' }, h(Text, { color: T.violet }, '● '), h(Text, { color: T.bone, bold: true }, fitText(trustedModel, 16)), h(Text, { color: T.dim }, ' ▾')),
+              h(Text, { color: T.dim, wrap: 'truncate-end' }, '/model · S+Tab')
             )
             : null,
           h(
             Box,
-            { flexDirection: 'column', alignItems: 'flex-end' },
-            h(Text, null, h(Text, { color: T.dim }, `v${APP_VERSION} `), h(Text, { color: T.muted }, 'agy-style')),
-            h(Text, null, h(Text, { color: statusColor }, `● ${statusLabel}`)),
-            h(Text, { color: T.violet }, '/help')
+            { flexDirection: 'column', alignItems: 'flex-end', flexShrink: 0 },
+            h(Text, { wrap: 'truncate-end' }, h(Text, { color: T.dim }, `v${APP_VERSION} `), h(Text, { color: T.muted }, 'agy-style')),
+            h(Text, { wrap: 'truncate-end' }, h(Text, { color: statusColor }, fitText(`● ${statusLabel}`, 16))),
+            h(Text, { color: T.violet, wrap: 'truncate-end' }, '/help')
           )
         )
       ),
@@ -1142,25 +1182,42 @@ export function FunctionalTerminalApp({
     );
   }
 
-  const renderPropuestaACard = ({ headerLeft, headerRight, rows, emptyText }) => {
-    const innerW = Math.max(30, Math.min(cardWidth, safeCols - cardMarginL));
+  const renderPropuestaACard = ({ headerLeft, headerRight, rows, emptyText, hasMoreAbove = 0, hasMoreBelow = 0 }) => {
+    const outerW = Math.max(30, Math.min(cardWidth, safeCols - cardMarginL));
+    const framed = !noColor;
+    const innerW = framed ? Math.max(26, outerW - 2) : outerW;
     const maxHeaderAvail = Math.max(4, innerW - 3);
     const safeLeft = fitText(headerLeft, Math.min(headerLeft.length, Math.max(8, Math.floor(maxHeaderAvail * 0.55))));
     const safeRight = fitText(headerRight, Math.max(0, maxHeaderAvail - safeLeft.length));
     const padHeader = Math.max(1, innerW - safeLeft.length - safeRight.length - 2);
+    const scrollHint = (hasMoreAbove > 0 || hasMoreBelow > 0)
+      ? `${hasMoreAbove > 0 ? `▲ ${hasMoreAbove} arriba` : ''}${hasMoreAbove > 0 && hasMoreBelow > 0 ? ' · ' : ''}${hasMoreBelow > 0 ? `▼ ${hasMoreBelow} abajo` : ''}`
+      : '';
     return h(
       Box,
-      { flexDirection: 'column', marginLeft: cardMarginL, width: innerW },
-      !noColor ? h(Text, { color: T.violetBorder, wrap: 'truncate-end' }, '─'.repeat(innerW)) : null,
+      { flexDirection: 'column', marginLeft: cardMarginL, width: outerW },
+      framed ? h(Text, { color: T.violetBorder, wrap: 'truncate-end' }, `╭${'─'.repeat(innerW)}╮`) : null,
       h(
         Text,
-        { backgroundColor: bg(T.surface), wrap: 'truncate-end' },
-        h(Text, { color: c(T.muted), bold: true }, ` ${safeLeft}`),
-        h(Text, { color: c(T.dim) }, ' '.repeat(padHeader)),
-        safeRight ? h(Text, { color: c(T.dim) }, `${safeRight} `) : null
+        { wrap: 'truncate-end' },
+        framed ? h(Text, { color: T.violetBorder }, '│') : null,
+        h(
+          Text,
+          { backgroundColor: bg(T.surface) },
+          h(Text, { color: c(T.muted), bold: true }, ` ${safeLeft}`),
+          h(Text, { color: c(T.dim) }, ' '.repeat(padHeader)),
+          safeRight ? h(Text, { color: c(T.dim) }, `${safeRight} `) : null
+        ),
+        framed ? h(Text, { color: T.violetBorder }, '│') : null
       ),
       rows.length === 0
-        ? h(Text, { backgroundColor: bg(T.surface), color: c(T.dim), wrap: 'truncate-end' }, padRight(`  ${emptyText || '(sin coincidencias)'}`, innerW))
+        ? h(
+          Text,
+          { wrap: 'truncate-end' },
+          framed ? h(Text, { color: T.violetBorder }, '│') : null,
+          h(Text, { backgroundColor: bg(T.surface), color: c(T.dim) }, padRight(`  ${emptyText || '(sin coincidencias)'}`, innerW)),
+          framed ? h(Text, { color: T.violetBorder }, '│') : null
+        )
         : rows.map((row) => {
           const sel = Boolean(row.selected);
           const rowBg = sel ? bg(T.selectedBg) : bg(T.surface);
@@ -1176,15 +1233,30 @@ export function FunctionalTerminalApp({
           const right = badgeColW > 0 ? padLeft(fitText(badgeRaw, badgeColW), badgeColW) : '';
           return h(
             Text,
-            { key: row.key, backgroundColor: rowBg, wrap: 'truncate-end' },
-            h(Text, { color: sel ? c(T.limeBright) : c(row.bullet ? T.violetCore : T.dim), bold: sel }, prefix),
-            h(Text, { color: sel ? c(T.bone) : c(T.violet), bold: true }, tok),
-            descMax > 0 ? h(Text, { color: sel ? c(T.bone) : c(T.muted) }, ` ${desc}`) : null,
-            badgeColW > 0 ? h(Text, { color: sel ? c(T.violetSoft) : c(T.dim) }, ` ${right}`) : null,
-            h(Text, null, ' ')
+            { key: row.key, wrap: 'truncate-end' },
+            framed ? h(Text, { color: T.violetBorder }, '│') : null,
+            h(
+              Text,
+              { backgroundColor: rowBg },
+              h(Text, { color: sel ? c(T.limeBright) : c(row.bullet ? T.violetCore : T.dim), bold: sel }, prefix),
+              h(Text, { color: sel ? c(T.bone) : c(T.violet), bold: true }, tok),
+              descMax > 0 ? h(Text, { color: sel ? c(T.bone) : c(T.muted) }, ` ${desc}`) : null,
+              badgeColW > 0 ? h(Text, { color: sel ? c(T.violetSoft) : c(T.dim) }, ` ${right}`) : null,
+              h(Text, null, ' ')
+            ),
+            framed ? h(Text, { color: T.violetBorder }, '│') : null
           );
         }),
-      !noColor ? h(Text, { color: T.violetBorder, wrap: 'truncate-end' }, '─'.repeat(innerW)) : null
+      scrollHint
+        ? h(
+          Text,
+          { wrap: 'truncate-end' },
+          framed ? h(Text, { color: T.violetBorder }, '│') : null,
+          h(Text, { backgroundColor: bg(T.surface), color: c(T.dim) }, padRight(`  ${scrollHint} (↑/↓ o PgUp/PgDn)`, innerW)),
+          framed ? h(Text, { color: T.violetBorder }, '│') : null
+        )
+        : null,
+      framed ? h(Text, { color: T.violetBorder, wrap: 'truncate-end' }, `╰${'─'.repeat(innerW)}╯`) : null
     );
   };
 
@@ -1203,6 +1275,21 @@ export function FunctionalTerminalApp({
           { key: item.id, flexDirection: 'column', marginTop: 1 },
           h(Text, { wrap: 'truncate-end' }, h(Text, { color: T.lime, bold: true }, `› ${item.sender || 'salem'}`), item.ts ? h(Text, { color: T.dim }, `  ${item.ts}`) : null),
           h(Text, { color: T.bone, wrap: 'wrap' }, `  ${item.body}`)
+        );
+      }
+      if (item.kind === 'provisional' && !noColor && item.body) {
+        const bodyLines = String(item.body).split(/\r?\n/);
+        return h(
+          Box,
+          { key: item.id, flexDirection: 'column', marginTop: 1 },
+          h(
+            Text,
+            { wrap: 'truncate-end' },
+            h(Text, { color: T.warn }, '▌ '),
+            h(Text, { color: T.warn, bold: true }, `☾ ${item.sender || '[VOCERO PROVISIONAL · agy — Muse dormido]'}`),
+            item.ts ? h(Text, { color: T.dim }, `  ${item.ts}`) : null
+          ),
+          bodyLines.map((ln, idx) => h(Text, { key: `pl_${idx}`, wrap: 'wrap' }, h(Text, { color: T.warn }, '▌  '), h(Text, { color: T.bone }, ln)))
         );
       }
       if (item.kind === 'assistant' && !noColor && item.body) {
@@ -1224,6 +1311,7 @@ export function FunctionalTerminalApp({
       const colorMap = {
         user: c(T.lime),
         assistant: c(T.bone),
+        provisional: c(T.warn),
         handoff: c(T.violet),
         warn: c(T.warn),
         error: c(T.danger),
@@ -1345,7 +1433,7 @@ export function FunctionalTerminalApp({
 
     // 2e2. Indicador mientras el empleado responde en vivo (0 líneas en reposo)
     isBusy
-      ? h(Text, { color: c(T.violet), wrap: 'truncate-end' }, `◐ ${trustedName} pensando… [Esc cancelar]`)
+      ? h(Text, { color: c(T.violet), wrap: 'truncate-end' }, `◐ ${liveStatusText || `${trustedName} pensando…`} [Esc cancelar]`)
       : null,
 
     // 2f. Cola client-side editable (0 líneas si vacía)
@@ -1366,6 +1454,8 @@ export function FunctionalTerminalApp({
           headerLeft: fitText(headerLeft, Math.max(16, cardWidth - headerRight.length - 4)),
           headerRight,
           emptyText: '(sin coincidencias)',
+          hasMoreAbove: startIdx,
+          hasMoreBelow: Math.max(0, total - (startIdx + visible.length)),
           rows: visible.map((it, idx) => {
             const realIdx = startIdx + idx;
             return {
@@ -1392,6 +1482,8 @@ export function FunctionalTerminalApp({
         return renderPropuestaACard({
           headerLeft: inputText.startsWith('/') ? 'commands' : 'menciones @',
           headerRight: `↑/↓ elegir · Tab completar · Enter aceptar${scrollTag}`,
+          hasMoreAbove: startIdx,
+          hasMoreBelow: Math.max(0, total - (startIdx + visible.length)),
           rows: visible.map((comp, idx) => {
             const realIdx = startIdx + idx;
             return {

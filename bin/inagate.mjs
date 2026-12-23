@@ -52,7 +52,16 @@ import { attachPlainReporter } from '../src/cli/plain.mjs';
 import { launchInkTui, launchTerminalTui } from '../src/tui/app.mjs';
 import { startVisorServer } from '../src/visor/server.mjs';
 import { checkForUpdateBackground, runSelfUpdate } from '../src/cli/updater.mjs';
-import { acceptInviteAsAgent, fetchInviteStatusAsAgent } from '../src/muse/waiter.mjs';
+import { acceptInviteAsAgent, defaultMuseAgentFile, fetchInviteStatusAsAgent } from '../src/muse/waiter.mjs';
+import {
+  DEFAULT_STICKY_WINDOW_SEC,
+  MuseDetectorDaemon,
+  buildMuseDaemonSystemdUnit,
+  defaultMuseSignalDir,
+  readDaemonHealth,
+  runMuseCentinela,
+  submitMuseTurnReply,
+} from '../src/muse/daemon.mjs';
 import { ERROR_CODES, safeErrorMessage } from '../src/errors.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -101,7 +110,11 @@ function printHelp() {
     `  inagate login [--bridge-url URL] [--label NAME]\n` +
     `  inagate update [--check] [--force] [--json]\n` +
     `  inagate muse-agent accept --code <invitacion> [--label NOMBRE] [--bridge-url URL]   (en la VM del agente Muse)\n` +
-    `  inagate muse-agent status                                                          (en la VM del agente Muse)\n` +
+    `  inagate muse-agent status [--json] [--signal-dir DIR]                               (estado binding + daemon + ventana pegajosa)\n` +
+    `  inagate muse-agent daemon [--mode signal|exec] [--exec-cmd CMD] [--sticky-sec 90]   (daemon detector long-poll + fencing)\n` +
+    `  inagate muse-agent centinela [--signal-dir DIR] [--timeout-sec 3600]                (despertador bloqueante ante turno nuevo)\n` +
+    `  inagate muse-agent reply --turn <id> --fencing <n> --text "<resp>" [--no-close]     (responder turno con fencing exacto)\n` +
+    `  inagate muse-agent install-service --opt-in [--mode signal|exec] [--dry-run]        (servicio systemd persistente)\n` +
     `  inagate doctor [--json] [--bridge-url URL] [--skip-network]\n` +
     `  inagate visor [--host 127.0.0.1] [--port 3010]\n` +
     `  inagate service install --opt-in [--dry-run]\n` +
@@ -542,6 +555,9 @@ async function cmdUpdate(flags) {
 
 async function cmdMuseAgent(positional, flags) {
   const sub = String(positional[1] || '').toLowerCase();
+  const credsFile = flags.creds ? path.resolve(String(flags.creds)) : defaultMuseAgentFile();
+  const signalDir = flags['signal-dir'] ? path.resolve(String(flags['signal-dir'])) : defaultMuseSignalDir();
+
   if (sub === 'accept') {
     const code = String(flags.code || '').trim();
     if (!code) {
@@ -551,7 +567,12 @@ async function cmdMuseAgent(positional, flags) {
     }
     const credentialStore = new CredentialStore();
     const bridgeUrl = resolveBridgeUrl(flags, readStoredDeviceSession(credentialStore));
-    const res = await acceptInviteAsAgent({ bridgeUrl, inviteCode: code, agentLabel: flags.label ? String(flags.label) : null });
+    const res = await acceptInviteAsAgent({
+      bridgeUrl,
+      inviteCode: code,
+      agentLabel: flags.label ? String(flags.label) : null,
+      credentialsFile: credsFile,
+    });
     process.stdout.write([
       '✓ Invitación aceptada por este agente Muse.',
       `  Huella de este agente : ${res.agent_fingerprint}`,
@@ -559,23 +580,109 @@ async function cmdMuseAgent(positional, flags) {
       '',
       'Próximo paso (lo hace tu dueño, no hay tokens que copiar):',
       `  En su terminal INAGATE: /muse confirmar ${res.binding_id || '<id>'} ${res.agent_fingerprint}`,
-      'Cuando confirme, corré `inagate muse-agent status` para ver "ACTIVO".',
+      'Cuando confirme, corré `inagate muse-agent daemon` (o `install-service --opt-in`) para mantener long-poll y centinela vivos.',
       `(Credenciales de esta VM guardadas con permisos 0600 en ${res.credentials_file})`,
       '',
     ].join('\n'));
     return;
   }
   if (sub === 'status') {
-    const st = await fetchInviteStatusAsAgent();
+    const st = await fetchInviteStatusAsAgent({ credentialsFile: credsFile });
+    const daemonHealth = readDaemonHealth(signalDir);
     const labels = { pending: 'pendiente', awaiting_confirm: 'esperando confirmación del dueño', active: 'ACTIVO', revoked: 'REVOCADO', expired: 'vencido', rejected: 'rechazado' };
     if (flags.json) {
-      process.stdout.write(`${serializeBoundedEvent({ type: 'muse_agent_status', ...st })}\n`);
+      process.stdout.write(`${serializeBoundedEvent({ type: 'muse_agent_status', ...st, daemon: daemonHealth })}\n`);
     } else {
-      process.stdout.write(`Agente Muse · binding ${st.binding_id} · estado: ${labels[st.status] || st.status} · huella: ${st.agent_fingerprint}\n`);
+      const daemonLine = daemonHealth
+        ? ` · daemon pid=${daemonHealth.pid} (${daemonHealth.presence_label_es || daemonHealth.presence_state}, sticky=${daemonHealth.sticky_remaining_sec || 0}s)`
+        : ' · daemon local sin iniciar';
+      process.stdout.write(`Agente Muse · binding ${st.binding_id} · estado: ${labels[st.status] || st.status} · huella: ${st.agent_fingerprint}${daemonLine}\n`);
     }
     return;
   }
-  process.stderr.write('inagate: uso: inagate muse-agent accept --code <invitacion> | inagate muse-agent status\n');
+  if (sub === 'daemon') {
+    const daemon = new MuseDetectorDaemon({
+      credentialsFile: credsFile,
+      signalDir,
+      stickyWindowSec: flags['sticky-sec'] ? Number(flags['sticky-sec']) : DEFAULT_STICKY_WINDOW_SEC,
+      mode: flags.mode === 'exec' ? 'exec' : 'signal',
+      execCmd: flags['exec-cmd'] ? String(flags['exec-cmd']) : null,
+      leaseOwner: flags['lease-owner'] ? String(flags['lease-owner']) : undefined,
+      leaseSec: flags['lease-sec'] ? Number(flags['lease-sec']) : 25,
+      waitMs: flags['wait-ms'] ? Number(flags['wait-ms']) : 20_000,
+    });
+    process.stdout.write(`INAGATE Muse Daemon iniciado · binding=${daemon.bindingId || '-'} · mode=${daemon.mode} · sticky=${daemon.stickyWindowSec}s · signalDir=${daemon.signalDir}\n`);
+    daemon.events.on('turn_claimed', (env) => {
+      process.stderr.write(`[muse-daemon] Turno reclamado: ${env.turn_id} fencing=#${env.fencing_token} sticky=${env.sticky_active}\n`);
+    });
+    daemon.events.on('turn_replied', (info) => {
+      process.stderr.write(`[muse-daemon] Turno respondido: ${info.turn_id} fencing=#${info.fencing_token} sticky_until=${info.sticky_until}\n`);
+    });
+    daemon.events.on('revoked', () => {
+      process.stderr.write('[muse-daemon] Token revocado (401): deteniendo daemon.\n');
+    });
+    const stopClean = () => daemon.stop().finally(() => process.exit(0));
+    process.once('SIGINT', stopClean);
+    process.once('SIGTERM', stopClean);
+    await daemon.start();
+    return;
+  }
+  if (sub === 'centinela') {
+    const timeoutSec = flags['timeout-sec'] ? Number(flags['timeout-sec']) : 3600;
+    const pollMs = flags['poll-ms'] ? Number(flags['poll-ms']) : 200;
+    const ac = new AbortController();
+    process.once('SIGINT', () => ac.abort());
+    process.once('SIGTERM', () => ac.abort());
+    const out = await runMuseCentinela({ signalDir, timeoutSec, pollMs, signal: ac.signal });
+    process.stdout.write(`${JSON.stringify(out)}\n`);
+    return;
+  }
+  if (sub === 'reply') {
+    const turnId = String(flags.turn || '').trim();
+    const fencingToken = Number(flags.fencing);
+    const content = String(flags.text || '').trim();
+    if (!turnId || !Number.isFinite(fencingToken) || !content) {
+      process.stderr.write('inagate: uso: inagate muse-agent reply --turn <turn_id> --fencing <n> --text "<respuesta>" [--no-close]\n');
+      process.exitCode = 1;
+      return;
+    }
+    const res = await submitMuseTurnReply({
+      credentialsFile: credsFile,
+      turnId,
+      fencingToken,
+      content,
+      close: !flags['no-close'],
+    });
+    process.stdout.write(flags.json
+      ? `${JSON.stringify(res)}\n`
+      : `✓ Respuesta enviada a ${turnId} (fencing=#${fencingToken}, ventana pegajosa=${res.sticky_window_sec}s).\n`);
+    return;
+  }
+  if (sub === 'install-service') {
+    if (!flags['opt-in']) {
+      process.stderr.write('inagate: instalar servicio persistente requiere --opt-in explícito.\n');
+      process.exitCode = 1;
+      return;
+    }
+    const spec = buildMuseDaemonSystemdUnit({
+      nodeBin: process.execPath,
+      inagateEntry: path.resolve(__dirname, 'inagate.mjs'),
+      credentialsFile: credsFile,
+      signalDir,
+      mode: flags.mode === 'exec' ? 'exec' : 'signal',
+      execCmd: flags['exec-cmd'] ? String(flags['exec-cmd']) : null,
+      stickySec: flags['sticky-sec'] ? Number(flags['sticky-sec']) : DEFAULT_STICKY_WINDOW_SEC,
+      serviceName: flags['service-name'] ? String(flags['service-name']) : 'inagate-muse-daemon.service',
+    });
+    if (flags['dry-run']) {
+      process.stdout.write(`[DRY-RUN] Escribiría ${spec.filePath}:\n${spec.content}`);
+      return;
+    }
+    writeFileAtomic(spec.filePath, spec.content, { mode: 0o644, dirMode: 0o755 });
+    process.stdout.write(`✓ Servicio systemd instalado en ${spec.filePath}\nActivá con: systemctl --user daemon-reload && systemctl --user enable --now ${spec.serviceName}\n`);
+    return;
+  }
+  process.stderr.write('inagate: uso: inagate muse-agent <accept|status|daemon|centinela|reply|install-service>\n');
   process.exitCode = 1;
 }
 

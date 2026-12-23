@@ -121,6 +121,20 @@ export const TURN_STATUS_ES = Object.freeze({
   expired: 'vencido',
 });
 
+export function formatPresenceLabelEs(presenceState, { stickyActive = false, status = 'active' } = {}) {
+  if (status === 'revoked') return 'Muse revocado (token cortado)';
+  if (status === 'pending') return 'Invitación pendiente de aceptación del agente';
+  if (status === 'awaiting_confirm') return 'Esperando doble confirmación de huella';
+  if (status === 'expired') return 'Invitación vencida';
+  if (presenceState === 'working') return 'Muse trabajando en turno (asíncrono · lease activo)';
+  if (presenceState === 'awake') {
+    return stickyActive
+      ? 'Muse despierto · ventana pegajosa activa (asíncrono)'
+      : 'Muse despierto · long-poll conectado (asíncrono)';
+  }
+  return 'Muse dormido · vocero provisional agy rotulado';
+}
+
 export function formatMsShort(ms) {
   const s = Math.max(0, Number(ms) || 0) / 1000;
   return s < 10 ? `${s.toFixed(1)}s` : `${Math.round(s)}s`;
@@ -192,12 +206,23 @@ export class MuseWaiter {
     return json;
   }
 
-  async pullOnce({ signal } = {}) {
+  async sendHeartbeat({ presenceState = 'awake', stickySec = 0, detail = null, signal } = {}) {
+    this.lastPollAt = Date.now();
+    return this._post('/api/muse-trusted/agent/heartbeat', {
+      lease_owner: this.leaseOwner,
+      presence_state: presenceState,
+      sticky_sec: Math.max(0, Math.round(Number(stickySec) || 0)),
+      ...(detail ? { detail: String(detail).slice(0, 200) } : {}),
+    }, { signal });
+  }
+
+  async pullOnce({ signal, stickySec = 0 } = {}) {
     this.lastPollAt = Date.now();
     const res = await this._post('/api/muse-trusted/agent/pull', {
       lease_owner: this.leaseOwner,
       lease_sec: this.leaseSec,
       wait_ms: this.waitMs,
+      ...(stickySec > 0 ? { sticky_sec: Math.round(Number(stickySec)) } : {}),
     }, { signal });
     const turn = res?.turn || null;
     if (!turn) return null;

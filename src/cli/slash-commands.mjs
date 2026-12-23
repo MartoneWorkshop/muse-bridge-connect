@@ -24,7 +24,7 @@ import {
   inferProviderFromModelKey,
   isMuseModelKey,
 } from '../gateway/orchestrator.mjs';
-import { formatTurnClocksLine, PROVISIONAL_AGY_LABEL } from '../muse/waiter.mjs';
+import { formatPresenceLabelEs, formatTurnClocksLine, PROVISIONAL_AGY_LABEL } from '../muse/waiter.mjs';
 
 export const SLASH_COMMAND_CATALOG = Object.freeze([
   // Huecos de primera clase + Mascota
@@ -54,8 +54,9 @@ export const SLASH_COMMAND_CATALOG = Object.freeze([
   { name: 'find-skills', cat: 'B', shortcut: 'pkg', usage: '/find-skills [buscar <q> | ver <slug> | instalar <slug> [project|user|company]]', desc: 'Tienda de skills: buscar, ver SKILL.md e instalar por alcance' },
 
   // Categoría C — Cuenta, administración y emergencia
-  { name: 'cuentas', cat: 'C', shortcut: 'acc', usage: '/cuentas [conectar | refrescar | activar | modo auto|pedir | quitar | limpiar]', desc: 'Menú guiado y pool de cuentas (cuota, switch auto/pedir OK)' },
-  { name: 'cuenta', cat: 'C', shortcut: 'me', usage: '/cuenta', desc: 'Ver usuario actual, rol y resumen del pool de cuentas' },
+  { name: 'cuentas', cat: 'C', shortcut: 'acc', usage: '/cuentas [conectar | refrescar | activar | modo auto|pedir | quitar | limpiar]', desc: 'Cambio manual asistido y pool de cuentas (cuota, switch auto/pedir OK)' },
+  { name: 'cuenta', cat: 'C', shortcut: 'me', usage: '/cuenta [sesiones | revocar <id> | cerrar-otras]', desc: 'Ver usuario actual, rol, sesiones activas y pool de cuentas' },
+  { name: 'estado', cat: 'C', shortcut: 'st', usage: '/estado', desc: 'Estado vivo real: Bridge, empresa, presencia Muse, cuentas y sesiones' },
   { name: 'reconectar', cat: 'C', shortcut: 'ws', usage: '/reconectar', desc: 'Reconectar enlace WebSocket v2 al Bridge' },
   { name: 'admin', cat: 'C', shortcut: 'adm', usage: '/admin [usuarios|proyectos|sesiones|permisos|auditoria]', desc: 'Panel real de administración (solo rol admin)' },
   { name: 'pausa', cat: 'C', shortcut: '⏸', usage: '/pausa [on|off]', desc: 'Pausa global de emergencia (poller_governance Web↔Terminal)' },
@@ -102,7 +103,7 @@ export function parseSlashInput(rawInput) {
  * Autocompletado `/` en 3 niveles (patrón Omnigent `_repl.py:8972-8999`):
  *   1) prefix match  2) substring en nombre  3) display label (nunca descripción).
  */
-export function rankSlashCompletions(rawText, { skills = [], limit = 8 } = {}) {
+export function rankSlashCompletions(rawText, { skills = [], limit = 50 } = {}) {
   const s = String(rawText || '');
   if (!s.startsWith('/') || /\s/.test(s) || s.slice(1).includes('/')) return [];
   const q = s.slice(1).toLowerCase();
@@ -127,7 +128,7 @@ export function rankSlashCompletions(rawText, { skills = [], limit = 8 } = {}) {
 /**
  * Autocompletado `@` para empleados de la empresa activa y archivos del árbol de trabajo.
  */
-export function rankAtCompletions(rawText, { employees = [], projectRoot = null, limit = 8 } = {}) {
+export function rankAtCompletions(rawText, { employees = [], projectRoot = null, limit = 50 } = {}) {
   const match = String(rawText || '').match(/(?:^|\s)@([^\s]*)$/);
   if (!match) return [];
   const q = match[1].toLowerCase();
@@ -233,6 +234,7 @@ export class TerminalSessionController {
       companies,
       active_company: activeCompany,
       trusted_employee: trustedEmployee,
+      muse_binding: authRequired ? null : (ws.muse_binding || null),
       fallback_mode: fallbackMode,
       delegation_allowed: !authRequired && !fallbackMode,
       fallback_notice: (!authRequired && fallbackMode)
@@ -514,7 +516,7 @@ export class TerminalSessionController {
    * Registra turnos en `scope_conversations` (`POST /api/terminal/chat`) y ejecuta respuesta REAL
    * localmente vía `gateway.executeThroughPool(...)` (Subscription-First).
    */
-  async handleChatMessage(text, { modelOverride = null, ephemeralBtw = false } = {}) {
+  async handleChatMessage(text, { modelOverride = null, ephemeralBtw = false, onStatusUpdate = null } = {}) {
     const clean = String(text || '').trim();
     if (!clean) return { ok: false, kind: 'empty', text: '' };
 
@@ -655,12 +657,17 @@ export class TerminalSessionController {
       replyText = apiRes?.reply || apiRes?.text || null;
     }
 
+    let responderKind = null;
+    let isProvisionalReply = false;
+
     if (!replyText && isMuseModelKey(effectiveModel)) {
-      // Modelo `muse-*`: lo responde el agente Muse personal vinculado (turno por MCP remoto), jamás agy local.
-      const museRes = await this._routeToMuseAgent(promptWithBang, { companyId });
+      // Modelo `muse-*`: lo responde el agente Muse personal vinculado (turno por MCP remoto), jamás agy local sin rotular.
+      const museRes = await this._routeToMuseAgent(promptWithBang, { companyId, onStatusUpdate });
       replyText = museRes.text;
       execOk = museRes.ok;
       execReason = museRes.reason || null;
+      responderKind = museRes.responder_kind || null;
+      isProvisionalReply = responderKind === 'agy_provisional';
     }
 
     if (!replyText) {
@@ -697,16 +704,23 @@ export class TerminalSessionController {
       }).catch(() => {});
     }
 
+    const senderDisplay = isProvisionalReply
+      ? PROVISIONAL_AGY_LABEL
+      : (responderKind === 'muse_agent'
+        ? `${trusted.name} (Muse real)`
+        : (ephemeralBtw ? `${trusted.name} (btw)` : trusted.name));
     const reply = {
       id: `msg_${Date.now()}_emp`,
-      sender: ephemeralBtw ? `${trusted.name} (btw)` : trusted.name,
+      sender: senderDisplay,
       employee_id: trusted.id,
       model_key: effectiveModel,
       role: execOk ? 'assistant' : 'system',
       fallback: !execOk,
+      provisional: isProvisionalReply,
+      responder_kind: responderKind,
       reason: execReason,
       channel: this.activeChannel,
-      delegation_allowed: execOk && !this.permissionEngine.isPlanMode(),
+      delegation_allowed: execOk && !isProvisionalReply && !this.permissionEngine.isPlanMode(),
       text: replyText,
       ts: new Date().toISOString(),
     };
@@ -781,22 +795,23 @@ export class TerminalSessionController {
     const accounts = Array.isArray(report?.accounts) ? report.accounts : [];
     const curPolicy = report?.failover_policy || this.gateway.getStateSnapshot().failover_policy || 'auto';
     const nextPolicy = curPolicy === 'ask' ? 'auto' : 'pedir';
+    const guidedFooter = 'Cambio manual asistido (cuotas solo visibles para vos): Paso 1 conectar · Paso 2 revisar cuota · Paso 3 elegir cuenta activa (/cuentas activar) o modo pedir OK.';
     const menuItems = [
-      { id: 'connect_auto', label: 'Conectar cuentas automáticamente', meta: 'detecta perfiles agy en este equipo' },
-      { id: 'connect_manual', label: 'Conectar perfil por nombre o ruta…', meta: '/cuentas conectar <perfil>' },
-      { id: 'refresh', label: 'Refrescar cuotas en vivo', meta: `${accounts.length} conectada(s)` },
+      { id: 'connect_auto', label: 'Paso 1 · Conectar cuentas automáticamente', meta: 'detecta perfiles agy en este equipo' },
+      { id: 'connect_manual', label: 'Paso 1b · Conectar perfil por nombre o ruta…', meta: '/cuentas conectar <perfil>' },
+      { id: 'refresh', label: 'Paso 2 · Refrescar mis cuotas en vivo', meta: `${accounts.length} conectada(s)` },
       ...(accounts.length > 0 ? [
-        { id: 'activate', label: 'Cambiar cuenta activa…', meta: 'elegir cuál usar por defecto' },
+        { id: 'activate', label: 'Paso 3 · Cambiar cuenta activa (manual asistido)…', meta: 'elegir cuál usar ahora' },
         { id: 'remove', label: 'Quitar cuenta del pool…', meta: 'no borra el perfil local' },
       ] : []),
-      { id: 'toggle_policy', label: `Switch al agotarse: cambiar a "${nextPolicy}"`, meta: `actual: ${curPolicy === 'ask' ? 'pedir OK' : 'auto'}` },
+      { id: 'toggle_policy', label: `Switch al agotarse: cambiar a "${nextPolicy}"`, meta: `actual: ${curPolicy === 'ask' ? 'pedir OK (asistido)' : 'auto'}` },
       { id: 'clear_cooldown', label: 'Limpiar cooldowns', meta: 'reintentar cuentas pausadas' },
     ];
     return {
       ok: true,
       kind: 'accounts_report',
       report,
-      text,
+      text: `${text}\n${guidedFooter}`,
       picker: 'cuentas_menu',
       pickerTitle: `Cuentas · ${accounts.length} conectada(s) · modo: ${curPolicy === 'ask' ? 'pedir OK' : 'auto'}`,
       items: menuItems,
@@ -905,9 +920,15 @@ export class TerminalSessionController {
       const nextStep = (b) => {
         if (b.status === 'pending') return 'siguiente: en la VM del agente `inagate muse-agent accept --code <invitación>`';
         if (b.status === 'awaiting_confirm') return `siguiente: /muse confirmar ${b.id} <huella que muestra tu agente>`;
-        if (b.status === 'active') return `listo · presencia ${presEs[b.presence_state] || b.presence_state}`;
+        if (b.status === 'active') {
+          const basePres = `listo · presencia ${presEs[b.presence_state] || b.presence_state}`;
+          const stickyTag = b.sticky_active ? ' · ventana pegajosa activa' : '';
+          return `${basePres}${stickyTag} (asíncrono)`;
+        }
         return b.status === 'revoked' ? 'revocado (token cortado)' : `estado ${b.status}`;
       };
+      const activeOne = list.find((b) => b.status === 'active') || null;
+      if (activeOne) this.state.muse_binding = activeOne;
       const lines = list.map((b) => `• [${b.id}] ${b.agent_label} — ${nextStep(b)}${b.status === 'active' ? ` · huellas ${b.terminal_fingerprint}↔${b.agent_fingerprint}` : ''}`);
       return { ok: true, kind: 'muse_status', bindings: list, text: lines.join('\n') };
     }
@@ -932,7 +953,7 @@ export class TerminalSessionController {
    * Ruteo de modelos `muse-*`: busca el binding ACTIVO de la empresa y envía el turno al agente Muse.
    * Sin binding activo devuelve un mensaje claro (no ejecuta nada local).
    */
-  async _routeToMuseAgent(text, { companyId = null } = {}) {
+  async _routeToMuseAgent(text, { companyId = null, onStatusUpdate = null } = {}) {
     if (!this.apiClient?.listMuseBindings) {
       return { ok: false, reason: 'muse_api_unavailable', text: 'Este empleado usa un modelo Muse, que responde por tu agente Muse personal, y no hay conexión con el Bridge para consultarlo. Reconectá con /reconectar o cambiá de modelo con /model.' };
     }
@@ -951,15 +972,22 @@ export class TerminalSessionController {
         text: 'Este empleado usa un modelo Muse y todavía no tenés un agente Muse ACTIVO en esta empresa. Vinculalo con /muse invitar "<nombre>" (3 pasos guiados) o elegí otro modelo con /model.',
       };
     }
-    const res = await this.sendMuseTurnWithFallback(text, { binding, maxWaitSec: this.museMaxWaitSec });
-    return { ok: res.ok, reason: res.ok ? null : res.responder_kind, text: res.text };
+    this.state.muse_binding = binding;
+    const res = await this.sendMuseTurnWithFallback(text, { binding, maxWaitSec: this.museMaxWaitSec, onStatusUpdate });
+    return {
+      ok: res.ok,
+      responder_kind: res.responder_kind || null,
+      reason: res.ok ? null : res.responder_kind,
+      text: res.text,
+    };
   }
 
   /**
    * Envía un turno al agente Muse de confianza cuando está activo en la empresa;
-   * muestra los 3 relojes, evita spinner infinito y cae a vocero provisional `agy` rotulado si Muse está dormido.
+   * muestra los 3 relojes en vivo, nunca promete sincronía, evita spinner infinito y
+   * cae a vocero provisional `agy` rotulado SOLO si Muse está dormido o no responde.
    */
-  async sendMuseTurnWithFallback(text, { binding, maxWaitSec = this.museMaxWaitSec, pollIntervalMs = 250 } = {}) {
+  async sendMuseTurnWithFallback(text, { binding, maxWaitSec = this.museMaxWaitSec, pollIntervalMs = 250, onStatusUpdate = null } = {}) {
     const companyId = this.state.active_company?.id || binding.company_id;
     const waitSec = Math.max(1, Number(maxWaitSec) || this.museMaxWaitSec);
     const enq = await this.apiClient.enqueueMuseTurn({
@@ -969,19 +997,28 @@ export class TerminalSessionController {
       maxWaitSec: Math.max(5, waitSec),
     });
     let turn = enq.turn;
+    const emitProgress = (t) => {
+      if (typeof onStatusUpdate === 'function' && t) {
+        const presNote = enq.binding_presence === 'sleeping' ? ' · Muse dormido (despertando…)' : ' · asíncrono';
+        onStatusUpdate(`${binding.agent_label}: ${formatTurnClocksLine(t)}${presNote}`);
+      }
+    };
+    emitProgress(turn);
     const deadline = Date.now() + (waitSec * 1000);
     while (turn && !['replied', 'closed', 'expired'].includes(turn.status) && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, pollIntervalMs));
       const polled = await this.apiClient.getMuseTurn(turn.id);
       turn = polled?.turn || turn;
+      emitProgress(turn);
     }
     if (turn && turn.reply_content) {
+      const fencingNote = turn.fencing_token ? ` · fencing #${turn.fencing_token}` : '';
       return {
         ok: true,
         responder_kind: turn.responder_kind || 'muse_agent',
         turn,
         clocks_line: formatTurnClocksLine(turn),
-        text: `${formatTurnClocksLine(turn)}\n${turn.reply_content}`,
+        text: `${formatTurnClocksLine(turn)}${fencingNote}\n${turn.reply_content}`,
       };
     }
     // Muse dormido o sin respuesta dentro del presupuesto: vocero provisional `agy` rotulado
@@ -1188,7 +1225,7 @@ export class TerminalSessionController {
         kind: 'admin_view',
         section: 'proyectos',
         projects: list,
-        text: list.length ? `Proyectos (${list.length}):\n${list.slice(0, 20).map((p) => `• ${p.name || p.id} (${p.status || 'activo'})`).join('\n')}` : 'Admin · Sin proyectos registrados.',
+        text: list.length ? `Proyectos (${list.length}):\n${list.map((p) => `• ${p.name || p.id} (${p.status || 'activo'})`).join('\n')}` : 'Admin · Sin proyectos registrados.',
       };
     }
 
@@ -1201,20 +1238,20 @@ export class TerminalSessionController {
         kind: 'admin_view',
         section: 'sesiones',
         sessions: list,
-        text: list.length ? `Sesiones (${list.length}):\n${list.slice(0, 20).map((s) => `• ${s.agent_id || s.user_id || s.id} · ${s.device_label || s.platform || 'web'} (${s.status || 'ok'})`).join('\n')}` : 'Admin · Sin sesiones activas.',
+        text: list.length ? `Sesiones (${list.length}):\n${list.map((s) => `• ${s.agent_id || s.user_id || s.id} · ${s.device_label || s.platform || 'web'} (${s.status || 'ok'})`).join('\n')}` : 'Admin · Sin sesiones activas.',
       };
     }
 
     if (sub === 'permisos') {
       if (!this.apiClient?.getAdminPermissionsMatrix) return { ok: true, kind: 'admin_view', section: 'permisos', text: 'Panel admin [permisos] (sin cliente Bridge).' };
       const res = await this.apiClient.getAdminPermissionsMatrix();
-      const entries = Object.entries(res?.matrix || res?.roles || res || {}).slice(0, 12);
+      const entries = Object.entries(res?.matrix || res?.roles || res || {});
       return {
         ok: true,
         kind: 'admin_view',
         section: 'permisos',
         data: res,
-        text: entries.length ? `Matriz de permisos:\n${entries.map(([k, v]) => `• ${k}: ${typeof v === 'object' ? JSON.stringify(v).slice(0, 120) : v}`).join('\n')}` : 'Admin · Matriz de permisos vacía.',
+        text: entries.length ? `Matriz de permisos (${entries.length}):\n${entries.map(([k, v]) => `• ${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`).join('\n')}` : 'Admin · Matriz de permisos vacía.',
       };
     }
 
@@ -1228,7 +1265,7 @@ export class TerminalSessionController {
         kind: 'admin_view',
         section: 'auditoria',
         events,
-        text: events.length ? `Auditoría (${events.length}):\n${events.slice(0, 15).map((e) => `• [${e.created_at || e.ts || '-'}] ${e.action || e.event_type || e.type || 'ev'}: ${e.summary || e.actor || ''}`).join('\n')}` : `Auditoría de ${this.state.active_company?.name || cid}: sin eventos.`,
+        text: events.length ? `Auditoría (${events.length}):\n${events.map((e) => `• [${e.created_at || e.ts || '-'}] ${e.action || e.event_type || e.type || 'ev'}: ${e.summary || e.actor || ''}`).join('\n')}` : `Auditoría de ${this.state.active_company?.name || cid}: sin eventos.`,
       };
     }
 
@@ -1238,7 +1275,7 @@ export class TerminalSessionController {
   /**
    * Ejecuta `!<cmd>`, comando `/` o mensaje libre del usuario.
    */
-  async executeInput(rawInput) {
+  async executeInput(rawInput, { onStatusUpdate = null } = {}) {
     if (this.state.auth_required) {
       const parsedAuth = parseSlashInput(rawInput);
       if (parsedAuth.isCommand && parsedAuth.command === 'salir') {
@@ -1254,7 +1291,7 @@ export class TerminalSessionController {
     // 1. Shell passthrough `!<cmd>` vs escape `!!`
     const bang = classifyBangInput(rawInput);
     if (bang.kind === 'escaped_chat') {
-      return this.handleChatMessage(bang.text);
+      return this.handleChatMessage(bang.text, { onStatusUpdate });
     }
     if (bang.kind === 'bang') {
       const perm = this.permissionEngine.evaluate({
@@ -1277,7 +1314,7 @@ export class TerminalSessionController {
 
     const parsed = parseSlashInput(rawInput);
     if (!parsed.isCommand) {
-      return this.handleChatMessage(parsed.text);
+      return this.handleChatMessage(parsed.text, { onStatusUpdate });
     }
 
     const { command, args } = parsed;
@@ -1970,8 +2007,8 @@ export class TerminalSessionController {
           ok: true,
           kind: 'open_picker',
           picker: 'resume',
-          items: this.checkpoints.slice(-10).reverse().map((c) => ({ id: c.id, label: c.label, meta: `${c.messageCount} msgs` })),
-          text: this.checkpoints.length ? 'Checkpoints de sesión:' : 'Sin checkpoints guardados aún.',
+          items: [...this.checkpoints].reverse().map((c) => ({ id: c.id, label: c.label, meta: `${c.messageCount} msgs` })),
+          text: this.checkpoints.length ? `Checkpoints de sesión (${this.checkpoints.length}):` : 'Sin checkpoints guardados aún.',
         };
       }
 
@@ -2071,6 +2108,67 @@ export class TerminalSessionController {
           user: this.state.user,
           accounts,
           text: `Usuario: ${this.state.user.name} (${this.state.user.role}) · Cuentas en pool: ${accounts.length} · Ver sesiones activas: /cuenta sesiones`,
+        };
+      }
+
+      case 'estado': {
+        const snap = this.gateway ? this.gateway.getStateSnapshot() : {};
+        const conn = snap.connection || {};
+        const accounts = this.gateway?.accountPool ? this.gateway.accountPool.getSnapshot() : (snap.accounts || []);
+        const activeAcc = accounts.find((a) => a.is_active) || accounts[0] || null;
+        const company = this.state.active_company;
+        const trusted = this.state.trusted_employee;
+
+        // Consultar presencia real de Muse si hay Bridge conectado
+        let museBinding = this.state.muse_binding || null;
+        if (this.apiClient?.listMuseBindings && company?.id) {
+          try {
+            const mb = await this.apiClient.listMuseBindings({ companyId: company.id });
+            const list = Array.isArray(mb?.bindings) ? mb.bindings : [];
+            museBinding = list.find((b) => b.status === 'active') || list[0] || museBinding;
+            if (museBinding?.status === 'active') this.state.muse_binding = museBinding;
+          } catch { /* mantener caché */ }
+        }
+        let sessionsCount = null;
+        if (this.apiClient?.listMySessions) {
+          try {
+            const sr = await this.apiClient.listMySessions();
+            if (Array.isArray(sr?.sessions)) sessionsCount = sr.sessions.length;
+          } catch { /* non-fatal */ }
+        }
+        const pendingApprovals = (snap.pending_approvals || []).filter(
+          (a) => !a?.expires_at || Date.parse(a.expires_at) > Date.now()
+        );
+        const activeSubs = (snap.subagents || []).filter((s) => ['working', 'running', 'waiting_approval'].includes(s.status));
+        const museLine = museBinding
+          ? `${museBinding.agent_label} [${museBinding.id}] · ${museBinding.presence_label_es || formatPresenceLabelEs(museBinding.presence_state, { stickyActive: museBinding.sticky_active, status: museBinding.status })}${museBinding.last_heartbeat_at ? ` · último pulso ${museBinding.last_heartbeat_at}` : ''}`
+          : (trusted && isMuseModelKey(trusted.model_key) ? 'sin binding Muse activo (/muse invitar)' : 'no aplica (modelo no-Muse)');
+
+        const lines = [
+          `Estado INAGATE (${this.state.user?.name || 'usuario'} · rol ${this.state.user?.role || 'user'}):`,
+          `  • Empresa activa : ${company ? `${company.name}${company.is_default ? ' ★' : ''} (${company.id})` : 'ninguna (/company)'}`,
+          `  • Confianza      : ${trusted ? `${trusted.name} · modelo=${trusted.model_key || 'default'} · delegación=sí` : 'sin empleado de confianza (fallback sin delegación)'}`,
+          `  • Agente Muse    : ${museLine}`,
+          `  • Enlace Bridge  : ${conn.status || 'local'} · pausa global=${snap.paused ? 'ACTIVA' : 'inactiva'} · modo=${this.permissionEngine.approvalMode}`,
+          `  • Pool cuentas   : ${accounts.length} conectada(s)${activeAcc ? ` · activa=${activeAcc.provider}:${activeAcc.label}` : ''} · switch=${snap.failover_policy || 'auto'}`,
+          `  • Trabajo vivo   : ${activeSubs.length} subagente(s) · ${pendingApprovals.length} aprobación(es) vigente(s)${sessionsCount !== null ? ` · ${sessionsCount} sesión(es) activa(s)` : ''}`,
+        ];
+        return {
+          ok: true,
+          kind: 'status_live',
+          status: {
+            company,
+            trusted_employee: trusted,
+            muse_binding: museBinding,
+            connection_status: conn.status || 'local',
+            paused: Boolean(snap.paused),
+            approval_mode: this.permissionEngine.approvalMode,
+            accounts_count: accounts.length,
+            active_subagents: activeSubs.length,
+            pending_approvals: pendingApprovals.length,
+            active_sessions: sessionsCount,
+          },
+          text: lines.join('\n'),
         };
       }
 

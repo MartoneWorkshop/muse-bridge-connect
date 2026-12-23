@@ -224,7 +224,7 @@ try {
     assert.equal((await ctrl.executeInput('/pausa on')).paused, true);
     assert.equal((await ctrl.executeInput('/uso')).ok, true);
     assert.equal((await ctrl.executeInput('/help')).ok, true);
-    assert.equal((await ctrl.executeInput('/estado')).kind, 'unknown_command');
+    assert.equal((await ctrl.executeInput('/estado')).kind, 'status_live');
     assert.equal((await ctrl.executeInput('/cuotas')).kind, 'unknown_command');
     assert.equal((await ctrl.executeInput('/memo cierre semanal')).kind, 'unknown_command');
     assert.equal((await ctrl.executeInput('/pins')).kind, 'unknown_command');

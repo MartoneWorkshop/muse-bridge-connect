@@ -296,7 +296,12 @@ try {
 
     const names = new Set(SLASH_COMMAND_CATALOG.map((c) => c.name));
     assert.ok(names.has('find-skills'));
-    for (const dead of ['estado', 'cuotas', 'actividad', 'memo', 'pins', 'informes', 'bugs', 'bug']) {
+    assert.ok(names.has('estado'), '/estado funcional real debe estar en catálogo');
+    const stRes = await ctrl.executeInput('/estado');
+    assert.equal(stRes.ok, true);
+    assert.equal(stRes.kind, 'status_live');
+    assert.match(stRes.text, /Empresa activa/);
+    for (const dead of ['cuotas', 'actividad', 'memo', 'pins', 'informes', 'bugs', 'bug']) {
       assert.equal(names.has(dead), false, `comando muerto '${dead}' no debe estar en catálogo`);
     }
   });
