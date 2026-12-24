@@ -983,16 +983,20 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
       idle_source: wantStream ? idleCfg.source : 'not_applicable_non_stream',
     };
 
-    const timeoutTimer = totalCfg.ms > 0
+    const priorActiveElapsedMs = Math.max(0, Math.trunc(Number(request.priorActiveElapsedMs || 0)));
+    const remainingTotalTimeoutMs = totalCfg.ms > 0
+      ? Math.max(500, totalCfg.ms - priorActiveElapsedMs)
+      : 0;
+    const timeoutTimer = remainingTotalTimeoutMs > 0
       ? setTimeout(() => {
         controller.abort(createAbortReason(ABORT_ORIGINS.LOCAL_TOTAL_TIMEOUT, {
-          message: `Timeout total local excedido (${totalCfg.ms}ms, fuente=${totalCfg.source}).`,
+          message: `Timeout total local excedido (${totalCfg.ms}ms activos, previo=${priorActiveElapsedMs}ms, fuente=${totalCfg.source}).`,
           timeoutMs: totalCfg.ms,
           timeoutSource: totalCfg.source,
           source: 'total_timeout_timer',
           taskId,
         }));
-      }, totalCfg.ms)
+      }, remainingTotalTimeoutMs)
       : null;
 
     const base = String(request.baseUrl || request.account?.baseUrl || this.baseUrl).replace(/\/+$/, '');
@@ -1551,13 +1555,28 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
       const userPrompt = enableTools
         ? `${String(request.prompt || '')}\n\n[Recordatorio operativo: pensá (<think>) y respondé SIEMPRE en español; inspeccioná y verificá el workspace real con tus herramientas antes de responder.]`
         : String(request.prompt || '');
-      const messages = [
-        ...(systemContent ? [{ role: 'system', content: systemContent }] : []),
-        { role: 'user', content: userPrompt },
-      ];
+      const hasInitialMessages = Array.isArray(request.initialMessages) && request.initialMessages.length > 0;
+      const messages = hasInitialMessages
+        ? request.initialMessages.map((m) => ({
+          ...m,
+          ...(Array.isArray(m.tool_calls) ? { tool_calls: m.tool_calls.map((tc) => ({ ...tc, function: tc.function ? { ...tc.function } : tc.function })) } : {}),
+        }))
+        : [
+          ...(systemContent ? [{ role: 'system', content: systemContent }] : []),
+          { role: 'user', content: userPrompt },
+        ];
 
       const totalUsage = traceState.totalUsage;
-      const toolHistory = [];
+      if (request.priorUsage && typeof request.priorUsage === 'object') {
+        totalUsage.input_tokens = Math.max(0, Math.trunc(Number(request.priorUsage.input_tokens ?? request.priorUsage.in ?? 0)));
+        totalUsage.output_tokens = Math.max(0, Math.trunc(Number(request.priorUsage.output_tokens ?? request.priorUsage.out ?? 0)));
+        totalUsage.cache_read_tokens = Math.max(0, Math.trunc(Number(request.priorUsage.cache_read_tokens ?? request.priorUsage.cache_read ?? 0)));
+        totalUsage.cache_write_tokens = Math.max(0, Math.trunc(Number(request.priorUsage.cache_write_tokens ?? 0)));
+      }
+      const startTurn = Math.max(1, Math.trunc(Number(request.initialTurn || 1)));
+      const toolHistory = Array.isArray(request.priorToolHistory)
+        ? request.priorToolHistory.map((h) => ({ ...h }))
+        : [];
       const delegationStats = {
         calls: 0,
         real_child_executions: 0,
@@ -1566,8 +1585,8 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
         subtree_paused: false,
         events: [],
       };
-      let executedToolCount = 0;
-      let inferenceTurns = 0;
+      let executedToolCount = toolHistory.length;
+      let inferenceTurns = Math.max(0, startTurn - 1);
       let retriesUsed = 0;
       let retriesAfterCheckpoint = 0;
       let kvPrefixMutations = 0;
@@ -1587,13 +1606,13 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
       let finalText = '';
       let finalFinishReason = 'stop';
 
-      for (let turn = 1; turn <= maxTurns; turn++) {
+      for (let turn = startTurn; turn <= maxTurns; turn++) {
         if (controller.signal.aborted) {
           throw controller.signal.reason || new DOMException('This operation was aborted', 'AbortError');
         }
-        // Compuerta C10: presupuesto multi-eje (reloj ∪ tokens 100k ∪ turnos)
+        // Compuerta C10: presupuesto multi-eje (reloj activo congelable ∪ tokens 100k ∪ turnos)
         // para que ni tokens ni turnos pasen inadvertidos bajo techo de 30 min.
-        const elapsedMs = Date.now() - execStartedMs;
+        const elapsedMs = priorActiveElapsedMs + (Date.now() - execStartedMs);
         const tokensUsedSoFar = Number(totalUsage.input_tokens || 0) + Number(totalUsage.output_tokens || 0);
         const progress = computeBudgetProgress({
           elapsedMs,
@@ -1929,6 +1948,21 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
               });
             }
           }
+          // Frontera atómica de turno (C21): commitear checkpoint solo después de completar las tools del turno.
+          if (typeof request.onTurnCommitted === 'function') {
+            await request.onTurnCommitted({
+              turn,
+              messages: messages.map((m) => ({
+                ...m,
+                ...(Array.isArray(m.tool_calls) ? { tool_calls: m.tool_calls.map((tc) => ({ ...tc, function: tc.function ? { ...tc.function } : tc.function })) } : {}),
+              })),
+              toolHistory: toolHistory.map((h) => ({ ...h })),
+              usageDelta: { ...turnRes.usageObj },
+              totalUsage: { ...totalUsage },
+              activeElapsedMs: priorActiveElapsedMs + (Date.now() - execStartedMs),
+              completed: false,
+            });
+          }
           continue;
         }
 
@@ -1959,7 +1993,7 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
         // hubo mutación). El modelo ya no puede declarar «verificado» con
         // tests en rojo: el rojo vuelve como issue con la salida real.
         const mutated = toolHistory.some((h) => h.ok && (h.name === 'edit_file' || h.name === 'write_file'));
-        const preVerifyElapsedMs = Date.now() - execStartedMs;
+        const preVerifyElapsedMs = priorActiveElapsedMs + (Date.now() - execStartedMs);
         const preVerifyRemainingMs = totalCfg.ms > 0 ? Math.max(0, totalCfg.ms - preVerifyElapsedMs) : null;
         if (request.harnessVerification !== false && (request.verifyCommand || mutated) && (preVerifyRemainingMs === null || preVerifyRemainingMs >= 400)) {
           const boundedVerifyTimeoutMs = preVerifyRemainingMs !== null
@@ -1990,7 +2024,7 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
           }
         }
 
-        const postVerifyElapsedMs = Date.now() - execStartedMs;
+        const postVerifyElapsedMs = priorActiveElapsedMs + (Date.now() - execStartedMs);
         const postVerifyTokens = Number(totalUsage.input_tokens || 0) + Number(totalUsage.output_tokens || 0);
         const retryDecision = shouldSkipVerificationRetry({
           checkpointSignaled,
@@ -2040,7 +2074,29 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
               cache_read_tokens: totalUsage.cache_read_tokens,
             });
           }
+          if (typeof request.onTurnCommitted === 'function') {
+            await request.onTurnCommitted({
+              turn,
+              messages: messages.map((m) => ({ ...m })),
+              toolHistory: toolHistory.map((h) => ({ ...h })),
+              usageDelta: { ...turnRes.usageObj },
+              totalUsage: { ...totalUsage },
+              activeElapsedMs: priorActiveElapsedMs + (Date.now() - execStartedMs),
+              completed: false,
+            });
+          }
           continue;
+        }
+        if (typeof request.onTurnCommitted === 'function') {
+          await request.onTurnCommitted({
+            turn,
+            messages: [...messages.map((m) => ({ ...m })), { role: 'assistant', content: finalText }],
+            toolHistory: toolHistory.map((h) => ({ ...h })),
+            usageDelta: { ...turnRes.usageObj },
+            totalUsage: { ...totalUsage },
+            activeElapsedMs: priorActiveElapsedMs + (Date.now() - execStartedMs),
+            completed: true,
+          });
         }
         break;
       }
@@ -2099,6 +2155,8 @@ export class GenericOpenAICompatAdapter extends ProviderAdapter {
           forced_closure_no_tools: forcedClosureNoTools,
           exhausted_max_turns: exhaustedMaxTurns,
           keep_alive: effectiveKeepAlive,
+          active_elapsed_ms: priorActiveElapsedMs + (Date.now() - execStartedMs),
+          ...(startTurn > 1 ? { resumed_from_turn: startTurn } : {}),
           tools_offered: enableTools ? offeredTools.map((t) => t.function.name) : [],
           ...((delegationStats.calls > 0 || String(request.taskCategory || request.category || '').toLowerCase() === 'delegation')
             ? { delegation: delegationStats }

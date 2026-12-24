@@ -366,6 +366,128 @@ try {
     assert.equal(mjsFail.code, ERROR_CODES.SYNTAX_ERROR_ROLLED_BACK);
     assert.equal(fs.existsSync(path.join(ws, 'broken.mjs')), false);
   });
+
+  // 6. Compuerta C21 (connect): checkpoint por frontera de turno + reanudación mid-task en turno k+1
+  await test('C21-ADAPTER-MIDTASK-RESUME: onTurnCommitted guarda turno 1 cerrado, descarta turno 2 roto (530) y reanuda directo en turno 2 preservando workspace y reloj activo', async () => {
+    const ws = path.join(tmpRoot, 'ws-c21-resume');
+    fs.mkdirSync(ws, { recursive: true });
+    fs.writeFileSync(path.join(ws, 'target.js'), 'export const val = 1;\n', 'utf8');
+
+    let serverCalls = 0;
+    let failTurn2 = true;
+    const seenRolesPerCall = [];
+    const srv = await startLoopbackCompatServer(async (req, res, body) => {
+      serverCalls += 1;
+      const msgs = Array.isArray(body?.messages) ? body.messages : [];
+      seenRolesPerCall.push(msgs.map((m) => m.role));
+      // Primera llamada: turno 1 ejecuta edit_file
+      if (serverCalls === 1) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          model: 'mock-14b',
+          choices: [{
+            finish_reason: 'tool_calls',
+            message: {
+              role: 'assistant',
+              content: '',
+              tool_calls: [{
+                id: 'call_turn1_edit',
+                type: 'function',
+                function: {
+                  name: 'edit_file',
+                  arguments: JSON.stringify({ path: 'target.js', old_text: 'val = 1', new_text: 'val = 42' }),
+                },
+              }],
+            },
+          }],
+          usage: { prompt_tokens: 150, completion_tokens: 30 },
+        }));
+        return;
+      }
+      // Segunda llamada (turno 2 primer intento): muere con HTTP 530 mid-task
+      if (failTurn2) {
+        failTurn2 = false;
+        res.writeHead(530, { 'Content-Type': 'text/plain' });
+        res.end('error code: 1033');
+        return;
+      }
+      // Tercera llamada (reanudación directa en turno 2): recibe historial del turno 1 y cierra
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        model: 'mock-14b',
+        choices: [{
+          finish_reason: 'stop',
+          message: { role: 'assistant', content: 'target.js actualizado a val = 42 tras reanudación mid-task en turno 2.' },
+        }],
+        usage: { prompt_tokens: 210, completion_tokens: 25 },
+      }));
+    });
+
+    try {
+      const adapter = new GenericOpenAICompatAdapter({ baseUrl: srv.url });
+      const committedSnapshots = [];
+
+      // Intento 1: turno 1 cierra y persiste checkpoint; turno 2 cae con HTTP 530
+      let caughtErr = null;
+      try {
+        for await (const _ev of adapter.execute({
+          model: 'mock-14b',
+          prompt: 'Actualizá val a 42 en target.js',
+          cwd: ws,
+          taskCategory: 'code',
+          maxVerificationRetries: 0,
+          stream: false,
+          onTurnCommitted: async (snap) => {
+            committedSnapshots.push(snap);
+          },
+        })) {
+          // consume
+        }
+      } catch (err) {
+        caughtErr = err;
+      }
+      assert.ok(caughtErr, 'Turno 2 debe lanzar error ante HTTP 530');
+      assert.equal(committedSnapshots.length, 1, 'Solo turno 1 cerrado debe disparar onTurnCommitted (turno 2 parcial descartado)');
+      const cp1 = committedSnapshots[0];
+      assert.equal(cp1.turn, 1);
+      assert.equal(cp1.totalUsage.input_tokens, 150);
+      assert.equal(cp1.totalUsage.output_tokens, 30);
+      assert.ok(fs.readFileSync(path.join(ws, 'target.js'), 'utf8').includes('val = 42'), 'Cambio de turno 1 debe persistir en workspace');
+
+      // Intento 2 (reanudación mid-task): arranca en turno 2 con mensajes, usage y reloj activo previos
+      const resumedEvents = [];
+      for await (const ev of adapter.execute({
+        model: 'mock-14b',
+        prompt: 'Actualizá val a 42 en target.js',
+        cwd: ws,
+        taskCategory: 'code',
+        maxVerificationRetries: 0,
+        stream: false,
+        initialMessages: cp1.messages,
+        initialTurn: cp1.turn + 1,
+        priorUsage: cp1.totalUsage,
+        priorToolHistory: cp1.toolHistory,
+        priorActiveElapsedMs: cp1.activeElapsedMs,
+        onTurnCommitted: async (snap) => {
+          committedSnapshots.push(snap);
+        },
+      })) {
+        resumedEvents.push(ev);
+      }
+      const fin = resumedEvents.find((e) => e.type === 'finish');
+      assert.ok(fin, 'Reanudación en turno 2 debe emitir finish');
+      const finJson = JSON.parse(fin.rawStdout);
+      assert.equal(finJson.resumed_from_turn, 2, 'Debe reportar resumed_from_turn=2');
+      assert.equal(finJson.usage.input_tokens, 150 + 210, 'Tokens de entrada acumulados exactamente sin doble débito');
+      assert.equal(finJson.usage.output_tokens, 30 + 25, 'Tokens de salida acumulados exactamente sin doble débito');
+      assert.equal(finJson.tool_calls, 1, 'Turno 1 edit_file NO debe re-ejecutarse al reanudar');
+      assert.equal(committedSnapshots.length, 2, 'Turno 2 cerrado debe persistir segundo checkpoint');
+      assert.equal(committedSnapshots[1].turn, 2);
+      assert.ok(seenRolesPerCall[2].includes('tool'), 'Llamada reanudada debe conservar resultado de tool del turno 1');
+    } finally {
+      await srv.close();
+    }
+  });
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 }
