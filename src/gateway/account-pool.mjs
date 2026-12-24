@@ -672,9 +672,12 @@ export class AccountPool {
   /**
    * Vista segura para TUI / `/api/state` / WS (cero secretos, cero saldos/porcentajes de cuota — H-07).
    */
-  getSnapshot() {
+  getSnapshot({ ownerId = null } = {}) {
     const now = this.nowFn();
-    return Array.from(this._accounts.values()).map((acc) => {
+    const filterOwner = ownerId !== null && ownerId !== undefined ? String(ownerId).trim() : null;
+    return Array.from(this._accounts.values())
+      .filter((acc) => (!filterOwner || acc.ownerId === filterOwner))
+      .map((acc) => {
       const inCooldown = Boolean(acc.cooldownUntil && now < acc.cooldownUntil);
       return {
         id: acc.id,

@@ -159,6 +159,33 @@ export function classifyModelTier(modelKey) {
   return 'chico';
 }
 
+export function listAvailableAnchors(stagingDir = DEFAULT_STAGING_DIR) {
+  const anchorsDir = path.join(stagingDir, 'evals', 'anchors');
+  if (!fs.existsSync(anchorsDir)) return [];
+  const out = [];
+  for (const ent of fs.readdirSync(anchorsDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    if (!ent.isDirectory()) continue;
+    const lockPath = path.join(anchorsDir, ent.name, 'manifest.lock.json');
+    if (!fs.existsSync(lockPath)) continue;
+    try {
+      const m = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+      out.push({
+        anchor_id: m.anchor_id || ent.name,
+        benchmark: m.benchmark || 'Terminal-Bench',
+        frozen_version: m.frozen_version || '1.0.0',
+        frozen_at: m.frozen_at || null,
+        task_count: Number(m.task_count || 0),
+        task_ids: Array.isArray(m.task_ids) ? m.task_ids : [],
+        bundle_sha256: m.bundle_sha256 || null,
+        description: m.description || '',
+      });
+    } catch {
+      // ignore invalid manifest here; run-eval verifies fail-closed
+    }
+  }
+  return out;
+}
+
 export function listAvailableBankTasks(stagingDir = DEFAULT_STAGING_DIR) {
   const tasksDir = path.join(stagingDir, 'evals', 'tasks');
   if (!fs.existsSync(tasksDir)) return [];
@@ -2160,6 +2187,7 @@ export class LiveVisorHub {
     parallelMode = false,
     resumeRunId = null,
     autoResume = null,
+    anchorId = null,
   }) {
     const args = [
       evalScript,
@@ -2171,6 +2199,9 @@ export class LiveVisorHub {
       '--tasks', tasksSelector,
       '--runtime-bin', this.runtimeBin,
     ];
+    if (anchorId) {
+      args.push('--anchor', String(anchorId).trim());
+    }
     if (resumeRunId) {
       args.push('--resume', resumeRunId);
     }
@@ -2188,7 +2219,11 @@ export class LiveVisorHub {
       args.push('--model-policy', 'calibrated', '--cheap-model', cheapModel);
     }
 
-    const tasksCount = tasksSelector === 'all' ? HARNESS_LIMITS.tasks_in_full_bank : tasksSelector.split(',').length;
+    let tasksCount = tasksSelector === 'all' ? HARNESS_LIMITS.tasks_in_full_bank : tasksSelector.split(',').length;
+    if (anchorId && tasksSelector === 'all') {
+      const anchorObj = listAvailableAnchors(this.stagingDir).find((a) => a.anchor_id === anchorId);
+      if (anchorObj && anchorObj.task_count > 0) tasksCount = anchorObj.task_count;
+    }
     this.ingestEvent({
       type: 'run.started',
       run_id: runId,
@@ -2493,10 +2528,11 @@ export class LiveVisorHub {
     mode = 'v2_gateway',
     trials = 1,
     timeoutMs = null,
+    anchorId = null,
     spawnFn = spawn,
   } = {}) {
     if (engine === 'parallel_14b_32b') {
-      return this.launchDualParallel({ visorOrigin, tasksSelector, mode, trials, timeoutMs, spawnFn });
+      return this.launchDualParallel({ visorOrigin, tasksSelector, mode, trials, timeoutMs, anchorId, spawnFn });
     }
     if (this._activeChildren.size > 0) {
       throw new Error('Ya hay una corrida en vivo en ejecución. Detenela antes de lanzar otra.');
@@ -2563,6 +2599,7 @@ export class LiveVisorHub {
       mode,
       trials,
       timeoutMs,
+      anchorId,
       spawnFn,
       engineLabel,
     });
@@ -2574,6 +2611,7 @@ export class LiveVisorHub {
     mode = 'v2_gateway',
     trials = 1,
     timeoutMs = null,
+    anchorId = null,
     spawnFn = spawn,
   } = {}) {
     if (this._activeChildren.size > 0) {
@@ -2603,6 +2641,7 @@ export class LiveVisorHub {
       mode,
       trials,
       timeoutMs,
+      anchorId,
       spawnFn,
       engineLabel: 'Colab 14B',
       preserveState: false,
@@ -2622,6 +2661,7 @@ export class LiveVisorHub {
       mode,
       trials,
       timeoutMs,
+      anchorId,
       spawnFn,
       engineLabel: 'Kaggle 32B',
       preserveState: true,

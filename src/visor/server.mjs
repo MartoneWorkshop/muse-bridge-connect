@@ -11,7 +11,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_EVALS_RESULTS_DIR, buildGraphViewModel, loadRecordedRuns } from './data-loader.mjs';
-import { HARNESS_LIMITS, LiveVisorHub, listAvailableBankTasks } from './live-hub.mjs';
+import { HARNESS_LIMITS, LiveVisorHub, listAvailableAnchors, listAvailableBankTasks } from './live-hub.mjs';
 import {
   deleteReport,
   getReportDetail,
@@ -111,6 +111,7 @@ export function createVisorApp({ loadOptions = {}, hub = null, getOrigin = () =>
   const dataset = loadRecordedRuns(loadOptions);
   const runsById = new Map(dataset.runs.map((r) => [r.run_id, r]));
   const availableTasks = listAvailableBankTasks(liveHub.stagingDir);
+  const availableAnchors = listAvailableAnchors(liveHub.stagingDir);
 
   return function handleRequest(req, res) {
     const method = (req.method || 'GET').toUpperCase();
@@ -173,6 +174,7 @@ export function createVisorApp({ loadOptions = {}, hub = null, getOrigin = () =>
                 mode: body.mode || 'v2_gateway',
                 trials: body.trials || 1,
                 timeoutMs: body.timeout_ms ?? null,
+                anchorId: body.anchor || body.anchor_id || null,
               });
             sendJson(res, 202, launched);
           })
@@ -292,6 +294,7 @@ export function createVisorApp({ loadOptions = {}, hub = null, getOrigin = () =>
         default_tasks: 'all',
         harness_limits: HARNESS_LIMITS,
         tasks: availableTasks,
+        anchors: availableAnchors,
         engines: [
           { id: 'agy_calibrated', label: 'agy · Calibrado (carbon + hydrogen)', kind: 'agy', model: 'gemini-4-hydrogen-low', cheap_model: 'gemini-4-carbon-low', policy: 'calibrated' },
           { id: 'agy_chico', label: 'agy · Solo chico (gemini-4-carbon-low)', kind: 'agy', model: 'gemini-4-carbon-low', cheap_model: null, policy: 'single' },

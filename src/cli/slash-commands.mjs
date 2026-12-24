@@ -1403,6 +1403,7 @@ export class TerminalSessionController {
             });
             this.state.active_company = created.company;
             this.state.trusted_employee = created.trusted_employee;
+            this.state.muse_binding = null;
             this.state.fallback_mode = false;
             this.state.delegation_allowed = true;
             this.state.fallback_notice = null;
@@ -1437,9 +1438,10 @@ export class TerminalSessionController {
         const query = args.join(' ').trim().toLowerCase();
         const found = this.state.companies.find((c) => c.id.toLowerCase() === query || c.name.toLowerCase() === query || c.name.toLowerCase().includes(query));
         if (!found) return { ok: false, kind: 'error', text: `Empresa '${args.join(' ')}' no encontrada.` };
-        // Purgar salidas `!` y caché de aprobaciones al cambiar de empresa (D-04, aislamiento)
+        // Purgar salidas `!`, caché de aprobaciones y binding Muse previo al cambiar de empresa (D-04, aislamiento)
         this.bangShell.clearPending();
         this.permissionEngine.clearSessionApprovals();
+        this.state.muse_binding = null;
         if (this.workspaceContext?.project_root) {
           saveWorkspaceCompanyMemory(this.workspaceContext.project_root, found.id, this.inagateHome || undefined);
         }
